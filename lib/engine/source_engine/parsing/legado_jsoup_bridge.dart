@@ -1,14 +1,17 @@
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 
+import 'jsoup_css_selector.dart';
+
 /// Pure-Dart `org.jsoup.Jsoup` DOM bridge for QuickJS execution sessions.
 ///
 /// Parses HTML documents via `package:html`, assigns per-session integer node
-/// handles (`int` IDs) for documents and elements, evaluates CSS + common Jsoup
-/// extended selectors safely (never throwing uncaught selector errors), and
+/// handles (`int` IDs) for documents, elements, and text nodes, evaluates CSS +
+/// common Jsoup extended selectors via [JsoupCssSelector] without throwing, and
 /// exposes `HostSyncCallback`-compatible `__jsoup*` host functions alongside
 /// [jsPrelude] for `org.jsoup.Jsoup`, `Packages.org.jsoup.Jsoup`, `Jsoup`,
-/// `importClass`, `Element`, and array-backed `Elements`.
+/// `Connection`, `importClass`, `Element`, `TextNode`, and array-backed
+/// `Elements`.
 class LegadoJsoupBridge {
   final Map<int, _JsoupNodeEntry> _nodes = <int, _JsoupNodeEntry>{};
   final Map<dom.Node, int> _nodeToId = Map<dom.Node, int>.identity();
@@ -46,7 +49,7 @@ class LegadoJsoupBridge {
   List<int> select(int nodeId, String selector) {
     final entry = _lookup(nodeId);
     if (entry == null) return const <int>[];
-    final matches = _JsoupSelectorEngine.select(entry.node, selector);
+    final matches = JsoupCssSelector.select(entry.node, selector);
     return _registerElements(matches, entry.baseUri);
   }
 
@@ -71,7 +74,7 @@ class LegadoJsoupBridge {
     }
     if (roots.isEmpty) return const <int>[];
 
-    final matches = _JsoupSelectorEngine.selectFromRoots(roots, selector);
+    final matches = JsoupCssSelector.selectFromRoots(roots, selector);
     final seen = Set<dom.Element>.identity();
     final out = <int>[];
     for (final el in matches) {
@@ -92,7 +95,7 @@ class LegadoJsoupBridge {
   int? getElementById(int nodeId, String id) {
     final entry = _lookup(nodeId);
     if (entry == null || id.isEmpty) return null;
-    for (final el in _walkElements(entry.node)) {
+    for (final el in JsoupCssSelector.walkElements(entry.node)) {
       if (el.id == id) {
         return _registerNode(el, entry.baseUri);
       }
@@ -107,7 +110,7 @@ class LegadoJsoupBridge {
     final needle = tagName.trim().toLowerCase();
     if (entry == null || needle.isEmpty) return const <int>[];
     final out = <int>[];
-    for (final el in _walkElements(entry.node)) {
+    for (final el in JsoupCssSelector.walkElements(entry.node)) {
       if (needle == '*' || el.localName == needle) {
         out.add(_registerNode(el, entry.baseUri));
       }
@@ -122,8 +125,8 @@ class LegadoJsoupBridge {
     final needle = className.trim();
     if (entry == null || needle.isEmpty) return const <int>[];
     final out = <int>[];
-    for (final el in _walkElements(entry.node)) {
-      if (_hasCssClass(el, needle)) {
+    for (final el in JsoupCssSelector.walkElements(entry.node)) {
+      if (JsoupCssSelector.hasCssClass(el, needle)) {
         out.add(_registerNode(el, entry.baseUri));
       }
     }
@@ -137,8 +140,8 @@ class LegadoJsoupBridge {
     final needle = key.trim();
     if (entry == null || needle.isEmpty) return const <int>[];
     final out = <int>[];
-    for (final el in _walkElements(entry.node)) {
-      if (_findAttributeValue(el, needle) != null) {
+    for (final el in JsoupCssSelector.walkElements(entry.node)) {
+      if (JsoupCssSelector.findAttributeValue(el, needle) != null) {
         out.add(_registerNode(el, entry.baseUri));
       }
     }
@@ -156,8 +159,8 @@ class LegadoJsoupBridge {
     final needle = key.trim();
     if (entry == null || needle.isEmpty) return const <int>[];
     final out = <int>[];
-    for (final el in _walkElements(entry.node)) {
-      if (_findAttributeValue(el, needle) == value) {
+    for (final el in JsoupCssSelector.walkElements(entry.node)) {
+      if (JsoupCssSelector.findAttributeValue(el, needle) == value) {
         out.add(_registerNode(el, entry.baseUri));
       }
     }
@@ -165,11 +168,40 @@ class LegadoJsoupBridge {
   }
 
   /// Returns normalized combined text of [nodeId] and its descendants (Jsoup
-  /// `Element.text()` semantics).
+  /// `Element.text()` / `TextNode.text()` semantics).
   String text(int nodeId) {
     final entry = _lookup(nodeId);
     if (entry == null) return '';
-    return _extractNormalizedText(entry.node);
+    return JsoupCssSelector.extractNormalizedText(entry.node);
+  }
+
+  /// Replaces the text content of [nodeId].
+  void setText(int nodeId, String value) {
+    final entry = _lookup(nodeId);
+    if (entry == null) return;
+    final node = entry.node;
+    if (node is dom.Text) {
+      node.data = value;
+      return;
+    }
+    if (node is dom.Element) {
+      for (final child in node.nodes.toList(growable: false)) {
+        child.remove();
+      }
+      if (value.isNotEmpty) {
+        node.append(dom.Text(value));
+      }
+    }
+  }
+
+  /// Returns the unnormalized text data for a text node, or normalized text
+  /// for elements.
+  String wholeText(int nodeId) {
+    final entry = _lookup(nodeId);
+    if (entry == null) return '';
+    final node = entry.node;
+    if (node is dom.Text) return node.data;
+    return JsoupCssSelector.extractNormalizedText(node);
   }
 
   /// Returns normalized text owned directly by [nodeId] (Jsoup
@@ -177,7 +209,7 @@ class LegadoJsoupBridge {
   String ownText(int nodeId) {
     final entry = _lookup(nodeId);
     if (entry == null) return '';
-    return _extractOwnText(entry.node);
+    return JsoupCssSelector.extractOwnText(entry.node);
   }
 
   /// Returns the inner HTML of [nodeId] (Jsoup `Element.html()` semantics).
@@ -197,6 +229,7 @@ class LegadoJsoupBridge {
     final node = entry.node;
     if (node is dom.Element) return node.outerHtml;
     if (node is dom.Document) return node.outerHtml;
+    if (node is dom.Text) return node.data;
     return '';
   }
 
@@ -214,7 +247,40 @@ class LegadoJsoupBridge {
     }
     final node = entry.node;
     if (node is! dom.Element) return '';
-    return _findAttributeValue(node, key) ?? '';
+    return JsoupCssSelector.findAttributeValue(node, key) ?? '';
+  }
+
+  /// Sets attribute [attributeKey] to [value] on [nodeId].
+  void setAttr(int nodeId, String attributeKey, String value) {
+    final entry = _lookup(nodeId);
+    if (entry == null) return;
+    final key = attributeKey.trim();
+    final node = entry.node;
+    if (node is! dom.Element || key.isEmpty) return;
+    final lower = key.toLowerCase();
+    final existingKeys = node.attributes.keys
+        .where((k) => k != key && k.toString().toLowerCase() == lower)
+        .toList(growable: false);
+    for (final k in existingKeys) {
+      node.attributes.remove(k);
+    }
+    node.attributes[key] = value;
+  }
+
+  /// Removes attribute [attributeKey] from [nodeId].
+  void removeAttr(int nodeId, String attributeKey) {
+    final entry = _lookup(nodeId);
+    if (entry == null) return;
+    final key = attributeKey.trim();
+    final node = entry.node;
+    if (node is! dom.Element || key.isEmpty) return;
+    final lower = key.toLowerCase();
+    final keysToRemove = node.attributes.keys
+        .where((k) => k == key || k.toString().toLowerCase() == lower)
+        .toList(growable: false);
+    for (final k in keysToRemove) {
+      node.attributes.remove(k);
+    }
   }
 
   /// Resolves attribute [attributeKey] (e.g. `href`, `src`) against the
@@ -227,7 +293,7 @@ class LegadoJsoupBridge {
     if (node is! dom.Element) return '';
     final key = attributeKey.trim();
     if (key.isEmpty) return '';
-    final raw = (_findAttributeValue(node, key) ?? '').trim();
+    final raw = (JsoupCssSelector.findAttributeValue(node, key) ?? '').trim();
     if (raw.isEmpty) return '';
     return _resolveAbsoluteUrl(raw, entry.baseUri);
   }
@@ -239,6 +305,7 @@ class LegadoJsoupBridge {
     final node = entry.node;
     if (node is dom.Document) return '#root';
     if (node is dom.Element) return node.localName ?? '';
+    if (node is dom.Text) return '#text';
     return '';
   }
 
@@ -269,7 +336,8 @@ class LegadoJsoupBridge {
       return absUrl(nodeId, key.substring(4)).isNotEmpty;
     }
     final node = entry.node;
-    return node is dom.Element && _findAttributeValue(node, key) != null;
+    return node is dom.Element &&
+        JsoupCssSelector.findAttributeValue(node, key) != null;
   }
 
   /// Returns `true` if [nodeId] has CSS class [className].
@@ -279,7 +347,7 @@ class LegadoJsoupBridge {
     final needle = className.trim();
     if (needle.isEmpty) return false;
     final node = entry.node;
-    return node is dom.Element && _hasCssClass(node, needle);
+    return node is dom.Element && JsoupCssSelector.hasCssClass(node, needle);
   }
 
   /// Detaches [nodeId] cleanly from its parent in the DOM tree.
@@ -290,11 +358,64 @@ class LegadoJsoupBridge {
     entry.node.remove();
   }
 
+  /// Removes all child nodes from [nodeId].
+  void empty(int nodeId) {
+    final entry = _lookup(nodeId);
+    if (entry == null) return;
+    final node = entry.node;
+    if (node is dom.Element || node is dom.Document) {
+      for (final child in node.nodes.toList(growable: false)) {
+        child.remove();
+      }
+    }
+  }
+
   /// Returns child element handle IDs of [nodeId].
   List<int> children(int nodeId) {
     final entry = _lookup(nodeId);
     if (entry == null) return const <int>[];
     return _registerElements(entry.node.children, entry.baseUri);
+  }
+
+  /// Returns direct `dom.Text` child handle IDs of [nodeId].
+  List<int> textNodes(int nodeId) {
+    final entry = _lookup(nodeId);
+    if (entry == null) return const <int>[];
+    final out = <int>[];
+    for (final child in entry.node.nodes) {
+      if (child is dom.Text && child.data.isNotEmpty) {
+        out.add(_registerNode(child, entry.baseUri));
+      }
+    }
+    return out;
+  }
+
+  /// Returns the `<body>` element handle ID for a document or element tree.
+  int? body(int nodeId) {
+    final entry = _lookup(nodeId);
+    if (entry == null) return null;
+    final node = entry.node;
+    if (node is dom.Document) {
+      final b = node.body;
+      return b == null ? null : _registerNode(b, entry.baseUri);
+    }
+    if (node is dom.Element) {
+      if (node.localName == 'body') return nodeId;
+      for (final el in JsoupCssSelector.walkElements(node)) {
+        if (el.localName == 'body') {
+          return _registerNode(el, entry.baseUri);
+        }
+      }
+      var cursor = node.parentNode;
+      while (cursor != null) {
+        if (cursor is dom.Document) {
+          final b = cursor.body;
+          return b == null ? null : _registerNode(b, entry.baseUri);
+        }
+        cursor = cursor.parentNode;
+      }
+    }
+    return null;
   }
 
   /// Returns the parent node handle ID of [nodeId], or `null` if detached/root.
@@ -306,6 +427,34 @@ class LegadoJsoupBridge {
       return _registerNode(p!, entry.baseUri);
     }
     return null;
+  }
+
+  /// Returns ancestor element handle IDs of [nodeId] from nearest parent to root
+  /// element (excluding `Document`).
+  List<int> parents(int nodeId) {
+    final entry = _lookup(nodeId);
+    if (entry == null) return const <int>[];
+    final out = <int>[];
+    var cursor = entry.node.parentNode;
+    while (cursor is dom.Element) {
+      out.add(_registerNode(cursor, entry.baseUri));
+      cursor = cursor.parentNode;
+    }
+    return out;
+  }
+
+  /// Returns sibling element handle IDs of [nodeId] excluding [nodeId] itself.
+  List<int> siblingElements(int nodeId) {
+    final entry = _lookup(nodeId);
+    if (entry == null) return const <int>[];
+    final node = entry.node;
+    if (node is! dom.Element) return const <int>[];
+    final p = node.parentNode;
+    if (p == null) return const <int>[];
+    return _registerElements(
+      p.children.where((c) => !identical(c, node)),
+      entry.baseUri,
+    );
   }
 
   /// Returns the next sibling element handle ID of [nodeId], or `null`.
@@ -386,6 +535,15 @@ class LegadoJsoupBridge {
         final nodeId = _argInt(args, 0);
         return nodeId == null ? '' : text(nodeId);
       },
+      '__jsoupSetText': (args) {
+        final nodeId = _argInt(args, 0);
+        if (nodeId != null) setText(nodeId, _argString(args, 1));
+        return null;
+      },
+      '__jsoupWholeText': (args) {
+        final nodeId = _argInt(args, 0);
+        return nodeId == null ? '' : wholeText(nodeId);
+      },
       '__jsoupOwnText': (args) {
         final nodeId = _argInt(args, 0);
         return nodeId == null ? '' : ownText(nodeId);
@@ -401,6 +559,18 @@ class LegadoJsoupBridge {
       '__jsoupAttr': (args) {
         final nodeId = _argInt(args, 0);
         return nodeId == null ? '' : attr(nodeId, _argString(args, 1));
+      },
+      '__jsoupSetAttr': (args) {
+        final nodeId = _argInt(args, 0);
+        if (nodeId != null) {
+          setAttr(nodeId, _argString(args, 1), _argString(args, 2));
+        }
+        return null;
+      },
+      '__jsoupRemoveAttr': (args) {
+        final nodeId = _argInt(args, 0);
+        if (nodeId != null) removeAttr(nodeId, _argString(args, 1));
+        return null;
       },
       '__jsoupAbsUrl': (args) {
         final nodeId = _argInt(args, 0);
@@ -431,13 +601,34 @@ class LegadoJsoupBridge {
         if (nodeId != null) remove(nodeId);
         return null;
       },
+      '__jsoupEmpty': (args) {
+        final nodeId = _argInt(args, 0);
+        if (nodeId != null) empty(nodeId);
+        return null;
+      },
       '__jsoupChildren': (args) {
         final nodeId = _argInt(args, 0);
         return nodeId == null ? const <int>[] : children(nodeId);
       },
+      '__jsoupTextNodes': (args) {
+        final nodeId = _argInt(args, 0);
+        return nodeId == null ? const <int>[] : textNodes(nodeId);
+      },
+      '__jsoupBody': (args) {
+        final nodeId = _argInt(args, 0);
+        return nodeId == null ? null : body(nodeId);
+      },
       '__jsoupParent': (args) {
         final nodeId = _argInt(args, 0);
         return nodeId == null ? null : parent(nodeId);
+      },
+      '__jsoupParents': (args) {
+        final nodeId = _argInt(args, 0);
+        return nodeId == null ? const <int>[] : parents(nodeId);
+      },
+      '__jsoupSiblingElements': (args) {
+        final nodeId = _argInt(args, 0);
+        return nodeId == null ? const <int>[] : siblingElements(nodeId);
       },
       '__jsoupNextElementSibling': (args) {
         final nodeId = _argInt(args, 0);
@@ -451,8 +642,8 @@ class LegadoJsoupBridge {
   }
 
   /// Idempotent ES2020/QuickJS prelude defining `org.jsoup.Jsoup`,
-  /// `Packages.org.jsoup.Jsoup`, global `Jsoup`, safe `importClass`, `Element`,
-  /// and array-backed `Elements`.
+  /// `org.jsoup.Connection`, `Packages.org.jsoup.*`, global `Jsoup`, safe
+  /// `importClass`, `Element`, `TextNode`, and array-backed `Elements`.
   ///
   /// Uses non-enumerable ES6 class methods (and no `Proxy`) so `for (i in els)`,
   /// `for (el of els)`, `els[i]`, `els.length`, `.map`, `.forEach`, and
@@ -462,6 +653,125 @@ class LegadoJsoupBridge {
   if (g.__legadoJsoupInstalled) return;
   g.__legadoJsoupInstalled = true;
 
+  function __attachJavaListMethods(arr) {
+    if (!Array.isArray(arr)) return arr;
+    Object.defineProperties(arr, {
+      size: {
+        value: function() { return this.length; },
+        enumerable: false,
+        configurable: true
+      },
+      isEmpty: {
+        value: function() { return this.length === 0; },
+        enumerable: false,
+        configurable: true
+      },
+      get: {
+        value: function(index) {
+          const i = Number(index);
+          return Number.isInteger(i) && i >= 0 && i < this.length ? this[i] : null;
+        },
+        enumerable: false,
+        configurable: true
+      },
+      contains: {
+        value: function(val) {
+          if (val && typeof val === 'object' && val.__id != null) {
+            for (let i = 0; i < this.length; i++) {
+              if (this[i] && this[i].__id === val.__id) return true;
+            }
+            return false;
+          }
+          return this.indexOf(val) >= 0;
+        },
+        enumerable: false,
+        configurable: true
+      },
+      add: {
+        value: function(item) {
+          this.push(item);
+          return true;
+        },
+        enumerable: false,
+        configurable: true
+      },
+      clear: {
+        value: function() {
+          this.length = 0;
+        },
+        enumerable: false,
+        configurable: true
+      },
+      remove: {
+        value: function(arg) {
+          if (typeof arg === 'number' && Number.isInteger(arg)) {
+            if (arg < 0 || arg >= this.length) {
+              throw new RangeError('IndexOutOfBoundsException: ' + arg);
+            }
+            return this.splice(arg, 1)[0];
+          }
+          const idx = (arg && typeof arg === 'object' && arg.__id != null)
+            ? this.findIndex(function(x) { return x && x.__id === arg.__id; })
+            : this.indexOf(arg);
+          if (idx >= 0) {
+            this.splice(idx, 1);
+            return true;
+          }
+          return false;
+        },
+        enumerable: false,
+        configurable: true
+      },
+      subList: {
+        value: function(fromIndex, toIndex) {
+          const parent = this;
+          const start = Math.max(0, Math.min(parent.length, Number(fromIndex) || 0));
+          const end = Math.max(start, Math.min(parent.length, Number(toIndex) || 0));
+          const sub = __attachJavaListMethods(parent.slice(start, end));
+          let cleared = false;
+          Object.defineProperty(sub, 'clear', {
+            value: function() {
+              if (!cleared) {
+                cleared = true;
+                parent.splice(start, end - start);
+              }
+              sub.length = 0;
+            },
+            enumerable: false,
+            configurable: true
+          });
+          return sub;
+        },
+        enumerable: false,
+        configurable: true
+      },
+      toArray: {
+        value: function() { return Array.from(this); },
+        enumerable: false,
+        configurable: true
+      },
+      iterator: {
+        value: function() {
+          const items = this;
+          let idx = 0;
+          return {
+            hasNext: function() { return idx < items.length; },
+            next: function() {
+              if (idx >= items.length) {
+                throw new RangeError('NoSuchElementException');
+              }
+              return items[idx++];
+            }
+          };
+        },
+        enumerable: false,
+        configurable: true
+      }
+    });
+    return arr;
+  }
+  g.__attachJavaListMethods = __attachJavaListMethods;
+
   function makeElements(ids) {
     const arr = new Elements();
     if (Array.isArray(ids)) {
@@ -470,6 +780,37 @@ class LegadoJsoupBridge {
       }
     }
     return arr;
+  }
+
+  class TextNode {
+    constructor(id) {
+      Object.defineProperty(this, '__id', {
+        value: id,
+        writable: false,
+        enumerable: false,
+        configurable: false
+      });
+    }
+    text(value) {
+      if (arguments.length >= 1) {
+        host.__jsoupSetText(this.__id, value == null ? '' : String(value));
+        return this;
+      }
+      return host.__jsoupText(this.__id);
+    }
+    getWholeText() {
+      return host.__jsoupWholeText(this.__id);
+    }
+    isBlank() {
+      return this.text().length === 0;
+    }
+    remove() {
+      host.__jsoupRemove(this.__id);
+      return this;
+    }
+    toString() {
+      return this.getWholeText();
+    }
   }
 
   class Element {
@@ -508,7 +849,11 @@ class LegadoJsoupBridge {
         value == null ? '' : String(value)
       ));
     }
-    text() {
+    text(value) {
+      if (arguments.length >= 1) {
+        host.__jsoupSetText(this.__id, value == null ? '' : String(value));
+        return this;
+      }
       return host.__jsoupText(this.__id);
     }
     ownText() {
@@ -520,8 +865,17 @@ class LegadoJsoupBridge {
     outerHtml() {
       return host.__jsoupOuterHtml(this.__id);
     }
-    attr(key) {
-      return host.__jsoupAttr(this.__id, key == null ? '' : String(key));
+    attr(key, value) {
+      const k = key == null ? '' : String(key);
+      if (arguments.length >= 2) {
+        host.__jsoupSetAttr(this.__id, k, value == null ? '' : String(value));
+        return this;
+      }
+      return host.__jsoupAttr(this.__id, k);
+    }
+    removeAttr(key) {
+      host.__jsoupRemoveAttr(this.__id, key == null ? '' : String(key));
+      return this;
     }
     absUrl(key) {
       return host.__jsoupAbsUrl(this.__id, key == null ? '' : String(key));
@@ -548,6 +902,10 @@ class LegadoJsoupBridge {
       host.__jsoupRemove(this.__id);
       return this;
     }
+    empty() {
+      host.__jsoupEmpty(this.__id);
+      return this;
+    }
     children() {
       return makeElements(host.__jsoupChildren(this.__id));
     }
@@ -555,9 +913,40 @@ class LegadoJsoupBridge {
       const ch = this.children();
       return ch.get(index);
     }
+    textNodes() {
+      const ids = host.__jsoupTextNodes(this.__id);
+      const out = [];
+      if (Array.isArray(ids)) {
+        for (let i = 0; i < ids.length; i++) {
+          out.push(new TextNode(ids[i]));
+        }
+      }
+      Object.defineProperties(out, {
+        size: { value: function() { return this.length; }, enumerable: false },
+        isEmpty: { value: function() { return this.length === 0; }, enumerable: false },
+        get: {
+          value: function(index) {
+            const i = Number(index);
+            return Number.isInteger(i) && i >= 0 && i < this.length ? this[i] : null;
+          },
+          enumerable: false
+        }
+      });
+      return out;
+    }
+    body() {
+      const bid = host.__jsoupBody(this.__id);
+      return bid == null ? null : new Element(bid);
+    }
     parent() {
       const pid = host.__jsoupParent(this.__id);
       return pid == null ? null : new Element(pid);
+    }
+    parents() {
+      return makeElements(host.__jsoupParents(this.__id));
+    }
+    siblingElements() {
+      return makeElements(host.__jsoupSiblingElements(this.__id));
     }
     nextElementSibling() {
       const nid = host.__jsoupNextElementSibling(this.__id);
@@ -617,14 +1006,28 @@ class LegadoJsoupBridge {
       }
       return parts.join('\n');
     }
-    attr(key) {
+    attr(key, value) {
       const k = key == null ? '' : String(key);
+      if (arguments.length >= 2) {
+        const v = value == null ? '' : String(value);
+        for (let i = 0; i < this.length; i++) {
+          this[i].attr(k, v);
+        }
+        return this;
+      }
       for (let i = 0; i < this.length; i++) {
         if (this[i].hasAttr(k)) {
           return this[i].attr(k);
         }
       }
       return '';
+    }
+    removeAttr(key) {
+      const k = key == null ? '' : String(key);
+      for (let i = 0; i < this.length; i++) {
+        this[i].removeAttr(k);
+      }
+      return this;
     }
     absUrl(key) {
       const k = key == null ? '' : String(key);
@@ -676,11 +1079,96 @@ class LegadoJsoupBridge {
     isEmpty() {
       return this.length === 0;
     }
-    remove() {
+    remove(arg) {
+      if (arguments.length === 0) {
+        for (let i = 0; i < this.length; i++) {
+          this[i].remove();
+        }
+        return this;
+      }
+      if (typeof arg === 'number' && Number.isInteger(arg)) {
+        if (arg < 0 || arg >= this.length) {
+          throw new RangeError('IndexOutOfBoundsException: ' + arg);
+        }
+        return this.splice(arg, 1)[0];
+      }
+      const idx = (arg && typeof arg === 'object' && arg.__id != null)
+        ? this.findIndex(function(x) { return x && x.__id === arg.__id; })
+        : this.indexOf(arg);
+      if (idx >= 0) {
+        this.splice(idx, 1);
+        return true;
+      }
+      return false;
+    }
+    contains(val) {
+      if (val && typeof val === 'object' && val.__id != null) {
+        for (let i = 0; i < this.length; i++) {
+          if (this[i] && this[i].__id === val.__id) return true;
+        }
+        return false;
+      }
+      return this.indexOf(val) >= 0;
+    }
+    add(el) {
+      if (el == null) return false;
+      this.push(el);
+      return true;
+    }
+    clear() {
+      this.length = 0;
+    }
+    subList(fromIndex, toIndex) {
+      const parent = this;
+      const start = Math.max(0, Math.min(parent.length, Number(fromIndex) || 0));
+      const end = Math.max(start, Math.min(parent.length, Number(toIndex) || 0));
+      const sub = new Elements();
+      for (let i = start; i < end; i++) {
+        sub.push(parent[i]);
+      }
+      let cleared = false;
+      sub.clear = function() {
+        if (!cleared) {
+          cleared = true;
+          parent.splice(start, end - start);
+        }
+        sub.length = 0;
+      };
+      return sub;
+    }
+    empty() {
       for (let i = 0; i < this.length; i++) {
-        this[i].remove();
+        this[i].empty();
       }
       return this;
+    }
+    parents() {
+      const seen = new Set();
+      const out = new Elements();
+      for (let i = 0; i < this.length; i++) {
+        const ps = this[i].parents();
+        for (let j = 0; j < ps.length; j++) {
+          const id = ps[j].__id;
+          if (!seen.has(id)) {
+            seen.add(id);
+            out.push(ps[j]);
+          }
+        }
+      }
+      return out;
+    }
+    iterator() {
+      const items = this;
+      let idx = 0;
+      return {
+        hasNext: function() { return idx < items.length; },
+        next: function() {
+          if (idx >= items.length) {
+            throw new RangeError('NoSuchElementException');
+          }
+          return items[idx++];
+        }
+      };
     }
     eachText() {
       const out = [];
@@ -688,7 +1176,7 @@ class LegadoJsoupBridge {
         const t = this[i].text();
         if (t.length > 0) out.push(t);
       }
-      return out;
+      return __attachJavaListMethods(out);
     }
     eachAttr(key) {
       const k = key == null ? '' : String(key);
@@ -698,7 +1186,7 @@ class LegadoJsoupBridge {
           out.push(this[i].attr(k));
         }
       }
-      return out;
+      return __attachJavaListMethods(out);
     }
     toArray() {
       return Array.from(this);
@@ -707,6 +1195,227 @@ class LegadoJsoupBridge {
       return this.outerHtml();
     }
   }
+
+  function buildCookieMapObject(rawCookies) {
+    const out = {};
+    if (rawCookies && typeof rawCookies === 'object') {
+      const ks = Object.keys(rawCookies);
+      for (let i = 0; i < ks.length; i++) {
+        const k = ks[i];
+        out[k] = rawCookies[k] == null ? '' : String(rawCookies[k]);
+      }
+    }
+    Object.defineProperty(out, 'get', {
+      value: function(name) {
+        const key = name == null ? '' : String(name);
+        return Object.prototype.hasOwnProperty.call(out, key) ? out[key] : null;
+      },
+      enumerable: false,
+      configurable: true
+    });
+    Object.defineProperty(out, 'toString', {
+      value: function() {
+        const entries = Object.keys(out).map(function(k) { return k + '=' + out[k]; });
+        return '{' + entries.join(', ') + '}';
+      },
+      enumerable: false,
+      configurable: true
+    });
+    return out;
+  }
+
+  function makeConnectionResponse(res) {
+    const raw = (res && typeof res === 'object') ? res : {};
+    const hdrs = (raw.headers && typeof raw.headers === 'object') ? raw.headers : {};
+    const cks = buildCookieMapObject(raw.cookies);
+    const bodyText = raw.body == null ? '' : String(raw.body);
+    const rawUrl = raw.url == null ? '' : String(raw.url);
+    const status = typeof raw.statusCode === 'number' ? raw.statusCode : 0;
+    const rawBytes = Array.isArray(raw.bodyBytes) ? raw.bodyBytes : [];
+    return {
+      body: function() { return bodyText; },
+      bodyAsBytes: function() { return rawBytes.slice(); },
+      parse: function() { return Jsoup.parse(bodyText, rawUrl); },
+      statusCode: function() { return status; },
+      code: function() { return status; },
+      statusMessage: function() { return ''; },
+      url: function() { return rawUrl; },
+      charset: function() { return raw.charset == null ? '' : String(raw.charset); },
+      contentType: function() {
+        const keys = Object.keys(hdrs);
+        for (let i = 0; i < keys.length; i++) {
+          if (keys[i].toLowerCase() === 'content-type') return String(hdrs[keys[i]]);
+        }
+        return '';
+      },
+      headers: function(name) {
+        if (arguments.length > 0 && name != null) {
+          const target = String(name).toLowerCase();
+          const matched = [];
+          const keys = Object.keys(hdrs);
+          for (let i = 0; i < keys.length; i++) {
+            if (keys[i].toLowerCase() === target) {
+              matched.push(String(hdrs[keys[i]]));
+            }
+          }
+          return __attachJavaListMethods(matched);
+        }
+        return Object.assign({}, hdrs);
+      },
+      header: function(name) {
+        const target = name == null ? '' : String(name).toLowerCase();
+        const keys = Object.keys(hdrs);
+        for (let i = 0; i < keys.length; i++) {
+          if (keys[i].toLowerCase() === target) return String(hdrs[keys[i]]);
+        }
+        return null;
+      },
+      cookies: function() { return cks; },
+      cookie: function(name) { return cks.get(name); }
+    };
+  }
+
+  function createConnection(url) {
+    const req = {
+      url: url == null ? '' : String(url),
+      method: 'GET',
+      headers: {},
+      cookies: {},
+      dataEntries: [],
+      requestBody: null,
+      timeoutMs: null,
+      ignoreHttpErrors: false,
+      followRedirects: true
+    };
+    const conn = {
+      method: function(m) {
+        if (m != null) req.method = String(m).toUpperCase();
+        return conn;
+      },
+      header: function(k, v) {
+        if (k != null) req.headers[String(k)] = v == null ? '' : String(v);
+        return conn;
+      },
+      headers: function(map) {
+        if (map && typeof map === 'object') {
+          const ks = Object.keys(map);
+          for (let i = 0; i < ks.length; i++) {
+            req.headers[ks[i]] = map[ks[i]] == null ? '' : String(map[ks[i]]);
+          }
+        }
+        return conn;
+      },
+      cookie: function(k, v) {
+        if (k != null) req.cookies[String(k)] = v == null ? '' : String(v);
+        return conn;
+      },
+      cookies: function(map) {
+        if (map && typeof map === 'object') {
+          const ks = Object.keys(map);
+          for (let i = 0; i < ks.length; i++) {
+            req.cookies[ks[i]] = map[ks[i]] == null ? '' : String(map[ks[i]]);
+          }
+        }
+        return conn;
+      },
+      userAgent: function(ua) {
+        if (ua != null) req.headers['User-Agent'] = String(ua);
+        return conn;
+      },
+      referrer: function(ref) {
+        if (ref != null) req.headers['Referer'] = String(ref);
+        return conn;
+      },
+      data: function(kOrMap, v) {
+        if (kOrMap && typeof kOrMap === 'object' && arguments.length === 1) {
+          const ks = Object.keys(kOrMap);
+          for (let i = 0; i < ks.length; i++) {
+            req.dataEntries.push([ks[i], kOrMap[ks[i]] == null ? '' : String(kOrMap[ks[i]])]);
+          }
+        } else if (kOrMap != null) {
+          req.dataEntries.push([String(kOrMap), v == null ? '' : String(v)]);
+        }
+        return conn;
+      },
+      requestBody: function(body) {
+        req.requestBody = body == null ? '' : String(body);
+        return conn;
+      },
+      timeout: function(ms) {
+        const n = Number(ms);
+        if (Number.isFinite(n) && n > 0) req.timeoutMs = n;
+        return conn;
+      },
+      ignoreContentType: function() { return conn; },
+      ignoreHttpErrors: function(flag) {
+        req.ignoreHttpErrors = Boolean(flag);
+        return conn;
+      },
+      followRedirects: function(flag) {
+        req.followRedirects = Boolean(flag);
+        return conn;
+      },
+      validateTLSCertificates: function() { return conn; },
+      execute: function() {
+        if (typeof host.__legadoHttpRequest !== 'function') {
+          return Promise.reject(new Error('Jsoup.connect requires HTTP host support'));
+        }
+        const mergedHeaders = Object.assign({}, req.headers);
+        const cookieKeys = Object.keys(req.cookies);
+        if (cookieKeys.length > 0) {
+          const cookieStr = cookieKeys.map(function(k) { return k + '=' + req.cookies[k]; }).join('; ');
+          if (mergedHeaders.Cookie || mergedHeaders.cookie) {
+            const existingKey = mergedHeaders.Cookie ? 'Cookie' : 'cookie';
+            mergedHeaders[existingKey] = mergedHeaders[existingKey] + '; ' + cookieStr;
+          } else {
+            mergedHeaders.Cookie = cookieStr;
+          }
+        }
+        let targetUrl = req.url;
+        let body = req.requestBody;
+        if (req.dataEntries.length > 0) {
+          const encoded = req.dataEntries.map(function(pair) {
+            return encodeURIComponent(pair[0]) + '=' + encodeURIComponent(pair[1]);
+          }).join('&');
+          if (req.method === 'GET' || req.method === 'HEAD') {
+            targetUrl += (targetUrl.indexOf('?') >= 0 ? '&' : '?') + encoded;
+          } else if (body == null) {
+            body = encoded;
+          }
+        }
+        return Promise.resolve(host.__legadoHttpRequest({
+          url: targetUrl,
+          method: req.method,
+          headers: mergedHeaders,
+          body: body,
+          timeoutMs: req.timeoutMs,
+          followRedirects: req.followRedirects,
+          ignoreHttpErrors: req.ignoreHttpErrors
+        })).then(makeConnectionResponse);
+      },
+      get: function() {
+        req.method = 'GET';
+        return conn.execute().then(function(r) { return r.parse(); });
+      },
+      post: function() {
+        req.method = 'POST';
+        return conn.execute().then(function(r) { return r.parse(); });
+      }
+    };
+    return conn;
+  }
+
+  const Connection = {
+    Method: {
+      GET: 'GET',
+      POST: 'POST',
+      PUT: 'PUT',
+      DELETE: 'DELETE',
+      PATCH: 'PATCH',
+      HEAD: 'HEAD',
+      OPTIONS: 'OPTIONS'
+    }
+  };
 
   const Jsoup = {
     parse: function(html, baseUri) {
@@ -718,6 +1427,9 @@ class LegadoJsoupBridge {
     },
     parseBodyFragment: function(html, baseUri) {
       return Jsoup.parse(html, baseUri);
+    },
+    connect: function(url) {
+      return createConnection(url);
     }
   };
 
@@ -725,7 +1437,13 @@ class LegadoJsoupBridge {
   g.org = (g.org && typeof g.org === 'object') ? g.org : {};
   g.org.jsoup = (g.org.jsoup && typeof g.org.jsoup === 'object') ? g.org.jsoup : {};
   g.org.jsoup.Jsoup = Jsoup;
-  g.org.jsoup.nodes = g.org.jsoup.nodes || { Document: Element, Element: Element };
+  g.org.jsoup.Connection = Connection;
+  g.org.jsoup.nodes = g.org.jsoup.nodes || {
+    Document: Element,
+    Element: Element,
+    TextNode: TextNode
+  };
+  g.org.jsoup.nodes.TextNode = TextNode;
   g.org.jsoup.select = g.org.jsoup.select || { Elements: Elements };
 
   g.Packages = (g.Packages && typeof g.Packages === 'object') ? g.Packages : {};
@@ -811,83 +1529,6 @@ class _JsoupNodeEntry {
   const _JsoupNodeEntry(this.node, this.baseUri);
 }
 
-const Set<String> _jsoupBlockTags = <String>{
-  'address',
-  'article',
-  'aside',
-  'blockquote',
-  'br',
-  'dd',
-  'div',
-  'dl',
-  'dt',
-  'fieldset',
-  'figcaption',
-  'figure',
-  'footer',
-  'form',
-  'h1',
-  'h2',
-  'h3',
-  'h4',
-  'h5',
-  'h6',
-  'header',
-  'hr',
-  'li',
-  'main',
-  'nav',
-  'noscript',
-  'ol',
-  'p',
-  'pre',
-  'section',
-  'table',
-  'tbody',
-  'td',
-  'tfoot',
-  'th',
-  'thead',
-  'tr',
-  'ul',
-};
-
-Iterable<dom.Element> _walkElements(dom.Node root) sync* {
-  if (root is dom.Element) {
-    yield root;
-  }
-  for (final child in root.nodes) {
-    if (child is dom.Element) {
-      yield* _walkElements(child);
-    }
-  }
-}
-
-bool _hasCssClass(dom.Element el, String className) {
-  final raw = el.className;
-  if (raw.isEmpty) return false;
-  for (final token in raw.split(_whitespaceSplitRegex)) {
-    if (token == className) return true;
-  }
-  return false;
-}
-
-final RegExp _whitespaceSplitRegex = RegExp(r'\s+');
-
-String? _findAttributeValue(dom.Element el, String key) {
-  final direct = el.attributes[key];
-  if (direct != null) return direct;
-  final lower = key.toLowerCase();
-  final lowerDirect = el.attributes[lower];
-  if (lowerDirect != null) return lowerDirect;
-  for (final entry in el.attributes.entries) {
-    if (entry.key.toString().toLowerCase() == lower) {
-      return entry.value;
-    }
-  }
-  return null;
-}
-
 String _resolveAbsoluteUrl(String rawUrl, String baseUri) {
   if (rawUrl.isEmpty) return '';
   final lower = rawUrl.toLowerCase();
@@ -930,1048 +1571,4 @@ Uri? _tryParseUri(String raw) {
   final direct = Uri.tryParse(raw);
   if (direct != null) return direct;
   return Uri.tryParse(Uri.encodeFull(raw));
-}
-
-String _extractNormalizedText(dom.Node root) {
-  final collector = _NormalizedTextCollector();
-  collector.visitNode(root);
-  return collector.finish();
-}
-
-String _extractOwnText(dom.Node root) {
-  final collector = _NormalizedTextCollector();
-  for (final child in root.nodes) {
-    if (child is dom.Text) {
-      collector.appendText(child.data);
-    } else if (child is dom.Element && child.localName == 'br') {
-      collector.ensureSpace();
-    }
-  }
-  return collector.finish();
-}
-
-class _NormalizedTextCollector {
-  final StringBuffer _sb = StringBuffer();
-  bool _lastWasWhite = true;
-
-  void ensureSpace() {
-    if (_sb.isNotEmpty && !_lastWasWhite) {
-      _sb.write(' ');
-      _lastWasWhite = true;
-    }
-  }
-
-  void appendText(String raw) {
-    for (var i = 0; i < raw.length; i++) {
-      final code = raw.codeUnitAt(i);
-      if (_isHtmlWhitespace(code)) {
-        if (!_lastWasWhite) {
-          _sb.write(' ');
-          _lastWasWhite = true;
-        }
-      } else {
-        _sb.writeCharCode(code);
-        _lastWasWhite = false;
-      }
-    }
-  }
-
-  void visitNode(dom.Node node) {
-    if (node is dom.Text) {
-      appendText(node.data);
-      return;
-    }
-    if (node is dom.Element) {
-      final tag = node.localName;
-      if (tag == 'script' || tag == 'style') return;
-      final isBlock = tag != null && _jsoupBlockTags.contains(tag);
-      if (isBlock) ensureSpace();
-      for (final child in node.nodes) {
-        visitNode(child);
-      }
-      if (isBlock) ensureSpace();
-      return;
-    }
-    if (node is dom.Document || node is dom.DocumentFragment) {
-      for (final child in node.nodes) {
-        visitNode(child);
-      }
-    }
-  }
-
-  String finish() => _sb.toString().trimRight();
-
-  static bool _isHtmlWhitespace(int code) =>
-      code == 0x20 ||
-      code == 0x09 ||
-      code == 0x0A ||
-      code == 0x0D ||
-      code == 0x0C;
-}
-
-class _JsoupSelectorEngine {
-  static List<dom.Element> select(dom.Node root, String rawSelector) =>
-      selectFromRoots(<dom.Node>[root], rawSelector);
-
-  static List<dom.Element> selectFromRoots(
-    List<dom.Node> roots,
-    String rawSelector,
-  ) {
-    final trimmed = rawSelector.trim();
-    if (trimmed.isEmpty || roots.isEmpty) return const <dom.Element>[];
-
-    final group = _parseSelectorGroup(trimmed);
-    if (group == null || group.isEmpty) return const <dom.Element>[];
-
-    if (group.length == 1) {
-      return _evaluateChainFromRoots(roots, group.first);
-    }
-
-    final seen = Set<dom.Element>.identity();
-    final combined = <dom.Element>[];
-    for (final chain in group) {
-      for (final el in _evaluateChainFromRoots(roots, chain)) {
-        if (seen.add(el)) {
-          combined.add(el);
-        }
-      }
-    }
-    return combined;
-  }
-
-  static List<dom.Element> _evaluateChainFromRoots(
-    List<dom.Node> roots,
-    List<_SelectorStep> chain,
-  ) {
-    if (chain.isEmpty) return const <dom.Element>[];
-
-    var current = <dom.Element>[];
-    for (var stepIdx = 0; stepIdx < chain.length; stepIdx++) {
-      final step = chain[stepIdx];
-      final candidates = <dom.Element>[];
-      final seen = Set<dom.Element>.identity();
-
-      if (stepIdx == 0) {
-        for (final root in roots) {
-          for (final candidate in _expandInitialStep(root, step.combinator)) {
-            if (seen.add(candidate) &&
-                _matchesCompound(candidate, step.compound)) {
-              candidates.add(candidate);
-            }
-          }
-        }
-      } else {
-        for (final prev in current) {
-          for (final candidate in _expandCombinator(prev, step.combinator)) {
-            if (seen.add(candidate) &&
-                _matchesCompound(candidate, step.compound)) {
-              candidates.add(candidate);
-            }
-          }
-        }
-      }
-
-      current = _applyPositionals(candidates, step.compound.positionals);
-      if (current.isEmpty) return const <dom.Element>[];
-    }
-
-    return current;
-  }
-
-  static Iterable<dom.Element> _expandInitialStep(
-    dom.Node root,
-    String combinator,
-  ) {
-    switch (combinator) {
-      case '>':
-        return root.children;
-      case '+':
-        if (root is dom.Element) {
-          final sib = root.nextElementSibling;
-          return sib == null ? const <dom.Element>[] : <dom.Element>[sib];
-        }
-        return const <dom.Element>[];
-      case '~':
-        if (root is dom.Element) {
-          return _followingElementSiblings(root);
-        }
-        return const <dom.Element>[];
-      default:
-        return _walkElements(root);
-    }
-  }
-
-  static Iterable<dom.Element> _expandCombinator(
-    dom.Element el,
-    String combinator,
-  ) {
-    switch (combinator) {
-      case '>':
-        return el.children;
-      case '+':
-        final sib = el.nextElementSibling;
-        return sib == null ? const <dom.Element>[] : <dom.Element>[sib];
-      case '~':
-        return _followingElementSiblings(el);
-      case ' ':
-      default:
-        return _walkDescendants(el);
-    }
-  }
-
-  static Iterable<dom.Element> _walkDescendants(dom.Element el) sync* {
-    for (final child in el.children) {
-      yield child;
-      yield* _walkDescendants(child);
-    }
-  }
-
-  static Iterable<dom.Element> _followingElementSiblings(dom.Element el) sync* {
-    var cursor = el.nextElementSibling;
-    while (cursor != null) {
-      yield cursor;
-      cursor = cursor.nextElementSibling;
-    }
-  }
-
-  static List<dom.Element> _applyPositionals(
-    List<dom.Element> items,
-    List<_PositionalFilter> positionals,
-  ) {
-    if (positionals.isEmpty || items.isEmpty) return items;
-    var current = items;
-    for (final filter in positionals) {
-      if (current.isEmpty) return const <dom.Element>[];
-      switch (filter.kind) {
-        case _PositionalKind.eq:
-          final raw = filter.index!;
-          final idx = raw < 0 ? current.length + raw : raw;
-          current = (idx >= 0 && idx < current.length)
-              ? <dom.Element>[current[idx]]
-              : const <dom.Element>[];
-        case _PositionalKind.gt:
-          final start = filter.index! + 1;
-          current = start <= 0
-              ? current
-              : (start < current.length
-                    ? current.sublist(start)
-                    : const <dom.Element>[]);
-        case _PositionalKind.lt:
-          final end = filter.index!;
-          current = end <= 0
-              ? const <dom.Element>[]
-              : (end >= current.length ? current : current.sublist(0, end));
-        case _PositionalKind.first:
-          current = <dom.Element>[current.first];
-        case _PositionalKind.last:
-          current = <dom.Element>[current.last];
-        case _PositionalKind.even:
-          current = <dom.Element>[
-            for (var i = 0; i < current.length; i += 2) current[i],
-          ];
-        case _PositionalKind.odd:
-          current = <dom.Element>[
-            for (var i = 1; i < current.length; i += 2) current[i],
-          ];
-      }
-    }
-    return current;
-  }
-
-  static bool _matchesCompound(dom.Element el, _CompoundSelector compound) {
-    final tag = compound.tagName;
-    if (tag != null && tag != '*' && el.localName != tag) {
-      return false;
-    }
-    for (final id in compound.ids) {
-      if (el.id != id) return false;
-    }
-    for (final cls in compound.classes) {
-      if (!_hasCssClass(el, cls)) return false;
-    }
-    for (final attr in compound.attrs) {
-      if (!_matchesAttr(el, attr)) return false;
-    }
-    for (final pseudo in compound.pseudos) {
-      if (!pseudo.matches(el)) return false;
-    }
-    return true;
-  }
-
-  static bool _matchesChainRightToLeft(
-    dom.Element el,
-    List<_SelectorStep> chain,
-    int stepIndex,
-  ) {
-    final step = chain[stepIndex];
-    if (!_matchesCompound(el, step.compound)) return false;
-    if (stepIndex == 0) return true;
-
-    switch (step.combinator) {
-      case '>':
-        final p = el.parent;
-        return p != null && _matchesChainRightToLeft(p, chain, stepIndex - 1);
-      case '+':
-        final prev = el.previousElementSibling;
-        return prev != null &&
-            _matchesChainRightToLeft(prev, chain, stepIndex - 1);
-      case '~':
-        var prev = el.previousElementSibling;
-        while (prev != null) {
-          if (_matchesChainRightToLeft(prev, chain, stepIndex - 1)) return true;
-          prev = prev.previousElementSibling;
-        }
-        return false;
-      case ' ':
-      default:
-        var anc = el.parent;
-        while (anc != null) {
-          if (_matchesChainRightToLeft(anc, chain, stepIndex - 1)) return true;
-          anc = anc.parent;
-        }
-        return false;
-    }
-  }
-
-  static bool _matchesGroupAtElement(
-    dom.Element el,
-    List<List<_SelectorStep>> group,
-  ) {
-    for (final chain in group) {
-      if (chain.isNotEmpty &&
-          _matchesChainRightToLeft(el, chain, chain.length - 1)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  static bool _matchesAttr(dom.Element el, _AttrFilter filter) {
-    final actual = _findAttributeValue(el, filter.name);
-    if (actual == null) return false;
-    if (filter.op.isEmpty) return true;
-
-    if (filter.op == '~=') {
-      final regex = filter.regex;
-      return regex != null && regex.hasMatch(actual);
-    }
-
-    final a = filter.caseInsensitive ? actual.toLowerCase() : actual;
-    final v = filter.caseInsensitive ? filter.value.toLowerCase() : filter.value;
-
-    switch (filter.op) {
-      case '=':
-        return a == v;
-      case '!=':
-        return a != v;
-      case '^=':
-        return v.isNotEmpty && a.startsWith(v);
-      case r'$=':
-        return v.isNotEmpty && a.endsWith(v);
-      case '*=':
-        return v.isNotEmpty && a.contains(v);
-      case '|=':
-        return a == v || a.startsWith('$v-');
-      default:
-        return false;
-    }
-  }
-
-  static List<List<_SelectorStep>>? _parseSelectorGroup(String input) {
-    final branches = _splitTopLevelComma(input);
-    if (branches.isEmpty) return null;
-    final group = <List<_SelectorStep>>[];
-    for (final branch in branches) {
-      final chain = _parseChain(branch);
-      if (chain == null || chain.isEmpty) return null;
-      group.add(chain);
-    }
-    return group;
-  }
-
-  static List<String> _splitTopLevelComma(String input) {
-    final parts = <String>[];
-    var inSingle = false;
-    var inDouble = false;
-    var bracketDepth = 0;
-    var parenDepth = 0;
-    var start = 0;
-
-    for (var i = 0; i < input.length; i++) {
-      final code = input.codeUnitAt(i);
-      if (code == 0x5C) {
-        i++;
-        continue;
-      }
-      if (code == 0x27 && !inDouble && parenDepth == 0) {
-        inSingle = !inSingle;
-      } else if (code == 0x22 && !inSingle && parenDepth == 0) {
-        inDouble = !inDouble;
-      } else if (!inSingle && !inDouble) {
-        if (code == 0x5B) {
-          bracketDepth++;
-        } else if (code == 0x5D && bracketDepth > 0) {
-          bracketDepth--;
-        } else if (code == 0x28) {
-          parenDepth++;
-        } else if (code == 0x29 && parenDepth > 0) {
-          parenDepth--;
-        } else if (code == 0x2C && bracketDepth == 0 && parenDepth == 0) {
-          final seg = input.substring(start, i).trim();
-          if (seg.isEmpty) return const <String>[];
-          parts.add(seg);
-          start = i + 1;
-        }
-      }
-    }
-    final tail = input.substring(start).trim();
-    if (tail.isEmpty) return const <String>[];
-    parts.add(tail);
-    return parts;
-  }
-
-  static List<_SelectorStep>? _parseChain(String input) {
-    final parser = _SelectorParser(input);
-    return parser.parseChain();
-  }
-}
-
-class _SelectorParser {
-  final String input;
-  int pos = 0;
-
-  _SelectorParser(this.input);
-
-  List<_SelectorStep>? parseChain() {
-    final steps = <_SelectorStep>[];
-    _skipWhitespace();
-
-    while (pos < input.length) {
-      var combinator = '';
-      if (steps.isEmpty) {
-        if (_isCombinatorChar(input.codeUnitAt(pos))) {
-          combinator = input[pos++];
-          _skipWhitespace();
-        }
-      } else {
-        final hadWs = _skipWhitespace();
-        if (pos >= input.length) break;
-        if (_isCombinatorChar(input.codeUnitAt(pos))) {
-          combinator = input[pos++];
-          _skipWhitespace();
-        } else if (hadWs) {
-          combinator = ' ';
-        } else {
-          return null;
-        }
-      }
-
-      if (pos >= input.length) return null;
-      final compound = _parseCompound();
-      if (compound == null) return null;
-      steps.add(_SelectorStep(combinator, compound));
-    }
-
-    return steps;
-  }
-
-  _CompoundSelector? _parseCompound() {
-    String? tagName;
-    final ids = <String>[];
-    final classes = <String>[];
-    final attrs = <_AttrFilter>[];
-    final pseudos = <_PseudoFilter>[];
-    final positionals = <_PositionalFilter>[];
-    var matchedAnyToken = false;
-
-    while (pos < input.length) {
-      final code = input.codeUnitAt(pos);
-      if (_isWhitespace(code) || _isCombinatorChar(code)) {
-        break;
-      }
-
-      if (code == 0x23) {
-        // '#'
-        pos++;
-        final id = _readIdentifier();
-        if (id.isEmpty) return null;
-        ids.add(id);
-        matchedAnyToken = true;
-      } else if (code == 0x2E) {
-        // '.'
-        pos++;
-        final cls = _readIdentifier();
-        if (cls.isEmpty) return null;
-        classes.add(cls);
-        matchedAnyToken = true;
-      } else if (code == 0x5B) {
-        // '['
-        final attr = _parseAttribute();
-        if (attr == null) return null;
-        attrs.add(attr);
-        matchedAnyToken = true;
-      } else if (code == 0x3A) {
-        // ':'
-        pos++;
-        if (pos < input.length && input.codeUnitAt(pos) == 0x3A) {
-          // Pseudo-element like `::before` cannot match DOM elements.
-          pos++;
-          _readIdentifier();
-          if (pos < input.length && input.codeUnitAt(pos) == 0x28) {
-            if (_readParenContent() == null) return null;
-          }
-          pseudos.add(_PseudoFilter.neverMatch);
-          matchedAnyToken = true;
-          continue;
-        }
-        final name = _readIdentifier().toLowerCase();
-        if (name.isEmpty) return null;
-        String? arg;
-        if (pos < input.length && input.codeUnitAt(pos) == 0x28) {
-          arg = _readParenContent();
-          if (arg == null) return null;
-        }
-        _registerPseudo(name, arg, pseudos, positionals);
-        matchedAnyToken = true;
-      } else if (!matchedAnyToken && code == 0x2A) {
-        // '*'
-        pos++;
-        tagName = '*';
-        matchedAnyToken = true;
-      } else if (!matchedAnyToken && _isIdentStart(code)) {
-        final tag = _readTagName().toLowerCase();
-        if (tag.isEmpty) return null;
-        tagName = tag;
-        matchedAnyToken = true;
-      } else {
-        return null;
-      }
-    }
-
-    if (!matchedAnyToken) return null;
-    return _CompoundSelector(
-      tagName: tagName,
-      ids: ids,
-      classes: classes,
-      attrs: attrs,
-      pseudos: pseudos,
-      positionals: positionals,
-    );
-  }
-
-  _AttrFilter? _parseAttribute() {
-    pos++; // consume '['
-    var bracketDepth = 1;
-    var inSingle = false;
-    var inDouble = false;
-    final start = pos;
-
-    while (pos < input.length && bracketDepth > 0) {
-      final code = input.codeUnitAt(pos);
-      if (code == 0x5C && pos + 1 < input.length) {
-        pos += 2;
-        continue;
-      }
-      if (code == 0x27 && !inDouble) {
-        inSingle = !inSingle;
-      } else if (code == 0x22 && !inSingle) {
-        inDouble = !inDouble;
-      } else if (!inSingle && !inDouble) {
-        if (code == 0x5B) {
-          bracketDepth++;
-        } else if (code == 0x5D) {
-          bracketDepth--;
-          if (bracketDepth == 0) {
-            final inside = input.substring(start, pos).trim();
-            pos++; // consume ']'
-            return _buildAttrFilter(inside);
-          }
-        }
-      }
-      pos++;
-    }
-    return null;
-  }
-
-  static _AttrFilter? _buildAttrFilter(String inside) {
-    if (inside.isEmpty) return null;
-    final opMatch = _attrOpRegex.firstMatch(inside);
-    if (opMatch == null) {
-      if (!_isValidAttrName(inside)) return null;
-      return _AttrFilter(name: inside.toLowerCase(), op: '', value: '');
-    }
-
-    final name = inside.substring(0, opMatch.start).trim().toLowerCase();
-    if (!_isValidAttrName(name)) return null;
-    final op = opMatch.group(0)!;
-    var rawVal = inside.substring(opMatch.end).trim();
-
-    var caseInsensitive = false;
-    if (op != '~=' && rawVal.length >= 2) {
-      final ciMatch = RegExp(
-        r'''^(['"].*['"])\s+([iIsS])$''',
-        dotAll: true,
-      ).firstMatch(rawVal);
-      if (ciMatch != null) {
-        rawVal = ciMatch.group(1)!;
-        caseInsensitive = ciMatch.group(2)!.toLowerCase() == 'i';
-      }
-    }
-
-    final value = _stripOuterQuotes(rawVal);
-    RegExp? compiledRegex;
-    if (op == '~=') {
-      try {
-        compiledRegex = RegExp(value);
-      } on FormatException {
-        compiledRegex = null;
-      }
-    }
-
-    return _AttrFilter(
-      name: name,
-      op: op,
-      value: value,
-      caseInsensitive: caseInsensitive,
-      regex: compiledRegex,
-    );
-  }
-
-  String? _readParenContent() {
-    pos++; // consume '('
-    final start = pos;
-    var depth = 1;
-    var inSingle = false;
-    var inDouble = false;
-
-    // Check if the argument itself is wrapped in quotes (e.g. :contains("a)b")).
-    var firstNonWs = pos;
-    while (firstNonWs < input.length &&
-        _isWhitespace(input.codeUnitAt(firstNonWs))) {
-      firstNonWs++;
-    }
-    final allowStringMode = firstNonWs < input.length &&
-        (input.codeUnitAt(firstNonWs) == 0x22 ||
-            input.codeUnitAt(firstNonWs) == 0x27);
-
-    while (pos < input.length && depth > 0) {
-      final code = input.codeUnitAt(pos);
-      if (code == 0x5C && pos + 1 < input.length) {
-        pos += 2;
-        continue;
-      }
-      if (allowStringMode) {
-        if (code == 0x27 && !inDouble) {
-          inSingle = !inSingle;
-          pos++;
-          continue;
-        }
-        if (code == 0x22 && !inSingle) {
-          inDouble = !inDouble;
-          pos++;
-          continue;
-        }
-      }
-      if (!inSingle && !inDouble) {
-        if (code == 0x28) {
-          depth++;
-        } else if (code == 0x29) {
-          depth--;
-          if (depth == 0) {
-            final content = input.substring(start, pos);
-            pos++; // consume ')'
-            return content;
-          }
-        }
-      }
-      pos++;
-    }
-    return null;
-  }
-
-  static void _registerPseudo(
-    String name,
-    String? rawArg,
-    List<_PseudoFilter> pseudos,
-    List<_PositionalFilter> positionals,
-  ) {
-    switch (name) {
-      case 'contains':
-        final needle = _stripOuterQuotes((rawArg ?? '').trim()).toLowerCase();
-        pseudos.add(
-          _PseudoFilter(
-            (el) => _extractNormalizedText(el).toLowerCase().contains(needle),
-          ),
-        );
-      case 'containsown':
-        final needle = _stripOuterQuotes((rawArg ?? '').trim()).toLowerCase();
-        pseudos.add(
-          _PseudoFilter(
-            (el) => _extractOwnText(el).toLowerCase().contains(needle),
-          ),
-        );
-      case 'matches':
-        final re = _tryCompileRegex(_stripOuterQuotes((rawArg ?? '').trim()));
-        pseudos.add(
-          re == null
-              ? _PseudoFilter.neverMatch
-              : _PseudoFilter((el) => re.hasMatch(_extractNormalizedText(el))),
-        );
-      case 'matchesown':
-        final re = _tryCompileRegex(_stripOuterQuotes((rawArg ?? '').trim()));
-        pseudos.add(
-          re == null
-              ? _PseudoFilter.neverMatch
-              : _PseudoFilter((el) => re.hasMatch(_extractOwnText(el))),
-        );
-      case 'not':
-        final group = _JsoupSelectorEngine._parseSelectorGroup(
-          (rawArg ?? '').trim(),
-        );
-        pseudos.add(
-          group == null
-              ? _PseudoFilter.neverMatch
-              : _PseudoFilter(
-                  (el) => !_JsoupSelectorEngine._matchesGroupAtElement(el, group),
-                ),
-        );
-      case 'has':
-        final group = _JsoupSelectorEngine._parseSelectorGroup(
-          (rawArg ?? '').trim(),
-        );
-        if (group == null) {
-          pseudos.add(_PseudoFilter.neverMatch);
-        } else {
-          pseudos.add(
-            _PseudoFilter((el) {
-              for (final desc in _JsoupSelectorEngine._walkDescendants(el)) {
-                if (_JsoupSelectorEngine._matchesGroupAtElement(desc, group)) {
-                  return true;
-                }
-              }
-              return false;
-            }),
-          );
-        }
-      case 'eq':
-        final idx = int.tryParse((rawArg ?? '').trim());
-        if (idx == null) {
-          pseudos.add(_PseudoFilter.neverMatch);
-        } else {
-          positionals.add(_PositionalFilter(_PositionalKind.eq, idx));
-        }
-      case 'gt':
-        final idx = int.tryParse((rawArg ?? '').trim());
-        if (idx == null) {
-          pseudos.add(_PseudoFilter.neverMatch);
-        } else {
-          positionals.add(_PositionalFilter(_PositionalKind.gt, idx));
-        }
-      case 'lt':
-        final idx = int.tryParse((rawArg ?? '').trim());
-        if (idx == null) {
-          pseudos.add(_PseudoFilter.neverMatch);
-        } else {
-          positionals.add(_PositionalFilter(_PositionalKind.lt, idx));
-        }
-      case 'first':
-        positionals.add(const _PositionalFilter(_PositionalKind.first));
-      case 'last':
-        positionals.add(const _PositionalFilter(_PositionalKind.last));
-      case 'even':
-        positionals.add(const _PositionalFilter(_PositionalKind.even));
-      case 'odd':
-        positionals.add(const _PositionalFilter(_PositionalKind.odd));
-      case 'first-child':
-        pseudos.add(_PseudoFilter((el) => el.previousElementSibling == null));
-      case 'last-child':
-        pseudos.add(_PseudoFilter((el) => el.nextElementSibling == null));
-      case 'only-child':
-        pseudos.add(
-          _PseudoFilter(
-            (el) =>
-                el.previousElementSibling == null &&
-                el.nextElementSibling == null,
-          ),
-        );
-      case 'first-of-type':
-        pseudos.add(_PseudoFilter((el) => _typeIndex(el) == 1));
-      case 'last-of-type':
-        pseudos.add(
-          _PseudoFilter((el) => _typeIndex(el) == _typeCount(el)),
-        );
-      case 'only-of-type':
-        pseudos.add(_PseudoFilter((el) => _typeCount(el) == 1));
-      case 'empty':
-        pseudos.add(
-          _PseudoFilter(
-            (el) => !el.nodes.any(
-              (n) =>
-                  n is dom.Element ||
-                  (n is dom.Text && n.data.isNotEmpty),
-            ),
-          ),
-        );
-      case 'root':
-        pseudos.add(
-          _PseudoFilter(
-            (el) => el.localName == 'html' && el.parentNode is dom.Document,
-          ),
-        );
-      case 'nth-child':
-        final nth = _NthSpec.tryParse(rawArg ?? '');
-        pseudos.add(
-          nth == null
-              ? _PseudoFilter.neverMatch
-              : _PseudoFilter((el) => nth.matches(_siblingIndex(el))),
-        );
-      case 'nth-last-child':
-        final nth = _NthSpec.tryParse(rawArg ?? '');
-        pseudos.add(
-          nth == null
-              ? _PseudoFilter.neverMatch
-              : _PseudoFilter((el) => nth.matches(_reverseSiblingIndex(el))),
-        );
-      default:
-        pseudos.add(_PseudoFilter.neverMatch);
-    }
-  }
-
-  static int _siblingIndex(dom.Element el) {
-    var count = 1;
-    var cursor = el.previousElementSibling;
-    while (cursor != null) {
-      count++;
-      cursor = cursor.previousElementSibling;
-    }
-    return count;
-  }
-
-  static int _reverseSiblingIndex(dom.Element el) {
-    var count = 1;
-    var cursor = el.nextElementSibling;
-    while (cursor != null) {
-      count++;
-      cursor = cursor.nextElementSibling;
-    }
-    return count;
-  }
-
-  static int _typeIndex(dom.Element el) {
-    final tag = el.localName;
-    var count = 1;
-    var cursor = el.previousElementSibling;
-    while (cursor != null) {
-      if (cursor.localName == tag) count++;
-      cursor = cursor.previousElementSibling;
-    }
-    return count;
-  }
-
-  static int _typeCount(dom.Element el) {
-    final p = el.parentNode;
-    if (p == null) return 1;
-    final tag = el.localName;
-    var count = 0;
-    for (final sibling in p.children) {
-      if (sibling.localName == tag) count++;
-    }
-    return count == 0 ? 1 : count;
-  }
-
-  static RegExp? _tryCompileRegex(String pattern) {
-    if (pattern.isEmpty) return null;
-    try {
-      return RegExp(pattern);
-    } on FormatException {
-      return null;
-    }
-  }
-
-  bool _skipWhitespace() {
-    var skipped = false;
-    while (pos < input.length && _isWhitespace(input.codeUnitAt(pos))) {
-      pos++;
-      skipped = true;
-    }
-    return skipped;
-  }
-
-  String _readIdentifier() {
-    final sb = StringBuffer();
-    while (pos < input.length) {
-      final code = input.codeUnitAt(pos);
-      if (code == 0x5C && pos + 1 < input.length) {
-        pos++;
-        sb.writeCharCode(input.codeUnitAt(pos++));
-        continue;
-      }
-      if (_isWhitespace(code) ||
-          _isCombinatorChar(code) ||
-          code == 0x23 ||
-          code == 0x2E ||
-          code == 0x5B ||
-          code == 0x3A ||
-          code == 0x28 ||
-          code == 0x29 ||
-          code == 0x2C) {
-        break;
-      }
-      sb.writeCharCode(code);
-      pos++;
-    }
-    return sb.toString();
-  }
-
-  String _readTagName() {
-    final start = pos;
-    while (pos < input.length) {
-      final code = input.codeUnitAt(pos);
-      if (_isIdentChar(code) || code == 0x7C) {
-        pos++;
-      } else {
-        break;
-      }
-    }
-    return input.substring(start, pos);
-  }
-
-  static bool _isWhitespace(int code) =>
-      code == 0x20 ||
-      code == 0x09 ||
-      code == 0x0A ||
-      code == 0x0D ||
-      code == 0x0C;
-
-  static bool _isCombinatorChar(int code) =>
-      code == 0x3E || // '>'
-      code == 0x2B || // '+'
-      code == 0x7E; // '~'
-
-  static bool _isIdentStart(int code) =>
-      (code >= 0x61 && code <= 0x7A) ||
-      (code >= 0x41 && code <= 0x5A) ||
-      code == 0x5F ||
-      code == 0x2D ||
-      code >= 0x80;
-
-  static bool _isIdentChar(int code) =>
-      _isIdentStart(code) || (code >= 0x30 && code <= 0x39);
-
-  static bool _isValidAttrName(String name) =>
-      RegExp(r'^[a-zA-Z_:][a-zA-Z0-9_.:-]*$').hasMatch(name);
-
-  static final RegExp _attrOpRegex = RegExp(r'(?:!=|\^=|\$=|\*=|~=|\|=|=)');
-
-  static String _stripOuterQuotes(String raw) {
-    if (raw.length >= 2) {
-      final first = raw[0];
-      final last = raw[raw.length - 1];
-      if ((first == '"' && last == '"') || (first == "'" && last == "'")) {
-        return raw.substring(1, raw.length - 1);
-      }
-    }
-    return raw;
-  }
-}
-
-class _SelectorStep {
-  final String combinator;
-  final _CompoundSelector compound;
-
-  const _SelectorStep(this.combinator, this.compound);
-}
-
-class _CompoundSelector {
-  final String? tagName;
-  final List<String> ids;
-  final List<String> classes;
-  final List<_AttrFilter> attrs;
-  final List<_PseudoFilter> pseudos;
-  final List<_PositionalFilter> positionals;
-
-  const _CompoundSelector({
-    required this.tagName,
-    required this.ids,
-    required this.classes,
-    required this.attrs,
-    required this.pseudos,
-    required this.positionals,
-  });
-}
-
-class _AttrFilter {
-  final String name;
-  final String op;
-  final String value;
-  final bool caseInsensitive;
-  final RegExp? regex;
-
-  const _AttrFilter({
-    required this.name,
-    required this.op,
-    required this.value,
-    this.caseInsensitive = false,
-    this.regex,
-  });
-}
-
-class _PseudoFilter {
-  static final _PseudoFilter neverMatch = _PseudoFilter((_) => false);
-
-  final bool Function(dom.Element el) matches;
-
-  const _PseudoFilter(this.matches);
-}
-
-enum _PositionalKind { eq, gt, lt, first, last, even, odd }
-
-class _PositionalFilter {
-  final _PositionalKind kind;
-  final int? index;
-
-  const _PositionalFilter(this.kind, [this.index]);
-}
-
-class _NthSpec {
-  final int a;
-  final int b;
-
-  const _NthSpec(this.a, this.b);
-
-  bool matches(int index1Based) {
-    if (index1Based < 1) return false;
-    if (a == 0) return index1Based == b;
-    final diff = index1Based - b;
-    if (diff % a != 0) return false;
-    return diff ~/ a >= 0;
-  }
-
-  static _NthSpec? tryParse(String raw) {
-    final normalized = raw.replaceAll(RegExp(r'\s+'), '').toLowerCase();
-    if (normalized.isEmpty) return null;
-    if (normalized == 'odd') return const _NthSpec(2, 1);
-    if (normalized == 'even') return const _NthSpec(2, 0);
-
-    final simple = int.tryParse(normalized);
-    if (simple != null) return _NthSpec(0, simple);
-
-    final match = RegExp(r'^([+-]?\d*)n([+-]\d+)?$').firstMatch(normalized);
-    if (match == null) return null;
-    final aStr = match.group(1)!;
-    final bStr = match.group(2);
-    final int a;
-    if (aStr.isEmpty || aStr == '+') {
-      a = 1;
-    } else if (aStr == '-') {
-      a = -1;
-    } else {
-      final parsed = int.tryParse(aStr);
-      if (parsed == null) return null;
-      a = parsed;
-    }
-    final b = bStr == null ? 0 : int.tryParse(bStr);
-    if (b == null) return null;
-    return _NthSpec(a, b);
-  }
 }

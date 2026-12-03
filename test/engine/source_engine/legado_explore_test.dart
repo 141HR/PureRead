@@ -613,7 +613,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
           'exploreUrl': '排行::/rank/first',
           'ruleExplore': <String, Object?>{
             'bookList': 'div',
-            'name': '<js>Packages.java.lang.System.currentTimeMillis()</js>',
+            'name': '<js>java.io.File("/tmp/x")</js>',
             'bookUrl': 'a@href',
           },
         }),

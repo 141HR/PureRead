@@ -185,7 +185,27 @@ void main() {
       );
       expect(
         LegadoSelectorEngine.selectValues(html, 'id.main@class.row.1@tag.a.0@text##（(.*?)）##[\$1]###'),
+        ['[精校]'],
+      );
+      expect(
+        LegadoSelectorEngine.selectValues(html, 'id.main@class.row.1@tag.a.0@text##（(.*?)）##[\$1]'),
         ['书名A[精校]'],
+      );
+      expect(
+        LegadoSelectorEngine.selectValues('<div>书名A（精校）（完结）</div>', 'div@text##（(.*?)）##[\$1]'),
+        ['书名A[精校][完结]'],
+      );
+      expect(
+        LegadoSelectorEngine.selectValues('<div>书名A（精校）（完结）</div>', 'div@text##（(.*?)）##[\$1]###'),
+        ['[精校]'],
+      );
+      expect(
+        LegadoSelectorEngine.applyRegexSpec('书名A（精校）（完结）', r'##（(.*?)）##[$1]'),
+        '书名A[精校][完结]',
+      );
+      expect(
+        LegadoSelectorEngine.applyRegexSpec('书名A（精校）（完结）', r'##（(.*?)）##[$1]###'),
+        '[精校]',
       );
       expect(
         LegadoSelectorEngine.selectOne(html, 'text.下一页@href'),
@@ -414,7 +434,7 @@ void main() {
           'searchUrl': '/gbk/search',
           'ruleSearch': <String, Object?>{
             'bookList': 'div.book-row',
-            'name': 'a@text<js>Packages.java.lang.System.currentTimeMillis()</js>',
+            'name': 'a@text<js>java.io.File("/tmp/x")</js>',
             'bookUrl': 'a@href',
           },
         }),

@@ -1,5 +1,9 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import '../../../domain/domain.dart';
 import '../../../infrastructure/network/source_http_client.dart';
+import '../parsing/parsing.dart';
 import 'legado_explore_parser.dart';
 import 'legado_rule_evaluator.dart';
 import 'legado_source.dart';
@@ -28,15 +32,52 @@ class LegadoCompatProvider implements ExplorableBookProvider {
   final int maxContentPages;
   final Map<String, LegadoCacheEntry> _cacheEntries =
       <String, LegadoCacheEntry>{};
+  final Map<String, String> _cachedFiles = <String, String>{};
   final Map<String, String> _javaVars = <String, String>{};
   final Map<String, String> _bookVars = <String, String>{};
+  final Map<String, Map<String, String>> _chapterVarsByUrl =
+      <String, Map<String, String>>{};
+  final Map<int, Map<String, String>> _chapterVarsByIndex =
+      <int, Map<String, String>>{};
   String _sourceVariable = '';
+  String _loginHeader = '';
   String _bookVariable = '';
   String _bookCustomVariable = '';
   String _bookName = '';
   String _bookUrl = '';
   String _tocUrl = '';
+  String _bookAuthor = '';
+  String _bookKind = '';
+  String _bookIntro = '';
+  String _bookCoverUrl = '';
+  String _bookCustomIntro = '';
+  String _bookLastChapterName = '';
+  bool _bookCanUpdate = true;
+  int _totalChapterNum = 0;
+  bool _reverseToc = false;
+  bool _useReplaceRule = true;
   List<ExploreCategory>? _cachedExploreCategories;
+
+  void _resetBookState() {
+    _bookVars.clear();
+    _chapterVarsByUrl.clear();
+    _chapterVarsByIndex.clear();
+    _bookVariable = '';
+    _bookCustomVariable = '';
+    _bookName = '';
+    _bookUrl = '';
+    _tocUrl = '';
+    _bookAuthor = '';
+    _bookKind = '';
+    _bookIntro = '';
+    _bookCoverUrl = '';
+    _bookCustomIntro = '';
+    _bookLastChapterName = '';
+    _bookCanUpdate = true;
+    _totalChapterNum = 0;
+    _reverseToc = false;
+    _useReplaceRule = true;
+  }
 
   LegadoEvalSession _createSession({
     String? bookUrl,
@@ -44,30 +85,59 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     String chapterTitle = '',
     String chapterUrl = '',
     int chapterIndex = 0,
+    Map<String, String>? chapterVars,
+    String ruleUrl = '',
+    String searchKeyword = '',
   }) {
     return LegadoEvalSession(
       sourceVariable: _sourceVariable,
+      loginHeader: _loginHeader,
       bookName: _bookName,
       bookUrl: bookUrl ?? _bookUrl,
       tocUrl: tocUrl ?? _tocUrl,
+      bookAuthor: _bookAuthor,
+      bookKind: _bookKind,
+      bookIntro: _bookIntro,
+      bookCoverUrl: _bookCoverUrl,
+      bookCustomIntro: _bookCustomIntro,
+      bookLastChapterName: _bookLastChapterName,
+      bookCanUpdate: _bookCanUpdate,
       bookVariable: _bookVariable,
       bookCustomVariable: _bookCustomVariable,
       chapterTitle: chapterTitle,
       chapterUrl: chapterUrl,
       chapterIndex: chapterIndex,
+      totalChapterNum: _totalChapterNum,
+      reverseToc: _reverseToc,
+      useReplaceRule: _useReplaceRule,
+      ruleUrl: ruleUrl,
+      searchKeyword: searchKeyword,
       javaVars: _javaVars,
       bookVars: _bookVars,
+      chapterVars: chapterVars,
       cacheEntries: _cacheEntries,
+      cachedFiles: _cachedFiles,
     );
   }
 
   void _syncSession(LegadoEvalSession session) {
     _sourceVariable = session.sourceVariable;
+    _loginHeader = session.loginHeader;
     _bookVariable = session.bookVariable;
     _bookCustomVariable = session.bookCustomVariable;
-    if (session.bookName.isNotEmpty) _bookName = session.bookName;
-    if (session.bookUrl.isNotEmpty) _bookUrl = session.bookUrl;
-    if (session.tocUrl.isNotEmpty) _tocUrl = session.tocUrl;
+    _totalChapterNum = session.totalChapterNum;
+    _reverseToc = session.reverseToc;
+    _useReplaceRule = session.useReplaceRule;
+    _bookName = session.bookName;
+    _bookUrl = session.bookUrl;
+    _tocUrl = session.tocUrl;
+    _bookAuthor = session.bookAuthor;
+    _bookKind = session.bookKind;
+    _bookIntro = session.bookIntro;
+    _bookCoverUrl = session.bookCoverUrl;
+    _bookCustomIntro = session.bookCustomIntro;
+    _bookLastChapterName = session.bookLastChapterName;
+    _bookCanUpdate = session.bookCanUpdate;
   }
 
   int get effectiveRateLimitMs => rateLimitMsOverride ?? source.rateLimitMs;
@@ -159,16 +229,14 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     }
 
     _javaVars.clear();
-    _bookVars.clear();
-    _bookVariable = '';
-    _bookCustomVariable = '';
-    _bookName = '';
-    _bookUrl = '';
-    _tocUrl = '';
-    final session = _createSession();
+    _resetBookState();
+    final session = _createSession(searchKeyword: keyword);
+    var succeeded = false;
     try {
       final baseHeaders = await evaluator.evaluateHeaders(
       baseUrl: source.effectiveBaseUrl,
+      keyword: keyword,
+      page: page,
       session: session,
       cancelToken: cancelToken,
     );
@@ -185,15 +253,8 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     );
     _ensureSupported(stepWebView: req.webView, stepName: 'searchUrl');
 
-    final resp = await httpClient.request(
-      req.url,
-      method: req.method,
-      data: req.body,
-      headers: req.headers,
-      charsetOverride: req.charset,
-      rateLimitMs: effectiveRateLimitMs,
-      cancelToken: cancelToken,
-    );
+    final resp = await _performRequest(req, cancelToken: cancelToken);
+    session.ruleUrl = resp.finalUrl;
 
     final blocksRes = await evaluator.evaluateListBlocks(
       resp.body,
@@ -214,6 +275,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
           cancelToken: cancelToken,
         );
         if (fallbackItem != null) {
+          succeeded = true;
           sw.stop();
           return (
             items: <BookSearchItem>[fallbackItem],
@@ -249,6 +311,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       cancelToken: cancelToken,
     );
 
+    succeeded = true;
     sw.stop();
     return (
       items: items,
@@ -264,7 +327,13 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       ),
     );
     } finally {
-      _syncSession(session);
+      if (succeeded) {
+        _syncSession(session);
+      } else {
+        _sourceVariable = session.sourceVariable;
+        _loginHeader = session.loginHeader;
+        _resetBookState();
+      }
     }
   }
 
@@ -330,8 +399,20 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       }
     }
 
+    var specToParse = resolvedExploreSpec.trim();
+    if (specToParse.startsWith('"') && specToParse.endsWith('"')) {
+      try {
+        final unwrapped = jsonDecode(specToParse);
+        if (unwrapped is String) {
+          specToParse = unwrapped;
+        }
+      } catch (_) {
+        // Keep original string if not JSON-string encoded.
+      }
+    }
+
     final parsed = List<ExploreCategory>.unmodifiable(
-      LegadoExploreParser.parse(resolvedExploreSpec),
+      LegadoExploreParser.parse(specToParse),
     );
     _cachedExploreCategories = parsed;
     sw.stop();
@@ -404,16 +485,13 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       );
     }
 
-    _bookVars.clear();
-    _bookVariable = '';
-    _bookCustomVariable = '';
-    _bookName = '';
-    _bookUrl = '';
-    _tocUrl = '';
+    _resetBookState();
     final session = _createSession();
+    var succeeded = false;
     try {
       final baseHeaders = await evaluator.evaluateHeaders(
         baseUrl: source.effectiveBaseUrl,
+        page: page,
         session: session,
         cancelToken: cancelToken,
       );
@@ -429,15 +507,8 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       );
       _ensureSupported(stepWebView: req.webView, stepName: 'exploreUrl');
 
-      final resp = await httpClient.request(
-        req.url,
-        method: req.method,
-        data: req.body,
-        headers: req.headers,
-        charsetOverride: req.charset,
-        rateLimitMs: effectiveRateLimitMs,
-        cancelToken: cancelToken,
-      );
+      final resp = await _performRequest(req, cancelToken: cancelToken);
+      session.ruleUrl = resp.finalUrl;
 
       final blocksRes = await evaluator.evaluateListBlocks(
         resp.body,
@@ -449,6 +520,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
 
       if (blocksRes.items.isEmpty) {
         if (page > 1) {
+          succeeded = true;
           sw.stop();
           return (
             items: const <BookSearchItem>[],
@@ -482,6 +554,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
         cancelToken: cancelToken,
       );
 
+      succeeded = true;
       sw.stop();
       return (
         items: items,
@@ -497,7 +570,13 @@ class LegadoCompatProvider implements ExplorableBookProvider {
         ),
       );
     } finally {
-      _syncSession(session);
+      if (succeeded) {
+        _syncSession(session);
+      } else {
+        _sourceVariable = session.sourceVariable;
+        _loginHeader = session.loginHeader;
+        _resetBookState();
+      }
     }
   }
 
@@ -565,7 +644,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
         break;
       }
     }
-    return '$working<js>"$_exploreRawJsPrefix" + (result == null ? "" : String(result))</js>';
+    return '$working<js>"$_exploreRawJsPrefix" + (result == null ? "" : ((Array.isArray(result) || (typeof result === "object" && result !== null)) ? JSON.stringify(result) : String(result)))</js>';
   }
 
   Future<List<BookSearchItem>> _extractBookListItems({
@@ -660,7 +739,16 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       source.ruleBookInfo.wordCount,
     ]);
 
-    final session = _createSession(bookUrl: bookUrl);
+    if (_bookUrl.isEmpty ||
+        _canonicalUrlKey(_bookUrl) != _canonicalUrlKey(bookUrl)) {
+      _resetBookState();
+    } else {
+      _chapterVarsByUrl.clear();
+      _chapterVarsByIndex.clear();
+    }
+
+    final session = _createSession(bookUrl: bookUrl, ruleUrl: bookUrl);
+    var succeeded = false;
     try {
       final baseHeaders = await evaluator.evaluateHeaders(
       baseUrl: source.effectiveBaseUrl,
@@ -678,19 +766,25 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     );
     _ensureSupported(stepWebView: req.webView, stepName: 'bookUrl');
 
-    final resp = await httpClient.request(
-      req.url,
-      method: req.method,
-      data: req.body,
-      headers: req.headers,
-      charsetOverride: req.charset,
-      rateLimitMs: effectiveRateLimitMs,
-      cancelToken: cancelToken,
-    );
+    final resp = await _performRequest(req, cancelToken: cancelToken);
+    session.ruleUrl = resp.finalUrl;
+    session.bookUrl = resp.finalUrl;
+    session.bookName = '';
+    session.bookAuthor = '';
+    session.bookKind = '';
+    session.bookIntro = '';
+    session.bookCoverUrl = '';
+    session.bookCustomIntro = '';
+    session.bookLastChapterName = '';
+    session.bookCanUpdate = true;
+    session.tocUrl = '';
+    session.totalChapterNum = 0;
+    session.reverseToc = false;
+    session.useReplaceRule = true;
 
     var infoInput = resp.body;
     if (source.ruleBookInfo.init.trim().isNotEmpty) {
-      final initVal = await evaluator.evaluateString(
+      final initVal = await evaluator.evaluateInitRule(
         infoInput,
         source.ruleBookInfo.init,
         baseUrl: resp.finalUrl,
@@ -703,7 +797,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     }
 
     var title = source.ruleBookInfo.name.trim().isEmpty
-        ? ''
+        ? session.bookName
         : await evaluator.evaluateString(
             infoInput,
             source.ruleBookInfo.name,
@@ -731,57 +825,92 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     }
     session.bookName = title;
 
-    final author = source.ruleBookInfo.author.isEmpty
-        ? ''
-        : await evaluator.evaluateString(
-            infoInput,
-            source.ruleBookInfo.author,
-            baseUrl: resp.finalUrl,
-            session: session,
-            cancelToken: cancelToken,
-          );
-    final intro = source.ruleBookInfo.intro.isEmpty
-        ? ''
-        : await evaluator.evaluateString(
-            infoInput,
-            source.ruleBookInfo.intro,
-            baseUrl: resp.finalUrl,
-            session: session,
-            cancelToken: cancelToken,
-          );
-    final coverUrl = source.ruleBookInfo.coverUrl.isEmpty
-        ? null
-        : _resolveOptional(
-            await evaluator.evaluateString(
-              infoInput,
-              source.ruleBookInfo.coverUrl,
-              baseUrl: resp.finalUrl,
-              session: session,
-              cancelToken: cancelToken,
-            ),
-            resp.finalUrl,
-          );
-    final lastChapter = source.ruleBookInfo.lastChapter.isEmpty
-        ? ''
-        : await evaluator.evaluateString(
-            infoInput,
-            source.ruleBookInfo.lastChapter,
-            baseUrl: resp.finalUrl,
-            session: session,
-            cancelToken: cancelToken,
-          );
-    final kind = source.ruleBookInfo.kind.isEmpty
-        ? null
-        : _nullableTrimmed(
-            await evaluator.evaluateString(
-              infoInput,
-              source.ruleBookInfo.kind,
-              baseUrl: resp.finalUrl,
-              session: session,
-              cancelToken: cancelToken,
-            ),
-          );
-    final wordCountStr = source.ruleBookInfo.wordCount.isEmpty
+    var author = '';
+    if (source.ruleBookInfo.author.trim().isNotEmpty) {
+      author = await evaluator.evaluateString(
+        infoInput,
+        source.ruleBookInfo.author,
+        baseUrl: resp.finalUrl,
+        session: session,
+        cancelToken: cancelToken,
+      );
+      if (author.isEmpty && session.bookAuthor.isNotEmpty) {
+        author = session.bookAuthor;
+      }
+    } else {
+      author = session.bookAuthor;
+    }
+    session.bookAuthor = author;
+
+    String? kind;
+    if (source.ruleBookInfo.kind.trim().isNotEmpty) {
+      final rawKind = await evaluator.evaluateString(
+        infoInput,
+        source.ruleBookInfo.kind,
+        baseUrl: resp.finalUrl,
+        session: session,
+        cancelToken: cancelToken,
+      );
+      kind = _nullableTrimmed(rawKind) ?? _nullableTrimmed(session.bookKind);
+    } else {
+      kind = _nullableTrimmed(session.bookKind);
+    }
+    session.bookKind = kind ?? '';
+
+    var lastChapter = '';
+    if (source.ruleBookInfo.lastChapter.trim().isNotEmpty) {
+      lastChapter = await evaluator.evaluateString(
+        infoInput,
+        source.ruleBookInfo.lastChapter,
+        baseUrl: resp.finalUrl,
+        session: session,
+        cancelToken: cancelToken,
+      );
+      if (lastChapter.isEmpty && session.bookLastChapterName.isNotEmpty) {
+        lastChapter = session.bookLastChapterName;
+      }
+    } else {
+      lastChapter = session.bookLastChapterName;
+    }
+    session.bookLastChapterName = lastChapter;
+
+    var intro = '';
+    if (source.ruleBookInfo.intro.trim().isNotEmpty) {
+      final rawIntro = await evaluator.evaluateString(
+        infoInput,
+        source.ruleBookInfo.intro,
+        baseUrl: resp.finalUrl,
+        session: session,
+        cancelToken: cancelToken,
+      );
+      intro = _postProcessHtmlIfNeeded(rawIntro, source.ruleBookInfo.intro);
+      if (intro.isEmpty && session.bookIntro.isNotEmpty) {
+        intro = session.bookIntro;
+      }
+    } else {
+      intro = session.bookIntro;
+    }
+    session.bookIntro = intro;
+
+    String? coverUrl;
+    if (source.ruleBookInfo.coverUrl.trim().isNotEmpty) {
+      final rawCover = await evaluator.evaluateString(
+        infoInput,
+        source.ruleBookInfo.coverUrl,
+        baseUrl: resp.finalUrl,
+        session: session,
+        cancelToken: cancelToken,
+      );
+      coverUrl = _resolveOptional(
+        rawCover.trim().isNotEmpty ? rawCover : session.bookCoverUrl,
+        resp.finalUrl,
+      );
+    } else {
+      coverUrl = _resolveOptional(session.bookCoverUrl, resp.finalUrl);
+    }
+    session.bookCoverUrl = coverUrl ?? '';
+
+    final wordCountStr = source.ruleBookInfo.wordCount.trim().isEmpty
         ? ''
         : await evaluator.evaluateString(
             infoInput,
@@ -790,21 +919,28 @@ class LegadoCompatProvider implements ExplorableBookProvider {
             session: session,
             cancelToken: cancelToken,
           );
-    final rawTocUrl = source.ruleBookInfo.tocUrl.isEmpty
-        ? resp.finalUrl
-        : await evaluator.evaluateString(
-            infoInput,
-            source.ruleBookInfo.tocUrl,
-            baseUrl: resp.finalUrl,
-            session: session,
-            cancelToken: cancelToken,
-          );
+    var rawTocUrl = '';
+    if (source.ruleBookInfo.tocUrl.trim().isNotEmpty) {
+      rawTocUrl = await evaluator.evaluateString(
+        infoInput,
+        source.ruleBookInfo.tocUrl,
+        baseUrl: resp.finalUrl,
+        session: session,
+        cancelToken: cancelToken,
+      );
+      if (rawTocUrl.isEmpty && session.tocUrl.isNotEmpty) {
+        rawTocUrl = session.tocUrl;
+      }
+    } else {
+      rawTocUrl = session.tocUrl;
+    }
     final tocUrl = rawTocUrl.isEmpty
         ? resp.finalUrl
         : LegadoRuleEvaluator.resolveUrlSpec(rawTocUrl, resp.finalUrl);
     session.bookUrl = resp.finalUrl;
     session.tocUrl = tocUrl;
 
+    succeeded = true;
     sw.stop();
     return (
       detail: BookDetail(
@@ -830,7 +966,13 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       ),
     );
     } finally {
-      _syncSession(session);
+      if (succeeded) {
+        _syncSession(session);
+      } else {
+        _sourceVariable = session.sourceVariable;
+        _loginHeader = session.loginHeader;
+        _resetBookState();
+      }
     }
   }
 
@@ -854,9 +996,13 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       source.ruleToc.chapterUrl,
       source.ruleToc.nextTocUrl,
       source.ruleToc.preUpdateJs,
+      source.ruleToc.isVolume,
+      source.ruleToc.formatJs,
     ]);
 
-    final session = _createSession(tocUrl: tocUrl);
+    _chapterVarsByUrl.clear();
+    _chapterVarsByIndex.clear();
+    final session = _createSession(tocUrl: tocUrl, ruleUrl: tocUrl);
     try {
       final baseHeaders = await evaluator.evaluateHeaders(
       baseUrl: source.effectiveBaseUrl,
@@ -866,6 +1012,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
 
     final visitedUrls = <String>{};
     final chapters = <ChapterMeta>[];
+    final chapterVarsList = <Map<String, String>>[];
     final now = DateTime.now().toUtc();
     var pageCount = 0;
     var firstStatus = 200;
@@ -895,15 +1042,8 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       visitedUrls.add(canonicalKey);
       pageCount++;
 
-      final resp = await httpClient.request(
-        req.url,
-        method: req.method,
-        data: req.body,
-        headers: req.headers,
-        charsetOverride: req.charset,
-        rateLimitMs: effectiveRateLimitMs,
-        cancelToken: cancelToken,
-      );
+      final resp = await _performRequest(req, cancelToken: cancelToken);
+      session.ruleUrl = resp.finalUrl;
       if (pageCount == 1) {
         firstStatus = resp.statusCode;
         firstFinalUrl = resp.finalUrl;
@@ -947,15 +1087,61 @@ class LegadoCompatProvider implements ExplorableBookProvider {
         );
       }
 
+      final isVolumeRule = source.ruleToc.isVolume.trim();
+      final formatJsRaw = source.ruleToc.formatJs.trim();
       for (final block in blocksRes.items) {
         cancelToken?.throwIfCancelled();
-        final title = await evaluator.evaluateString(
+        session.chapterVars.clear();
+        session.chapterTitle = '';
+        session.chapterUrl = '';
+        session.chapterIndex = chapters.length;
+
+        if (isVolumeRule.isNotEmpty) {
+          final volVal = (await evaluator.evaluateString(
+            block,
+            isVolumeRule,
+            baseUrl: resp.finalUrl,
+            session: session,
+            cancelToken: cancelToken,
+          )).trim().toLowerCase();
+          if (volVal.isNotEmpty &&
+              volVal != 'false' &&
+              volVal != '0' &&
+              volVal != 'null' &&
+              volVal != 'undefined') {
+            continue;
+          }
+        }
+
+        var title = await evaluator.evaluateString(
           block,
           source.ruleToc.chapterName,
           baseUrl: resp.finalUrl,
           session: session,
           cancelToken: cancelToken,
         );
+        if (title.isEmpty) continue;
+
+        if (formatJsRaw.isNotEmpty) {
+          session.chapterTitle = title;
+          final formatRule =
+              formatJsRaw.contains('<js>') ||
+                  formatJsRaw.toLowerCase().startsWith('@js:')
+              ? formatJsRaw
+              : '@js:$formatJsRaw';
+          final formatted = (await evaluator.evaluateString(
+            title,
+            formatRule,
+            baseUrl: resp.finalUrl,
+            session: session,
+            cancelToken: cancelToken,
+          )).trim();
+          if (formatted.isNotEmpty) {
+            title = formatted;
+          }
+        }
+        session.chapterTitle = title;
+
         final rawUrl = source.ruleToc.chapterUrl.trim().isEmpty
             ? ''
             : await evaluator.evaluateString(
@@ -965,7 +1151,6 @@ class LegadoCompatProvider implements ExplorableBookProvider {
                 session: session,
                 cancelToken: cancelToken,
               );
-        if (title.isEmpty) continue;
         final resolvedUrl = rawUrl.isEmpty
             ? resp.finalUrl
             : (_isBareNonHttpIdentifier(rawUrl) &&
@@ -981,7 +1166,9 @@ class LegadoCompatProvider implements ExplorableBookProvider {
             updatedAt: now,
           ),
         );
+        chapterVarsList.add(Map<String, String>.from(session.chapterVars));
       }
+      session.chapterVars.clear();
 
       final nextTocRule = source.ruleToc.nextTocUrl.trim();
       if (nextTocRule.isNotEmpty) {
@@ -1008,9 +1195,24 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       }
     }
 
-    final finalChapters = reverseAll
+    final shouldReverse = reverseAll || session.reverseToc;
+    final finalChapters = shouldReverse
         ? _reindexChapters(chapters.reversed.toList(growable: false))
         : chapters;
+    final orderedVars = shouldReverse
+        ? chapterVarsList.reversed.toList(growable: false)
+        : chapterVarsList;
+    for (var i = 0; i < finalChapters.length; i++) {
+      final v = orderedVars[i];
+      if (v.isNotEmpty) {
+        _chapterVarsByIndex[i] = v;
+        final u = finalChapters[i].url;
+        if (u != null && u.isNotEmpty) {
+          _chapterVarsByUrl[_canonicalUrlKey(u)] = v;
+        }
+      }
+    }
+    session.totalChapterNum = finalChapters.length;
 
     sw.stop();
     return (
@@ -1056,14 +1258,22 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       source.rawHeader,
       source.jsLib,
       source.ruleContent.content,
+      source.ruleContent.title,
       source.ruleContent.nextContentUrl,
       source.ruleContent.replaceRegex,
     ]);
 
+    final urlKey = _canonicalUrlKey(rawChapterUrl);
+    final seededChapterVars =
+        _chapterVarsByIndex[chapter.chapterIndex] ?? _chapterVarsByUrl[urlKey];
     final session = _createSession(
       chapterTitle: chapter.title,
       chapterUrl: rawChapterUrl,
       chapterIndex: chapter.chapterIndex,
+      chapterVars: seededChapterVars != null
+          ? Map<String, String>.from(seededChapterVars)
+          : <String, String>{},
+      ruleUrl: rawChapterUrl,
     );
     try {
       final baseHeaders = await evaluator.evaluateHeaders(
@@ -1079,8 +1289,10 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     var firstStatus = 200;
     var firstFinalUrl = rawChapterUrl;
     var detectedCharset = 'utf-8';
+    var resolvedChapterTitle = chapter.title;
 
     final contentRule = source.ruleContent.content;
+    final contentTitleRule = source.ruleContent.title.trim();
     final contentStartsWithJs = _startsWithJsRule(contentRule);
 
     while (pendingQueue.isNotEmpty && pageCount < maxContentPages) {
@@ -1118,15 +1330,8 @@ class LegadoCompatProvider implements ExplorableBookProvider {
         visitedUrls.add(key);
         pageCount++;
 
-        final resp = await httpClient.request(
-          req.url,
-          method: req.method,
-          data: req.body,
-          headers: req.headers,
-          charsetOverride: req.charset,
-          rateLimitMs: effectiveRateLimitMs,
-          cancelToken: cancelToken,
-        );
+        final resp = await _performRequest(req, cancelToken: cancelToken);
+        session.ruleUrl = resp.finalUrl;
 
         if (pageCount == 1) {
           firstStatus = resp.statusCode;
@@ -1136,6 +1341,20 @@ class LegadoCompatProvider implements ExplorableBookProvider {
         }
         pageInput = resp.body;
         evalBaseUrl = resp.finalUrl;
+      }
+
+      if (pageCount == 1 && contentTitleRule.isNotEmpty) {
+        final extractedTitle = (await evaluator.evaluateString(
+          pageInput,
+          contentTitleRule,
+          baseUrl: evalBaseUrl,
+          session: session,
+          cancelToken: cancelToken,
+        )).trim();
+        if (extractedTitle.isNotEmpty) {
+          resolvedChapterTitle = extractedTitle;
+          session.chapterTitle = extractedTitle;
+        }
       }
 
       final pageText = await evaluator.evaluateString(
@@ -1177,16 +1396,15 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     var text = pageTexts.join('\n');
 
     final replaceRegexRaw = source.ruleContent.replaceRegex.trim();
-    if (replaceRegexRaw.isNotEmpty && text.isNotEmpty) {
-      final resolvedReplace = replaceRegexRaw
-          .replaceAll('{{chapter.title}}', chapter.title)
-          .replaceAll('{{book.name}}', session.bookName);
-      final lowerReplace = resolvedReplace.toLowerCase();
+    if (session.useReplaceRule &&
+        replaceRegexRaw.isNotEmpty &&
+        text.isNotEmpty) {
+      final lowerReplace = replaceRegexRaw.toLowerCase();
       final isJsReplace =
           lowerReplace.startsWith('@js:') || lowerReplace.startsWith('<js>');
-      final spec = (resolvedReplace.startsWith('##') || isJsReplace)
-          ? resolvedReplace
-          : '##$resolvedReplace';
+      final spec = (replaceRegexRaw.startsWith('##') || isJsReplace)
+          ? replaceRegexRaw
+          : '##$replaceRegexRaw';
       final replaceBaseUrl =
           SourceHttpClient.tryNormalizeHttpUri(firstFinalUrl) != null
           ? firstFinalUrl
@@ -1199,6 +1417,8 @@ class LegadoCompatProvider implements ExplorableBookProvider {
         cancelToken: cancelToken,
       );
     }
+
+    text = _postProcessHtmlIfNeeded(text, contentRule);
 
     if (text.trim().isEmpty) {
       throw SourceParseFailure(
@@ -1213,7 +1433,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     return (
       content: ChapterContent(
         chapterIndex: chapter.chapterIndex,
-        title: chapter.title,
+        title: resolvedChapterTitle,
         rawText: text,
         sourceUrl: firstFinalUrl,
         fetchedAt: DateTime.now().toUtc(),
@@ -1229,6 +1449,11 @@ class LegadoCompatProvider implements ExplorableBookProvider {
       ),
     );
     } finally {
+      if (session.chapterVars.isNotEmpty) {
+        final saved = Map<String, String>.from(session.chapterVars);
+        _chapterVarsByIndex[chapter.chapterIndex] = saved;
+        _chapterVarsByUrl[urlKey] = saved;
+      }
       _syncSession(session);
     }
   }
@@ -1247,9 +1472,10 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     }
 
     try {
+      session.bookUrl = resp.finalUrl;
       var infoInput = resp.body;
       if (infoRule.init.trim().isNotEmpty) {
-        final initVal = await evaluator.evaluateString(
+        final initVal = await evaluator.evaluateInitRule(
           infoInput,
           infoRule.init,
           baseUrl: resp.finalUrl,
@@ -1261,8 +1487,8 @@ class LegadoCompatProvider implements ExplorableBookProvider {
         }
       }
 
-      final title = infoRule.name.trim().isEmpty
-          ? ''
+      var title = infoRule.name.trim().isEmpty
+          ? session.bookName.trim()
           : (await evaluator.evaluateString(
               infoInput,
               infoRule.name,
@@ -1270,10 +1496,14 @@ class LegadoCompatProvider implements ExplorableBookProvider {
               session: session,
               cancelToken: cancelToken,
             )).trim();
+      if (title.isEmpty && infoRule.name.trim().isEmpty) {
+        title = session.bookName.trim();
+      }
       if (title.isEmpty) return null;
+      session.bookName = title;
 
-      final author = infoRule.author.trim().isEmpty
-          ? ''
+      var author = infoRule.author.trim().isEmpty
+          ? session.bookAuthor.trim()
           : (await evaluator.evaluateString(
               infoInput,
               infoRule.author,
@@ -1281,9 +1511,81 @@ class LegadoCompatProvider implements ExplorableBookProvider {
               session: session,
               cancelToken: cancelToken,
             )).trim();
+      if (author.isEmpty && session.bookAuthor.trim().isNotEmpty) {
+        author = session.bookAuthor.trim();
+      }
+      session.bookAuthor = author;
 
-      final tocUrl = infoRule.tocUrl.trim().isEmpty
-          ? ''
+      String? kind;
+      if (infoRule.kind.trim().isNotEmpty) {
+        final rawKind = await evaluator.evaluateString(
+          infoInput,
+          infoRule.kind,
+          baseUrl: resp.finalUrl,
+          session: session,
+          cancelToken: cancelToken,
+        );
+        kind = _nullableTrimmed(rawKind) ?? _nullableTrimmed(session.bookKind);
+      } else {
+        kind = _nullableTrimmed(session.bookKind);
+      }
+      session.bookKind = kind ?? '';
+
+      var lastChapter = '';
+      if (infoRule.lastChapter.trim().isNotEmpty) {
+        lastChapter = await evaluator.evaluateString(
+          infoInput,
+          infoRule.lastChapter,
+          baseUrl: resp.finalUrl,
+          session: session,
+          cancelToken: cancelToken,
+        );
+        if (lastChapter.isEmpty && session.bookLastChapterName.isNotEmpty) {
+          lastChapter = session.bookLastChapterName;
+        }
+      } else {
+        lastChapter = session.bookLastChapterName;
+      }
+      session.bookLastChapterName = lastChapter;
+
+      var intro = '';
+      if (infoRule.intro.trim().isNotEmpty) {
+        final rawIntro = await evaluator.evaluateString(
+          infoInput,
+          infoRule.intro,
+          baseUrl: resp.finalUrl,
+          session: session,
+          cancelToken: cancelToken,
+        );
+        intro = _postProcessHtmlIfNeeded(rawIntro, infoRule.intro);
+        if (intro.isEmpty && session.bookIntro.isNotEmpty) {
+          intro = session.bookIntro;
+        }
+      } else {
+        intro = session.bookIntro;
+      }
+      session.bookIntro = intro;
+
+      String? coverUrl;
+      if (infoRule.coverUrl.trim().isNotEmpty) {
+        final rawCover = await evaluator.evaluateString(
+          infoInput,
+          infoRule.coverUrl,
+          baseUrl: resp.finalUrl,
+          session: session,
+          cancelToken: cancelToken,
+        );
+        coverUrl = _resolveOptional(
+          rawCover.trim().isNotEmpty ? rawCover : session.bookCoverUrl,
+          resp.finalUrl,
+        );
+      } else {
+        coverUrl = _resolveOptional(session.bookCoverUrl, resp.finalUrl);
+      }
+      session.bookCoverUrl = coverUrl ?? '';
+
+      var rawTocUrl = infoRule.tocUrl.trim().isEmpty
+          ? session.tocUrl.trim()
           : (await evaluator.evaluateString(
               infoInput,
               infoRule.tocUrl,
@@ -1291,55 +1593,20 @@ class LegadoCompatProvider implements ExplorableBookProvider {
               session: session,
               cancelToken: cancelToken,
             )).trim();
+      if (rawTocUrl.isEmpty && session.tocUrl.trim().isNotEmpty) {
+        rawTocUrl = session.tocUrl.trim();
+      }
 
       final matchedCondition =
           redirected ||
           (keyword.trim().isNotEmpty && title.contains(keyword.trim())) ||
-          tocUrl.isNotEmpty ||
+          rawTocUrl.isNotEmpty ||
           author.isNotEmpty;
       if (!matchedCondition) return null;
 
-      final coverUrl = infoRule.coverUrl.trim().isEmpty
-          ? null
-          : _resolveOptional(
-              await evaluator.evaluateString(
-                infoInput,
-                infoRule.coverUrl,
-                baseUrl: resp.finalUrl,
-                session: session,
-                cancelToken: cancelToken,
-              ),
-              resp.finalUrl,
-            );
-      final intro = infoRule.intro.trim().isEmpty
-          ? ''
-          : await evaluator.evaluateString(
-              infoInput,
-              infoRule.intro,
-              baseUrl: resp.finalUrl,
-              session: session,
-              cancelToken: cancelToken,
-            );
-      final lastChapter = infoRule.lastChapter.trim().isEmpty
-          ? ''
-          : await evaluator.evaluateString(
-              infoInput,
-              infoRule.lastChapter,
-              baseUrl: resp.finalUrl,
-              session: session,
-              cancelToken: cancelToken,
-            );
-      final kind = infoRule.kind.trim().isEmpty
-          ? null
-          : _nullableTrimmed(
-              await evaluator.evaluateString(
-                infoInput,
-                infoRule.kind,
-                baseUrl: resp.finalUrl,
-                session: session,
-                cancelToken: cancelToken,
-              ),
-            );
+      session.tocUrl = rawTocUrl.isEmpty
+          ? resp.finalUrl
+          : LegadoRuleEvaluator.resolveUrlSpec(rawTocUrl, resp.finalUrl);
 
       return BookSearchItem(
         sourceId: providerId,
@@ -1429,5 +1696,154 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     final cleaned = raw.replaceAll(RegExp(r'[^0-9]'), '');
     if (cleaned.isEmpty) return null;
     return int.tryParse(cleaned);
+  }
+
+  static final RegExp _htmlTagOrEntityPattern = RegExp(
+    r'<(?:/?[a-zA-Z][a-zA-Z0-9]*\b[^>]*>|br\s*/?>)|&(?:#\d+|#x[0-9a-fA-F]+|nbsp|amp|lt|gt|quot|apos|ldquo|rdquo|mdash|hellip);',
+  );
+
+  static String _postProcessHtmlIfNeeded(String text, String rule) {
+    if (text.isEmpty || rule.trim().isEmpty) return text;
+    final lower = rule.toLowerCase();
+    final hasRawHtml = lower.contains('@html') || lower.contains('@all');
+    if (!hasRawHtml) return text;
+    final hasPostProc =
+        rule.contains('##') || lower.contains('<js>') || lower.contains('@js:');
+    if (!hasPostProc) return text;
+    if (!_htmlTagOrEntityPattern.hasMatch(text)) return text;
+    return LegadoSelectorEngine.htmlToParagraphs(text);
+  }
+
+  Future<HttpFetchResult> _performRequest(
+    LegadoRequestSpec req, {
+    CancellationToken? cancelToken,
+  }) async {
+    final trimmedUrl = req.url.trim();
+    if (trimmedUrl.length >= 5 &&
+        trimmedUrl.substring(0, 5).toLowerCase() == 'data:') {
+      return _decodeDataUrl(trimmedUrl, explicitCharset: req.charset);
+    }
+    return httpClient.request(
+      req.url,
+      method: req.method,
+      data: req.body,
+      headers: req.headers,
+      charsetOverride: req.charset,
+      rateLimitMs: effectiveRateLimitMs,
+      useCookieJar: source.enabledCookieJar,
+      cancelToken: cancelToken,
+    );
+  }
+
+  HttpFetchResult _decodeDataUrl(String dataUrl, {String? explicitCharset}) {
+    final rest = dataUrl.substring(5);
+    final commaIdx = rest.indexOf(',');
+    if (commaIdx == -1) {
+      throw SourceParseFailure(
+        message: 'Malformed data: URL missing comma separator',
+        sourceId: providerId,
+        step: 'request',
+      );
+    }
+
+    final metaRaw = rest.substring(0, commaIdx);
+    final payload = rest.substring(commaIdx + 1);
+    final metaParts = metaRaw.split(';');
+    var isBase64 = false;
+    String? urlCharset;
+    final mediaParts = <String>[];
+    for (var i = 0; i < metaParts.length; i++) {
+      final part = metaParts[i].trim();
+      if (part.isEmpty) continue;
+      final lower = part.toLowerCase();
+      if (i == metaParts.length - 1 && lower == 'base64') {
+        isBase64 = true;
+        continue;
+      }
+      if (lower.startsWith('charset=')) {
+        urlCharset = part.substring('charset='.length).trim();
+      }
+      mediaParts.add(part);
+    }
+    final mediaType = mediaParts.join(';');
+
+    final Uint8List rawBytes;
+    if (isBase64) {
+      var b64 = payload.replaceAll(RegExp(r'\s+'), '');
+      if (b64.contains('%')) {
+        try {
+          b64 = Uri.decodeComponent(b64).replaceAll(RegExp(r'\s+'), '');
+        } catch (_) {}
+      }
+      final rem = b64.length % 4;
+      if (rem != 0) {
+        b64 = b64 + ('=' * (4 - rem));
+      }
+      rawBytes = Uint8List.fromList(base64.decode(b64));
+    } else {
+      final effectiveCharset =
+          (explicitCharset ?? urlCharset ?? '').trim();
+      final builder = BytesBuilder(copy: false);
+      var i = 0;
+      while (i < payload.length) {
+        final cu = payload.codeUnitAt(i);
+        if (cu == 0x25 /* % */ && i + 2 < payload.length) {
+          final hi = _hexNibble(payload.codeUnitAt(i + 1));
+          final lo = _hexNibble(payload.codeUnitAt(i + 2));
+          if (hi >= 0 && lo >= 0) {
+            builder.addByte((hi << 4) | lo);
+            i += 3;
+            continue;
+          }
+        }
+        // Preserve surrogate pairs / multi-byte non-ASCII chars cleanly in declared charset.
+        if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < payload.length) {
+          final low = payload.codeUnitAt(i + 1);
+          if (low >= 0xDC00 && low <= 0xDFFF) {
+            builder.add(
+              SourceHttpClient.encodeTextBytes(
+                payload.substring(i, i + 2),
+                charset: effectiveCharset,
+              ),
+            );
+            i += 2;
+            continue;
+          }
+        }
+        if (cu < 0x80) {
+          builder.addByte(cu);
+        } else {
+          builder.add(
+            SourceHttpClient.encodeTextBytes(
+              payload.substring(i, i + 1),
+              charset: effectiveCharset,
+            ),
+          );
+        }
+        i++;
+      }
+      rawBytes = builder.toBytes();
+    }
+
+    final decoded = SourceHttpClient.decodeResponseBytes(
+      rawBytes,
+      explicitCharset: explicitCharset ?? urlCharset,
+      contentTypeHeader: mediaType,
+    );
+    return HttpFetchResult(
+      statusCode: 200,
+      finalUrl: dataUrl,
+      body: decoded.text,
+      rawBytes: rawBytes,
+      detectedCharset: decoded.charsetName,
+      headers: const <String, String>{},
+    );
+  }
+
+  static int _hexNibble(int codeUnit) {
+    if (codeUnit >= 0x30 && codeUnit <= 0x39) return codeUnit - 0x30;
+    if (codeUnit >= 0x41 && codeUnit <= 0x46) return codeUnit - 0x41 + 10;
+    if (codeUnit >= 0x61 && codeUnit <= 0x66) return codeUnit - 0x61 + 10;
+    return -1;
   }
 }

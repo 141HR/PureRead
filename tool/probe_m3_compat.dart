@@ -106,6 +106,9 @@ class _TrackingHttpClient extends SourceHttpClient {
     String? charsetOverride,
     int? rateLimitMs,
     Duration? timeout,
+    bool followRedirects = true,
+    bool ignoreHttpErrors = false,
+    bool useCookieJar = true,
     CancellationToken? cancelToken,
   }) async {
     final normalizedReq = SourceHttpClient.tryNormalizeHttpUri(url)?.toString() ?? url;
@@ -118,6 +121,9 @@ class _TrackingHttpClient extends SourceHttpClient {
         charsetOverride: charsetOverride,
         rateLimitMs: rateLimitMs,
         timeout: timeout,
+        followRedirects: followRedirects,
+        ignoreHttpErrors: ignoreHttpErrors,
+        useCookieJar: useCookieJar,
         cancelToken: cancelToken,
       );
       if (cancelToken != null) {

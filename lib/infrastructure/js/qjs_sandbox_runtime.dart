@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:charset/charset.dart';
 import 'package:qjs/qjs.dart' as qjs;
 
 import '../../domain/domain.dart';
+import '../../engine/source_engine/parsing/chinese_t2s_converter.dart';
 import 'js_crypto_helpers.dart';
 
 typedef HostSyncCallback = Object? Function(List<Object?> args);
@@ -380,11 +382,128 @@ class QjsSandboxRuntime implements JsRuntime {
 
     hostObj['strToBytes'] = qjs.JSFunction.createFromHostFunction(
       rt,
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
+        final input = args.isEmpty ? '' : _jsToString(innerRt, args[0]);
+        final charset = args.length > 1
+            ? (_jsToOptionalString(innerRt, args[1]) ?? '').toLowerCase()
+            : '';
+        if (charset == 'iso-8859-1' || charset == 'latin1') {
+          return Uint8List.fromList(latin1.encode(input));
+        }
+        if (charset == 'gbk' || charset == 'gb2312' || charset == 'gb18030') {
+          return Uint8List.fromList(gbk.encode(input));
+        }
+        return Uint8List.fromList(utf8.encode(input));
+      }),
+      name: 'strToBytes',
+    ).asValue;
+
+    hostObj['bytesToUtf8'] = qjs.JSFunction.createFromHostFunction(
+      rt,
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
+        final dataArg = args.isNotEmpty ? _jsToDart(innerRt, args[0]) : null;
+        final bytes = JsCryptoHelpers.coerceBytes(dataArg, name: 'data');
+        final charset = args.length > 1
+            ? (_jsToOptionalString(innerRt, args[1]) ?? '').toLowerCase()
+            : '';
+        if (charset == 'iso-8859-1' || charset == 'latin1') {
+          return latin1.decode(bytes);
+        }
+        if (charset == 'gbk' || charset == 'gb2312' || charset == 'gb18030') {
+          return gbk.decode(bytes);
+        }
+        return utf8.decode(bytes, allowMalformed: true);
+      }),
+      name: 'bytesToUtf8',
+    ).asValue;
+
+    hostObj['bytesToBase64'] = qjs.JSFunction.createFromHostFunction(
+      rt,
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
+        final dataArg = args.isNotEmpty ? _jsToDart(innerRt, args[0]) : null;
+        final bytes = JsCryptoHelpers.coerceBytes(dataArg, name: 'data');
+        return base64Encode(bytes);
+      }),
+      name: 'bytesToBase64',
+    ).asValue;
+
+    hostObj['gunzipBytes'] = qjs.JSFunction.createFromHostFunction(
+      rt,
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
+        final dataArg = args.isNotEmpty ? _jsToDart(innerRt, args[0]) : null;
+        final bytes = JsCryptoHelpers.coerceBytes(dataArg, name: 'data');
+        return JsCryptoHelpers.unGzipBytes(bytes);
+      }),
+      name: 'gunzipBytes',
+    ).asValue;
+
+    hostObj['gzipBytes'] = qjs.JSFunction.createFromHostFunction(
+      rt,
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
+        final dataArg = args.isNotEmpty ? _jsToDart(innerRt, args[0]) : null;
+        final bytes = JsCryptoHelpers.coerceBytes(dataArg, name: 'data');
+        return JsCryptoHelpers.gzipBytes(bytes);
+      }),
+      name: 'gzipBytes',
+    ).asValue;
+
+    hostObj['digestBytes'] = qjs.JSFunction.createFromHostFunction(
+      rt,
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
+        final dataArg = args.isNotEmpty ? _jsToDart(innerRt, args[0]) : null;
+        final algo = args.length > 1
+            ? (_jsToOptionalString(innerRt, args[1]) ?? '')
+            : '';
+        return JsCryptoHelpers.digestBytes(
+          JsCryptoHelpers.coerceBytes(dataArg, name: 'data'),
+          algo,
+        );
+      }),
+      name: 'digestBytes',
+    ).asValue;
+
+    hostObj['hmacBytes'] = qjs.JSFunction.createFromHostFunction(
+      rt,
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
+        final dataArg = args.isNotEmpty ? _jsToDart(innerRt, args[0]) : null;
+        final keyArg = args.length > 1 ? _jsToDart(innerRt, args[1]) : null;
+        final algo = args.length > 2
+            ? (_jsToOptionalString(innerRt, args[2]) ?? '')
+            : '';
+        if (keyArg == null) {
+          throw ArgumentError('HMAC key must not be null or undefined.');
+        }
+        return JsCryptoHelpers.hmacBytes(
+          JsCryptoHelpers.coerceBytes(dataArg, name: 'data'),
+          JsCryptoHelpers.coerceBytes(keyArg, name: 'key'),
+          algo,
+        );
+      }),
+      name: 'hmacBytes',
+    ).asValue;
+
+    hostObj['t2s'] = qjs.JSFunction.createFromHostFunction(
+      rt,
       (innerRt, _, args) {
         final input = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-        return _dartToJs(innerRt, utf8.encode(input));
+        return qjs.JSValue.string(
+          innerRt,
+          ChineseT2SConverter.traditionalToSimplified(input),
+        );
       },
-      name: 'strToBytes',
+      name: 't2s',
+    ).asValue;
+
+    hostObj['s2t'] = qjs.JSFunction.createFromHostFunction(
+      rt,
+      (innerRt, _, args) {
+        final input = args.isEmpty ? '' : _jsToString(innerRt, args.first);
+        return qjs.JSValue.string(
+          innerRt,
+          ChineseT2SConverter.simplifiedToTraditional(input),
+        );
+      },
+      name: 's2t',
     ).asValue;
 
     hostObj['base64DecodeBytes'] = qjs.JSFunction.createFromHostFunction(

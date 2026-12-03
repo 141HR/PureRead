@@ -316,14 +316,52 @@ void main() {
       },
     );
 
-    test('still rejects non-Jsoup Rhino APIs in classifier and evaluator guards', () {
+    test('allows and emulates safe Rhino subset (System.currentTimeMillis, Thread.sleep, JavaImporter, Base64, Cipher, Hutool)', () async {
       for (final snippet in <String>[
-        '<js>Packages.java.lang.System.currentTimeMillis()</js>',
-        '<js>java.lang.Thread.sleep(10)</js>',
+        '<js>String(Packages.java.lang.System.currentTimeMillis())</js>',
+        '<js>java.lang.Thread.sleep(10); "awake"</js>',
+        '<js>var imp = new JavaImporter(Packages.javax.crypto, Packages.javax.crypto.spec); with (imp) { Cipher.getInstance("AES/ECB/PKCS5Padding"); "ok"; }</js>',
+      ]) {
+        final src = LegadoBookSource.fromJson(<String, Object?>{
+          'bookSourceName': 'SafeRhino',
+          'bookSourceUrl': 'https://example.com',
+          'bookSourceType': 0,
+          'searchUrl': '/s?q={{key}}',
+          'ruleSearch': <String, Object?>{
+            'bookList': 'li',
+            'name': snippet,
+            'bookUrl': 'a@href',
+          },
+        });
+        final classification = LegadoSourceParser.classifySource(
+          src,
+          src.rawJson,
+        );
+        expect(
+          classification.compatibility,
+          LegadoCompatibilityStatus.supported,
+          reason: snippet,
+        );
+
+        const evaluator = LegadoRuleEvaluator(sourceId: 'safe-rhino');
+        evaluator.guardUnsupportedRules(<String?>[snippet]);
+        final out = await evaluator.evaluateString(
+          'seed',
+          snippet,
+          baseUrl: 'https://example.com',
+        );
+        expect(out.trim().isNotEmpty, isTrue, reason: snippet);
+      }
+    });
+
+    test('still rejects non-allowlisted Rhino APIs in classifier and evaluator guards', () {
+      for (final snippet in <String>[
         '<js>new java.net.URL("https://a.b")</js>',
         '<js>java.io.File("/tmp/x")</js>',
         '<js>new java.util.HashMap()</js>',
         '<js>importClass(java.util.Date)</js>',
+        '<js>new okhttp3.OkHttpClient()</js>',
+        '<js>java.security.MessageDigest.getInstance("MD5")</js>',
       ]) {
         final src = LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'BadRhino',

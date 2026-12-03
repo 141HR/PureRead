@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../../../domain/entities/explore_category.dart';
 import 'legado_source.dart';
 
@@ -37,11 +39,36 @@ class LegadoExploreParser {
     return List<ExploreCategory>.unmodifiable(categories);
   }
 
+  static Iterable<dynamic> _expandJsonArrayEntries(List<dynamic> list) sync* {
+    for (final item in list) {
+      if (item is String) {
+        final t = item.trim();
+        if ((t.startsWith('{') && t.endsWith('}')) ||
+            (t.startsWith('[') && t.endsWith(']'))) {
+          try {
+            final decoded = jsonDecode(t);
+            if (decoded is List) {
+              yield* _expandJsonArrayEntries(decoded);
+              continue;
+            }
+            if (decoded is Map) {
+              yield decoded;
+              continue;
+            }
+          } catch (_) {
+            // Fall through to plain text entry parsing.
+          }
+        }
+      }
+      yield item;
+    }
+  }
+
   static List<ExploreCategory> _parseJsonArray(List<dynamic> jsonList) {
     final categories = <ExploreCategory>[];
     String? currentGroup;
 
-    for (final entry in jsonList) {
+    for (final entry in _expandJsonArrayEntries(jsonList)) {
       if (entry is String) {
         currentGroup = _appendTextEntry(entry, currentGroup, categories);
         continue;

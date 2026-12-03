@@ -1,8 +1,9 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 /// Supported symmetric block-cipher algorithms for [JsCryptoHelpers].
-enum SymmetricAlgorithm { aes, des }
+enum SymmetricAlgorithm { aes, des, desede }
 
 /// Supported symmetric block-cipher chaining modes.
 enum SymmetricMode { ecb, cbc }
@@ -26,7 +27,11 @@ class SymmetricTransformation {
 
   /// Canonical transformation string (`"AES/CBC/PKCS5Padding"`).
   String get canonical {
-    final algo = algorithm == SymmetricAlgorithm.aes ? 'AES' : 'DES';
+    final algo = switch (algorithm) {
+      SymmetricAlgorithm.aes => 'AES',
+      SymmetricAlgorithm.des => 'DES',
+      SymmetricAlgorithm.desede => 'DESede',
+    };
     final modeName = mode == SymmetricMode.cbc ? 'CBC' : 'ECB';
     final padName = switch (padding) {
       SymmetricPadding.pkcs5 => 'PKCS5Padding',
@@ -38,8 +43,8 @@ class SymmetricTransformation {
   }
 
   /// Parses transformations such as `"AES/CBC/PKCS5Padding"`, `"AES"`, or
-  /// `"DES/ECB/ZeroPadding"` with explicit [ArgumentError] on unsupported
-  /// values.
+  /// `"DES/ECB/ZeroPadding"`, or `"DESede/CBC/PKCS5Padding"` with explicit
+  /// [ArgumentError] on unsupported values.
   factory SymmetricTransformation.parse(
     String? transformation, {
     SymmetricAlgorithm defaultAlgorithm = SymmetricAlgorithm.aes,
@@ -70,11 +75,16 @@ class SymmetricTransformation {
         algorithm = SymmetricAlgorithm.aes;
       case 'DES':
         algorithm = SymmetricAlgorithm.des;
+      case 'DESEDE':
+      case '3DES':
+      case 'TRIPLE_DES':
+      case 'TRIPLEDES':
+        algorithm = SymmetricAlgorithm.desede;
       default:
         throw ArgumentError.value(
           transformation,
           'transformation',
-          'Unsupported symmetric algorithm "${parts[0]}". Expected AES or DES.',
+          'Unsupported symmetric algorithm "${parts[0]}". Expected AES, DES, or DESede.',
         );
     }
 
@@ -112,6 +122,7 @@ class SymmetricTransformation {
       case 'ZEROS':
       case 'ZEROPADDING':
       case 'ZEROSPADDING':
+      case 'ZEROBYTEPADDING':
         padding = SymmetricPadding.zero;
       case 'NO':
       case 'NONE':
@@ -542,6 +553,17 @@ class JsCryptoHelpers {
     return utf8.decode(bytes, allowMalformed: true);
   }
 
+  /// Decompresses gzip-compressed [data] bytes.
+  static Uint8List unGzipBytes(List<int> data) {
+    if (data.isEmpty) return Uint8List(0);
+    return Uint8List.fromList(gzip.decode(data));
+  }
+
+  /// Compresses [data] bytes using gzip.
+  static Uint8List gzipBytes(List<int> data) {
+    return Uint8List.fromList(gzip.encode(data));
+  }
+
   /// Validates [key] and [transformation] upfront and returns the parsed spec.
   static SymmetricTransformation validateSymmetricConfig({
     required List<int> key,
@@ -861,18 +883,25 @@ class JsCryptoHelpers {
   }
 
   static void _validateKeyLength(SymmetricAlgorithm algorithm, int length) {
-    if (algorithm == SymmetricAlgorithm.aes) {
-      if (length != 16 && length != 24 && length != 32) {
-        throw ArgumentError(
-          'Invalid AES key length: expected 16, 24, or 32 bytes, got $length bytes.',
-        );
-      }
-    } else {
-      if (length != 8) {
-        throw ArgumentError(
-          'Invalid DES key length: expected 8 bytes, got $length bytes.',
-        );
-      }
+    switch (algorithm) {
+      case SymmetricAlgorithm.aes:
+        if (length != 16 && length != 24 && length != 32) {
+          throw ArgumentError(
+            'Invalid AES key length: expected 16, 24, or 32 bytes, got $length bytes.',
+          );
+        }
+      case SymmetricAlgorithm.des:
+        if (length != 8) {
+          throw ArgumentError(
+            'Invalid DES key length: expected 8 bytes, got $length bytes.',
+          );
+        }
+      case SymmetricAlgorithm.desede:
+        if (length != 16 && length != 24) {
+          throw ArgumentError(
+            'Invalid DESede (3DES) key length: expected 16 or 24 bytes, got $length bytes.',
+          );
+        }
     }
   }
 
@@ -971,6 +1000,33 @@ class JsCryptoHelpers {
       return encrypt
           ? (block) => _aesEncryptBlock(block, roundKeys, nr)
           : (block) => _aesDecryptBlock(block, roundKeys, nr);
+    }
+    if (algorithm == SymmetricAlgorithm.desede) {
+      final k1 = Uint8List.sublistView(key, 0, 8);
+      final k2 = Uint8List.sublistView(key, 8, 16);
+      final k3 = key.length >= 24 ? Uint8List.sublistView(key, 16, 24) : k1;
+      final s1 = _desGenerateSubkeys(k1);
+      final s2 = _desGenerateSubkeys(k2);
+      final s3 = _desGenerateSubkeys(k3);
+      return encrypt
+          ? (block) => _desProcessBlock(
+              _desProcessBlock(
+                _desProcessBlock(block, s1, encrypt: true),
+                s2,
+                encrypt: false,
+              ),
+              s3,
+              encrypt: true,
+            )
+          : (block) => _desProcessBlock(
+              _desProcessBlock(
+                _desProcessBlock(block, s3, encrypt: false),
+                s2,
+                encrypt: true,
+              ),
+              s1,
+              encrypt: false,
+            );
     }
     final subkeys = _desGenerateSubkeys(key);
     return encrypt

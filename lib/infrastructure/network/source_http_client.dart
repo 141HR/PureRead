@@ -14,20 +14,24 @@ import '../../domain/domain.dart';
 /// Result returned by [SourceHttpClient.request].
 class HttpFetchResult {
   final String body;
+  final Uint8List rawBytes;
   final int statusCode;
   final String finalUrl;
   final String detectedCharset;
   final Map<String, String> headers;
+  final Map<String, String> cookies;
   final String? redirectLocation;
 
-  const HttpFetchResult({
+  HttpFetchResult({
     required this.body,
     required this.statusCode,
     required this.finalUrl,
     required this.detectedCharset,
     required this.headers,
+    Uint8List? rawBytes,
+    this.cookies = const <String, String>{},
     this.redirectLocation,
-  });
+  }) : rawBytes = rawBytes ?? Uint8List(0);
 }
 
 /// Cookie container maintaining strictly isolated [CookieJar] instances per
@@ -213,7 +217,7 @@ class SourceHttpClient {
            ) {
     if (!_dio.interceptors.any((i) => i is CookieManager)) {
       _dio.interceptors.add(
-        CookieManager(this.cookieJar, ignoreInvalidCookies: true),
+        _ConditionalCookieManager(this.cookieJar, ignoreInvalidCookies: true),
       );
     }
   }
@@ -252,6 +256,10 @@ class SourceHttpClient {
     if (trimmed.isEmpty) {
       return tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl.trim();
     }
+    if (trimmed.length >= 5 &&
+        trimmed.substring(0, 5).toLowerCase() == 'data:') {
+      return trimmed;
+    }
 
     final parsedTarget = Uri.tryParse(trimmed);
     if (parsedTarget != null && parsedTarget.hasScheme) {
@@ -288,6 +296,9 @@ class SourceHttpClient {
     String? charsetOverride,
     int? rateLimitMs,
     Duration? timeout,
+    bool followRedirects = true,
+    bool ignoreHttpErrors = false,
+    bool useCookieJar = true,
     CancellationToken? cancelToken,
   }) async {
     cancelToken?.throwIfCancelled();
@@ -329,23 +340,29 @@ class SourceHttpClient {
 
       final response = await _dio.requestUri<List<int>>(
         normalizedUri,
-        data: data,
+        data: upperMethod == 'HEAD' ? null : data,
         cancelToken: dioCancel,
         options: Options(
           method: upperMethod,
           headers: mergedHeaders,
           responseType: ResponseType.bytes,
-          followRedirects: true,
-          maxRedirects: 5,
-          sendTimeout: data != null ? timeout : null,
+          followRedirects: followRedirects,
+          maxRedirects: followRedirects ? 5 : 0,
+          validateStatus: ignoreHttpErrors
+              ? (status) => status != null
+              : null,
+          sendTimeout: (upperMethod != 'HEAD' && data != null) ? timeout : null,
           receiveTimeout: timeout,
+          extra: useCookieJar
+              ? null
+              : const <String, Object?>{'useCookieJar': false},
         ),
       );
 
       cancelToken?.throwIfCancelled();
 
       final statusCode = response.statusCode ?? 0;
-      if (statusCode >= 400 || statusCode == 0) {
+      if (!ignoreHttpErrors && (statusCode >= 400 || statusCode == 0)) {
         throw NetworkFailure(
           message: 'HTTP $statusCode from $normalizedUri',
           statusCode: statusCode == 0 ? null : statusCode,
@@ -353,13 +370,17 @@ class SourceHttpClient {
         );
       }
 
-      final rawBytes = Uint8List.fromList(response.data ?? const <int>[]);
+      final rawBytes = upperMethod == 'HEAD'
+          ? Uint8List(0)
+          : Uint8List.fromList(response.data ?? const <int>[]);
       final contentType = response.headers.value(Headers.contentTypeHeader);
-      final decoded = decodeResponseBytes(
-        rawBytes,
-        explicitCharset: charsetOverride,
-        contentTypeHeader: contentType,
-      );
+      final decoded = upperMethod == 'HEAD'
+          ? (text: '', charsetName: 'utf-8')
+          : decodeResponseBytes(
+              rawBytes,
+              explicitCharset: charsetOverride,
+              contentTypeHeader: contentType,
+            );
 
       final flatHeaders = <String, String>{};
       response.headers.forEach((name, values) {
@@ -377,12 +398,40 @@ class SourceHttpClient {
       final finalUri = rawFinalUri.isEmpty
           ? normalizedUri.toString()
           : resolveUrl(rawFinalUri, normalizedUri.toString());
+
+      final cookiesMap = <String, String>{};
+      final cookieLookupUri = tryNormalizeHttpUri(finalUri) ?? normalizedUri;
+      final jarCookies = useCookieJar
+          ? await cookieJar.loadForRequest(cookieLookupUri)
+          : const <Cookie>[];
+      for (final c in jarCookies) {
+        if (c.name.isNotEmpty) {
+          cookiesMap[c.name] = c.value;
+        }
+      }
+      final setCookieValues =
+          response.headers.map[HttpHeaders.setCookieHeader];
+      if (setCookieValues != null) {
+        for (final rawSetCookie in setCookieValues) {
+          try {
+            final parsed = Cookie.fromSetCookieValue(rawSetCookie);
+            if (parsed.name.isNotEmpty) {
+              cookiesMap[parsed.name] = parsed.value;
+            }
+          } on HttpException {
+            // Ignore malformed Set-Cookie header entries gracefully.
+          }
+        }
+      }
+
       return HttpFetchResult(
         body: decoded.text,
+        rawBytes: rawBytes,
         statusCode: statusCode,
         finalUrl: finalUri,
         detectedCharset: decoded.charsetName,
         headers: flatHeaders,
+        cookies: Map<String, String>.unmodifiable(cookiesMap),
         redirectLocation: redirectLocation,
       );
     } on AppFailure {
@@ -499,6 +548,23 @@ class SourceHttpClient {
       return _percentEncodeBytes(bytes);
     }
     return Uri.encodeQueryComponent(value);
+  }
+
+  /// Encodes [text] into bytes using [charset] (`gbk`/`gb2312`/`gb18030`,
+  /// `latin1`/`iso-8859-1`, or UTF-8 by default).
+  static List<int> encodeTextBytes(String text, {String? charset}) {
+    final norm = _normalizeCharsetName(charset);
+    if (norm == 'gbk' || norm == 'gb2312' || norm == 'gb18030') {
+      return gbk.encode(text);
+    }
+    if (norm == 'latin1' || norm == 'iso-8859-1') {
+      try {
+        return latin1.encode(text);
+      } on ArgumentError {
+        return utf8.encode(text);
+      }
+    }
+    return utf8.encode(text);
   }
 
   static String _percentEncodeBytes(List<int> bytes) {
@@ -822,5 +888,48 @@ class SourceHttpClient {
 
   void close() {
     _dio.close(force: true);
+  }
+}
+
+class _ConditionalCookieManager extends CookieManager {
+  _ConditionalCookieManager(
+    super.cookieJar, {
+    super.ignoreInvalidCookies = false,
+  });
+
+  static bool _shouldUseCookieJar(RequestOptions options) =>
+      options.extra['useCookieJar'] != false;
+
+  @override
+  Future<void> onRequest(
+    RequestOptions options,
+    RequestInterceptorHandler handler,
+  ) {
+    if (!_shouldUseCookieJar(options)) {
+      handler.next(options);
+      return Future<void>.value();
+    }
+    return super.onRequest(options, handler);
+  }
+
+  @override
+  Future<void> onResponse(
+    Response<dynamic> response,
+    ResponseInterceptorHandler handler,
+  ) {
+    if (!_shouldUseCookieJar(response.requestOptions)) {
+      handler.next(response);
+      return Future<void>.value();
+    }
+    return super.onResponse(response, handler);
+  }
+
+  @override
+  Future<void> onError(DioException err, ErrorInterceptorHandler handler) {
+    if (!_shouldUseCookieJar(err.requestOptions)) {
+      handler.next(err);
+      return Future<void>.value();
+    }
+    return super.onError(err, handler);
   }
 }

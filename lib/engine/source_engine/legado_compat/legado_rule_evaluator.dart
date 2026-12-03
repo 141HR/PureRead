@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -9,6 +10,9 @@ import '../../../infrastructure/js/qjs_sandbox_runtime.dart';
 import '../../../infrastructure/network/source_http_client.dart';
 import '../parsing/legado_jsoup_bridge.dart';
 import '../parsing/legado_selector_engine.dart';
+import 'legado_cryptojs_shim.dart';
+import 'legado_js_async_rewriter.dart';
+import 'legado_rhino_compat_prelude.dart';
 import 'legado_source.dart';
 
 /// Parsed HTTP request specification derived from a Legado URL expression.
@@ -50,38 +54,95 @@ class LegadoCacheEntry {
 class LegadoEvalSession {
   final Map<String, String> javaVars;
   final Map<String, String> bookVars;
+  final Map<String, String> chapterVars;
   final Map<String, LegadoCacheEntry> cacheEntries;
+  final Map<String, String> cachedFiles;
   final Map<String, String> cookieSnapshotByHost = <String, String>{};
   final List<({String type, String url, String value})> _pendingCookieOps =
       <({String type, String url, String value})>[];
   final List<String> logs = <String>[];
 
   String sourceVariable;
+  String loginHeader;
   String bookName;
   String bookUrl;
   String tocUrl;
+  String bookAuthor;
+  String bookKind;
+  String bookIntro;
+  String bookCoverUrl;
+  String bookCustomIntro;
+  String bookLastChapterName;
+  bool bookCanUpdate;
   String bookVariable;
   String bookCustomVariable;
   String chapterTitle;
   String chapterUrl;
   int chapterIndex;
+  int totalChapterNum;
+  bool reverseToc;
+  bool useReplaceRule;
+  String ruleUrl;
+  String searchKeyword;
 
   LegadoEvalSession({
     this.sourceVariable = '',
+    this.loginHeader = '',
     this.bookName = '',
     this.bookUrl = '',
     this.tocUrl = '',
+    this.bookAuthor = '',
+    this.bookKind = '',
+    this.bookIntro = '',
+    this.bookCoverUrl = '',
+    this.bookCustomIntro = '',
+    this.bookLastChapterName = '',
+    this.bookCanUpdate = true,
     this.bookVariable = '',
     this.bookCustomVariable = '',
     this.chapterTitle = '',
     this.chapterUrl = '',
     this.chapterIndex = 0,
+    this.totalChapterNum = 0,
+    this.reverseToc = false,
+    this.useReplaceRule = true,
+    this.ruleUrl = '',
+    this.searchKeyword = '',
     Map<String, String>? javaVars,
     Map<String, String>? bookVars,
+    Map<String, String>? chapterVars,
     Map<String, LegadoCacheEntry>? cacheEntries,
+    Map<String, String>? cachedFiles,
   }) : javaVars = javaVars ?? <String, String>{},
        bookVars = bookVars ?? <String, String>{},
-       cacheEntries = cacheEntries ?? <String, LegadoCacheEntry>{};
+       chapterVars = chapterVars ?? <String, String>{},
+       cacheEntries = cacheEntries ?? <String, LegadoCacheEntry>{},
+       cachedFiles = cachedFiles ?? <String, String>{};
+
+  /// Looks up a variable across `javaVars -> chapterVars -> bookVars`.
+  String getVarWithFallback(String key) {
+    if (javaVars.containsKey(key)) return javaVars[key] ?? '';
+    if (chapterVars.containsKey(key)) return chapterVars[key] ?? '';
+    syncBookVarsFromVariable();
+    if (bookVars.containsKey(key)) return bookVars[key] ?? '';
+    return '';
+  }
+
+  /// Lazily seeds [bookVars] from a JSON-object [bookVariable] string when
+  /// [bookVars] has not yet been populated.
+  void syncBookVarsFromVariable() {
+    if (bookVars.isNotEmpty) return;
+    final trimmed = bookVariable.trimLeft();
+    if (!trimmed.startsWith('{')) return;
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is Map) {
+        for (final e in decoded.entries) {
+          bookVars[e.key.toString()] = e.value?.toString() ?? '';
+        }
+      }
+    } catch (_) {}
+  }
 
   Future<void> preloadCookies(
     SourceHttpClient httpClient,
@@ -210,16 +271,38 @@ class LegadoRuleEvaluator {
     Map<String, dynamic>? optionJson;
 
     final split = _splitUrlAndOptions(interpolated);
-    if (split != null) {
+    if (split != null &&
+        !(split.urlPart.trimLeft().toLowerCase().startsWith('data:') &&
+            !split.urlPart.contains(','))) {
       urlPart = split.urlPart;
       optionJson = LegadoBookSource.tryParseLenientJsonMap(split.optionsPart);
     }
 
     final mergedHeaders = <String, String>{...defaultHeaders};
-    if (optionJson != null && optionJson['headers'] is Map) {
-      final optHeaders = optionJson['headers'] as Map;
-      for (final entry in optHeaders.entries) {
-        mergedHeaders[entry.key.toString()] = entry.value.toString();
+    if (optionJson != null && optionJson['headers'] != null) {
+      final rawOptHeaders = optionJson['headers'];
+      if (rawOptHeaders is Map) {
+        for (final entry in rawOptHeaders.entries) {
+          final v = _interpolateUrlString(
+            entry.value?.toString() ?? '',
+            keyword: keyword,
+            page: page,
+            charset: defaultCharset,
+            isJsonContext: true,
+          );
+          mergedHeaders[entry.key.toString()] = v;
+        }
+      } else if (rawOptHeaders is String && rawOptHeaders.trim().isNotEmpty) {
+        final parsedHdrs = LegadoBookSource.parseStaticHeaderField(
+          _interpolateUrlString(
+            rawOptHeaders,
+            keyword: keyword,
+            page: page,
+            charset: defaultCharset,
+            isJsonContext: true,
+          ),
+        );
+        mergedHeaders.addAll(parsedHdrs);
       }
     }
 
@@ -240,13 +323,29 @@ class LegadoRuleEvaluator {
       isJsonContext: false,
     ).trim();
 
-    String? body = optionJson?['body']?.toString();
+    final rawBody = optionJson?['body'];
+    String? body;
+    var structuredJsonBody = false;
+    if (rawBody is Map || rawBody is List) {
+      body = jsonEncode(rawBody);
+      structuredJsonBody = true;
+      final hasContentType = mergedHeaders.keys.any(
+        (k) => k.toLowerCase() == 'content-type',
+      );
+      if (!hasContentType) {
+        mergedHeaders['Content-Type'] = 'application/json';
+      }
+    } else if (rawBody != null) {
+      body = rawBody.toString();
+    }
+
     if (body != null) {
       final contentType = mergedHeaders.entries
           .where((e) => e.key.toLowerCase() == 'content-type')
           .map((e) => e.value.toLowerCase())
           .firstOrNull;
       final isJsonBody =
+          structuredJsonBody ||
           body.trimLeft().startsWith('{') ||
           body.trimLeft().startsWith('[') ||
           (contentType?.contains('json') ?? false);
@@ -372,10 +471,12 @@ class LegadoRuleEvaluator {
     );
   }
 
-  /// Resolves static or `<js>`/`@js:` dynamic `header` configuration into HTTP
-  /// headers.
+  /// Resolves static, `{{...}}` template, `@get:`, or `<js>`/`@js:` dynamic
+  /// `header` configuration into HTTP headers.
   Future<Map<String, String>> evaluateHeaders({
     required String baseUrl,
+    String? keyword,
+    int? page,
     LegadoEvalSession? session,
     CancellationToken? cancelToken,
   }) async {
@@ -385,8 +486,13 @@ class LegadoRuleEvaluator {
     if (rawHeader == null || rawHeader.trim().isEmpty) {
       return src.headers;
     }
-    if (!rawHeader.contains('<js>') &&
-        !rawHeader.toLowerCase().startsWith('@js:')) {
+    final lower = rawHeader.toLowerCase();
+    final isDynamic =
+        lower.contains('<js>') ||
+        lower.contains('@js:') ||
+        rawHeader.contains('{{') ||
+        lower.contains('@get:');
+    if (!isDynamic) {
       return src.headers;
     }
     final activeSession = session ?? LegadoEvalSession();
@@ -394,10 +500,122 @@ class LegadoRuleEvaluator {
       '',
       rawHeader,
       baseUrl: baseUrl,
+      keyword: keyword,
+      page: page,
       session: activeSession,
       cancelToken: cancelToken,
     );
     return LegadoBookSource.parseStaticHeaderField(evaluated);
+  }
+
+  /// Evaluates a Legado `init` rule (e.g. `ruleBookInfo.init`,
+  /// `ruleSearch.bookList`, or container preprocessing), preserving matched DOM
+  /// element `outerHtml`, extracted JSON objects/arrays, `:regex` capture-group
+  /// envelopes, `@put:` variable assignments, and `<js>`/`@js:` transforms.
+  Future<String> evaluateInitRule(
+    String input,
+    String initRule, {
+    required String baseUrl,
+    String? keyword,
+    int? page,
+    LegadoEvalSession? session,
+    CancellationToken? cancelToken,
+  }) async {
+    cancelToken?.throwIfCancelled();
+    var working = initRule.trim();
+    if (working.isEmpty) return input;
+
+    _guardUnsupportedFeatures(working);
+
+    final activeSession = session ?? LegadoEvalSession();
+    if (httpClient != null) {
+      await activeSession.preloadCookies(httpClient!, <String>[
+        baseUrl,
+        source?.bookSourceUrl ?? '',
+        source?.normalizedBaseUrl ?? '',
+      ]);
+    }
+
+    working = await _processPutAndGet(
+      working,
+      input: input,
+      baseUrl: baseUrl,
+      session: activeSession,
+      cancelToken: cancelToken,
+    );
+    if (working.isEmpty) {
+      if (httpClient != null) {
+        await activeSession.flushCookies(httpClient!);
+      }
+      return input;
+    }
+
+    final stages = _parseStages(working);
+    var current = input;
+
+    for (final stage in stages) {
+      cancelToken?.throwIfCancelled();
+      switch (stage) {
+        case _SelectorStage(:final rule):
+          final resolved = await _resolveMustacheInRule(
+            rule,
+            input: current,
+            baseUrl: baseUrl,
+            keyword: keyword,
+            page: page,
+            session: activeSession,
+            cancelToken: cancelToken,
+          );
+          final normalized = _normalizeRuleForInput(current, resolved);
+          if (LegadoSelectorEngine.isRegexListRule(normalized)) {
+            final items = LegadoSelectorEngine.selectElements(
+              current,
+              normalized,
+            );
+            current = items.isEmpty ? '' : items.first;
+          } else {
+            final elements = LegadoSelectorEngine.selectElements(
+              current,
+              normalized,
+            );
+            if (elements.isNotEmpty) {
+              current = elements.first;
+            } else {
+              current = LegadoSelectorEngine.selectOne(current, normalized);
+            }
+          }
+        case _JsStage(:final code):
+          final resolvedCode =
+              (code.contains('{{') && code.contains('}}'))
+                  ? await _resolveMustacheExpressionsOnly(
+                      code,
+                      input: current,
+                      baseUrl: baseUrl,
+                      keyword: keyword,
+                      page: page,
+                      session: activeSession,
+                      isJsCode: true,
+                      cancelToken: cancelToken,
+                    )
+                  : code;
+          current = await _runJsSnippet(
+            resolvedCode,
+            result: current,
+            src: input,
+            baseUrl: baseUrl,
+            keyword: keyword,
+            page: page,
+            session: activeSession,
+            cancelToken: cancelToken,
+          );
+      }
+      if (current.isEmpty) break;
+    }
+
+    if (httpClient != null) {
+      await activeSession.flushCookies(httpClient!);
+    }
+    return current;
   }
 
   /// Evaluates a Legado field rule supporting chained selectors, combinators,
@@ -441,6 +659,7 @@ class LegadoRuleEvaluator {
       cancelToken?.throwIfCancelled();
       final stage = stages[i];
       final isLastStage = i == stages.length - 1;
+      final nextStageIsJs = i + 1 < stages.length && stages[i + 1] is _JsStage;
 
       switch (stage) {
         case _SelectorStage(:final rule):
@@ -454,6 +673,7 @@ class LegadoRuleEvaluator {
                 keyword: keyword,
                 page: page,
                 session: activeSession,
+                preserveRawHtmlForNextJs: nextStageIsJs,
                 cancelToken: cancelToken,
               ),
             );
@@ -533,10 +753,6 @@ class LegadoRuleEvaluator {
     if (stages.length == 1 && stages.first is _SelectorStage) {
       _guardUnsupportedFeatures(trimmed);
       final activeSession = session ?? LegadoEvalSession();
-      final bareGet = _tryResolveBareGetRule(trimmed, activeSession);
-      if (bareGet != null) {
-        return bareGet;
-      }
       final cleaned = await _processPutAndGet(
         trimmed,
         input: input,
@@ -544,46 +760,16 @@ class LegadoRuleEvaluator {
         session: activeSession,
         cancelToken: cancelToken,
       );
-      final regexGroups = LegadoSelectorEngine.decodeRegexMatch(input);
-      final String resultStr;
-      if (regexGroups != null) {
-        resultStr = await _evaluateRegexMatchedOne(
-          regexGroups,
-          input,
-          cleaned,
-          baseUrl: baseUrl,
-          keyword: keyword,
-          page: page,
-          session: activeSession,
-          joinSeparator: joinSeparator,
-          cancelToken: cancelToken,
-        );
-      } else {
-        final isTemplate = _isMustacheTemplateRule(cleaned);
-        final resolved = await _resolveMustacheInRule(
-          cleaned,
-          input: input,
-          baseUrl: baseUrl,
-          keyword: keyword,
-          page: page,
-          session: activeSession,
-          cancelToken: cancelToken,
-        );
-        if (isTemplate) {
-          final (:selectorPart, :regexSpec) =
-              LegadoSelectorEngine.splitTrailingRegex(resolved);
-          resultStr = regexSpec.isEmpty
-              ? selectorPart
-              : LegadoSelectorEngine.applyRegexSpec(selectorPart, regexSpec);
-        } else {
-          final normalized = _normalizeRuleForInput(input, resolved);
-          resultStr = LegadoSelectorEngine.selectOne(
-            input,
-            normalized,
-            joinSeparator: joinSeparator,
-          );
-        }
-      }
+      final resultStr = await _evaluateSingleStageString(
+        input,
+        cleaned,
+        baseUrl: baseUrl,
+        keyword: keyword,
+        page: page,
+        session: activeSession,
+        joinSeparator: joinSeparator,
+        cancelToken: cancelToken,
+      );
       if (httpClient != null) {
         await activeSession.flushCookies(httpClient!);
       }
@@ -600,6 +786,122 @@ class LegadoRuleEvaluator {
       cancelToken: cancelToken,
     );
     return list.isEmpty ? '' : list.first;
+  }
+
+  Future<String> _evaluateSingleStageString(
+    String input,
+    String rule, {
+    required String baseUrl,
+    String? keyword,
+    int? page,
+    required LegadoEvalSession session,
+    required String joinSeparator,
+    CancellationToken? cancelToken,
+  }) async {
+    final trimmed = rule.trim();
+    if (trimmed.isEmpty) return '';
+
+    final orParts = LegadoSelectorEngine.splitTopLevel(trimmed, '||');
+    if (orParts.length > 1) {
+      for (final branch in orParts) {
+        final val = await _evaluateSingleStageString(
+          input,
+          branch,
+          baseUrl: baseUrl,
+          keyword: keyword,
+          page: page,
+          session: session,
+          joinSeparator: joinSeparator,
+          cancelToken: cancelToken,
+        );
+        if (val.isNotEmpty) return val;
+      }
+      return '';
+    }
+
+    final andParts = LegadoSelectorEngine.splitTopLevel(trimmed, '&&');
+    if (andParts.length > 1) {
+      final combined = <String>[];
+      for (final branch in andParts) {
+        final vals = await _evaluateSelectorStageList(
+          input,
+          branch,
+          baseUrl: baseUrl,
+          keyword: keyword,
+          page: page,
+          session: session,
+          cancelToken: cancelToken,
+        );
+        combined.addAll(vals.where((v) => v.isNotEmpty));
+      }
+      return combined.join(joinSeparator);
+    }
+
+    final bareGet = _tryResolveBareGetRule(trimmed, session);
+    if (bareGet != null) {
+      return bareGet;
+    }
+
+    final regexGroups = LegadoSelectorEngine.decodeRegexMatch(input);
+    if (regexGroups != null) {
+      return _evaluateRegexMatchedOne(
+        regexGroups,
+        input,
+        trimmed,
+        baseUrl: baseUrl,
+        keyword: keyword,
+        page: page,
+        session: session,
+        joinSeparator: joinSeparator,
+        cancelToken: cancelToken,
+      );
+    }
+
+    final isTemplate = _isMustacheTemplateRule(trimmed);
+    if (isTemplate) {
+      final (:selectorPart, :regexSpec) =
+          LegadoSelectorEngine.splitTrailingRegex(trimmed);
+      final resolvedSelector = await _resolveMustacheInRule(
+        selectorPart,
+        input: input,
+        baseUrl: baseUrl,
+        keyword: keyword,
+        page: page,
+        session: session,
+        cancelToken: cancelToken,
+      );
+      if (regexSpec.isEmpty) return resolvedSelector;
+      final resolvedRegexSpec = await _resolveMustacheInRule(
+        regexSpec,
+        input: input,
+        baseUrl: baseUrl,
+        keyword: keyword,
+        page: page,
+        session: session,
+        cancelToken: cancelToken,
+      );
+      return LegadoSelectorEngine.applyRegexSpec(
+        resolvedSelector,
+        resolvedRegexSpec,
+      );
+    }
+
+    final resolved = await _resolveMustacheInRule(
+      trimmed,
+      input: input,
+      baseUrl: baseUrl,
+      keyword: keyword,
+      page: page,
+      session: session,
+      cancelToken: cancelToken,
+    );
+    final normalized = _normalizeRuleForInput(input, resolved);
+    return LegadoSelectorEngine.selectOne(
+      input,
+      normalized,
+      joinSeparator: joinSeparator,
+      preserveRawHtml: _ruleHasTagRegexForHtml(normalized),
+    );
   }
 
   /// Evaluates a list rule (`bookList`, `chapterList`) supporting Legado chained
@@ -621,6 +923,8 @@ class LegadoRuleEvaluator {
     var reversed = false;
     if (working.startsWith('-')) {
       reversed = true;
+      working = working.substring(1).trim();
+    } else if (working.startsWith('+')) {
       working = working.substring(1).trim();
     }
 
@@ -769,7 +1073,7 @@ class LegadoRuleEvaluator {
     ).firstMatch(trimmed);
     if (match == null) return null;
     final key = _stripQuotes(match.group(1) ?? '');
-    final value = session.javaVars[key] ?? '';
+    final value = session.getVarWithFallback(key);
     final regexSpec = match.group(2);
     if (regexSpec != null && regexSpec.isNotEmpty) {
       return LegadoSelectorEngine.applyRegexSpec(value, regexSpec);
@@ -786,13 +1090,27 @@ class LegadoRuleEvaluator {
   }) async {
     var out = rule;
 
-    if (out.contains('@put:')) {
-      final putMatches = RegExp(
-        r'@put\s*:\s*\{([^}]*)\}',
-        caseSensitive: false,
-      ).allMatches(out).toList();
-      for (final m in putMatches) {
-        final body = m.group(1) ?? '';
+    if (out.toLowerCase().contains('@put:')) {
+      final jsRanges = _findJsBlockedRanges(out);
+      final putPattern = RegExp(r'@put\s*:\s*\{', caseSensitive: false);
+      final removeSpans = <({int start, int end})>[];
+      var cursor = 0;
+
+      while (cursor < out.length) {
+        final match = putPattern.firstMatch(out.substring(cursor));
+        if (match == null) break;
+        final absStart = cursor + match.start;
+        final openBrace = cursor + match.end - 1;
+        if (_isInsideRanges(absStart, jsRanges)) {
+          cursor = openBrace + 1;
+          continue;
+        }
+        final closeBrace = _findMatchingSingleBraceClose(out, openBrace);
+        if (closeBrace == -1) {
+          cursor = openBrace + 1;
+          continue;
+        }
+        final body = out.substring(openBrace + 1, closeBrace);
         final pairs = _parsePutPairs(body);
         for (final entry in pairs.entries) {
           final val = await evaluateString(
@@ -804,24 +1122,232 @@ class LegadoRuleEvaluator {
           );
           session.javaVars[entry.key] = val;
         }
+        removeSpans.add((start: absStart, end: closeBrace + 1));
+        cursor = closeBrace + 1;
       }
-      out = out.replaceAll(
-        RegExp(r'@put\s*:\s*\{[^}]*\}', caseSensitive: false),
-        '',
-      );
+
+      if (removeSpans.isNotEmpty) {
+        final buf = StringBuffer();
+        var prev = 0;
+        for (final span in removeSpans) {
+          buf.write(out.substring(prev, span.start));
+          prev = span.end;
+        }
+        buf.write(out.substring(prev));
+        out = buf.toString();
+      }
     }
 
-    if (out.contains('@get:')) {
-      out = out.replaceAllMapped(
-        RegExp(r'@get\s*:\s*\{([^}]+)\}', caseSensitive: false),
-        (m) {
-          final key = _stripQuotes(m.group(1) ?? '');
-          return session.javaVars[key] ?? '';
-        },
-      );
+    if (out.toLowerCase().contains('@get:')) {
+      final jsRanges = _findJsBlockedRanges(out);
+      final mustacheRanges = _findMustacheExpressions(out)
+          .map((m) => (m.start, m.end))
+          .toList(growable: false);
+      final getPattern = RegExp(r'@get\s*:\s*\{', caseSensitive: false);
+      final buf = StringBuffer();
+      var cursor = 0;
+
+      bool isStandaloneGetBranch(int startIdx, int endIdx) {
+        final before = out.substring(0, startIdx).trimRight();
+        final validBefore =
+            before.isEmpty ||
+            before.endsWith('||') ||
+            before.endsWith('&&') ||
+            before.endsWith('%%');
+        if (!validBefore) return false;
+        final after = out.substring(endIdx).trimLeft();
+        return after.isEmpty ||
+            after.startsWith('##') ||
+            after.startsWith('||') ||
+            after.startsWith('&&') ||
+            after.startsWith('%%');
+      }
+
+      final branchRanges = _splitTopLevelBranchRanges(out, jsRanges);
+      bool isTemplateGetBranch(int startIdx, int endIdx) {
+        var branchStart = 0;
+        var branchEnd = out.length;
+        for (final r in branchRanges) {
+          if (startIdx >= r.$1 && endIdx <= r.$2) {
+            branchStart = r.$1;
+            branchEnd = r.$2;
+            break;
+          }
+        }
+        final branchSlice = out.substring(branchStart, branchEnd);
+        final candidateBuf = StringBuffer();
+        var bCursor = 0;
+        while (bCursor < branchSlice.length) {
+          final m = getPattern.firstMatch(branchSlice.substring(bCursor));
+          if (m == null) {
+            candidateBuf.write(branchSlice.substring(bCursor));
+            break;
+          }
+          final relStart = bCursor + m.start;
+          final absPos = branchStart + relStart;
+          final relOpen = bCursor + m.end - 1;
+          if (_isInsideRanges(absPos, jsRanges) ||
+              _isInsideRanges(absPos, mustacheRanges)) {
+            candidateBuf.write(branchSlice.substring(bCursor, relOpen + 1));
+            bCursor = relOpen + 1;
+            continue;
+          }
+          final absClose = _findMatchingSingleBraceClose(out, branchStart + relOpen);
+          if (absClose == -1 || absClose >= branchEnd) {
+            candidateBuf.write(branchSlice.substring(bCursor, relOpen + 1));
+            bCursor = relOpen + 1;
+            continue;
+          }
+          candidateBuf.write(branchSlice.substring(bCursor, relStart));
+          candidateBuf.write('{{@get:{_}}}');
+          bCursor = (absClose - branchStart) + 1;
+        }
+        return _isMustacheTemplateRule(candidateBuf.toString());
+      }
+
+      while (cursor < out.length) {
+        final match = getPattern.firstMatch(out.substring(cursor));
+        if (match == null) {
+          buf.write(out.substring(cursor));
+          break;
+        }
+        final absStart = cursor + match.start;
+        final openBrace = cursor + match.end - 1;
+        if (_isInsideRanges(absStart, jsRanges) ||
+            _isInsideRanges(absStart, mustacheRanges)) {
+          buf.write(out.substring(cursor, openBrace + 1));
+          cursor = openBrace + 1;
+          continue;
+        }
+        final closeBrace = _findMatchingSingleBraceClose(out, openBrace);
+        if (closeBrace == -1) {
+          buf.write(out.substring(cursor, openBrace + 1));
+          cursor = openBrace + 1;
+          continue;
+        }
+        if (isStandaloneGetBranch(absStart, closeBrace + 1)) {
+          buf.write(out.substring(cursor, closeBrace + 1));
+          cursor = closeBrace + 1;
+          continue;
+        }
+        buf.write(out.substring(cursor, absStart));
+        if (isTemplateGetBranch(absStart, closeBrace + 1)) {
+          buf.write('{{');
+          buf.write(out.substring(absStart, closeBrace + 1));
+          buf.write('}}');
+        } else {
+          final key = _stripQuotes(out.substring(openBrace + 1, closeBrace));
+          buf.write(session.getVarWithFallback(key));
+        }
+        cursor = closeBrace + 1;
+      }
+      out = buf.toString();
     }
 
     return out.trim();
+  }
+
+  static List<(int, int)> _splitTopLevelBranchRanges(
+    String input,
+    List<(int, int)> jsRanges,
+  ) {
+    final ranges = <(int, int)>[];
+    var start = 0;
+    var braceDepth = 0;
+    var bracketDepth = 0;
+    var inSingle = false;
+    var inDouble = false;
+
+    for (var i = 0; i < input.length; i++) {
+      if (_isInsideRanges(i, jsRanges)) continue;
+      final ch = input.codeUnitAt(i);
+      if (inSingle) {
+        if (ch == 0x5C) {
+          i++;
+        } else if (ch == 0x27) {
+          inSingle = false;
+        }
+        continue;
+      }
+      if (inDouble) {
+        if (ch == 0x5C) {
+          i++;
+        } else if (ch == 0x22) {
+          inDouble = false;
+        }
+        continue;
+      }
+      if (ch == 0x27) {
+        inSingle = true;
+      } else if (ch == 0x22) {
+        inDouble = true;
+      } else if (ch == 0x7B) {
+        braceDepth++;
+      } else if (ch == 0x7D) {
+        if (braceDepth > 0) braceDepth--;
+      } else if (ch == 0x5B) {
+        bracketDepth++;
+      } else if (ch == 0x5D) {
+        if (bracketDepth > 0) bracketDepth--;
+      } else if (braceDepth == 0 &&
+          bracketDepth == 0 &&
+          i + 1 < input.length &&
+          ((ch == 0x7C && input.codeUnitAt(i + 1) == 0x7C) ||
+              (ch == 0x26 && input.codeUnitAt(i + 1) == 0x26) ||
+              (ch == 0x25 && input.codeUnitAt(i + 1) == 0x25))) {
+        ranges.add((start, i));
+        i++;
+        start = i + 1;
+      }
+    }
+    ranges.add((start, input.length));
+    return ranges;
+  }
+
+  static List<(int, int)> _findJsBlockedRanges(String rule) {
+    final ranges = <(int, int)>[];
+    final tagRegex = RegExp(r'<js>[\s\S]*?</js>', caseSensitive: false);
+    for (final m in tagRegex.allMatches(rule)) {
+      ranges.add((m.start, m.end));
+    }
+    final atJsIdx = _findAtJsIndexOutsideTags(rule);
+    if (atJsIdx != -1) {
+      ranges.add((atJsIdx, rule.length));
+    }
+    return ranges;
+  }
+
+  static bool _isInsideRanges(int pos, List<(int, int)> ranges) {
+    for (final r in ranges) {
+      if (pos >= r.$1 && pos < r.$2) return true;
+    }
+    return false;
+  }
+
+  static int _findMatchingSingleBraceClose(String input, int openIdx) {
+    var depth = 0;
+    var inSingle = false;
+    var inDouble = false;
+    for (var i = openIdx; i < input.length; i++) {
+      final ch = input.codeUnitAt(i);
+      if (ch == 0x5C /* \ */) {
+        i++;
+        continue;
+      }
+      if (ch == 0x27 && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == 0x22 && !inSingle) {
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble) {
+        if (ch == 0x7B) {
+          depth++;
+        } else if (ch == 0x7D) {
+          depth--;
+          if (depth == 0) return i;
+        }
+      }
+    }
+    return -1;
   }
 
   Future<List<String>> _evaluateSelectorStageList(
@@ -831,9 +1357,81 @@ class LegadoRuleEvaluator {
     String? keyword,
     int? page,
     required LegadoEvalSession session,
+    bool preserveRawHtmlForNextJs = false,
     CancellationToken? cancelToken,
   }) async {
-    final bareGet = _tryResolveBareGetRule(rule, session);
+    final trimmed = rule.trim();
+    if (trimmed.isEmpty) return const <String>[];
+
+    final orParts = LegadoSelectorEngine.splitTopLevel(trimmed, '||');
+    if (orParts.length > 1) {
+      for (final part in orParts) {
+        final res = await _evaluateSelectorStageList(
+          currentInput,
+          part,
+          baseUrl: baseUrl,
+          keyword: keyword,
+          page: page,
+          session: session,
+          preserveRawHtmlForNextJs: preserveRawHtmlForNextJs,
+          cancelToken: cancelToken,
+        );
+        if (res.isNotEmpty) return res;
+      }
+      return const <String>[];
+    }
+
+    final andParts = LegadoSelectorEngine.splitTopLevel(trimmed, '&&');
+    if (andParts.length > 1) {
+      final combined = <String>[];
+      for (final part in andParts) {
+        combined.addAll(
+          await _evaluateSelectorStageList(
+            currentInput,
+            part,
+            baseUrl: baseUrl,
+            keyword: keyword,
+            page: page,
+            session: session,
+            preserveRawHtmlForNextJs: preserveRawHtmlForNextJs,
+            cancelToken: cancelToken,
+          ),
+        );
+      }
+      return combined;
+    }
+
+    final zipParts = LegadoSelectorEngine.splitTopLevel(trimmed, '%%');
+    if (zipParts.length > 1) {
+      final lists = <List<String>>[];
+      var maxLen = 0;
+      for (final part in zipParts) {
+        final res = await _evaluateSelectorStageList(
+          currentInput,
+          part,
+          baseUrl: baseUrl,
+          keyword: keyword,
+          page: page,
+          session: session,
+          preserveRawHtmlForNextJs: preserveRawHtmlForNextJs,
+          cancelToken: cancelToken,
+        );
+        if (res.isNotEmpty) {
+          lists.add(res);
+          if (res.length > maxLen) maxLen = res.length;
+        }
+      }
+      if (lists.isEmpty) return const <String>[];
+      final zipped = <String>[];
+      for (var i = 0; i < maxLen; i++) {
+        for (final list in lists) {
+          if (i < list.length) zipped.add(list[i]);
+        }
+      }
+      return zipped;
+    }
+
+    final bareGet = _tryResolveBareGetRule(trimmed, session);
     if (bareGet != null) {
       return bareGet.isEmpty ? const <String>[] : <String>[bareGet];
     }
@@ -842,7 +1440,7 @@ class LegadoRuleEvaluator {
       return _evaluateRegexMatchedList(
         regexGroups,
         currentInput,
-        rule,
+        trimmed,
         baseUrl: baseUrl,
         keyword: keyword,
         page: page,
@@ -850,9 +1448,35 @@ class LegadoRuleEvaluator {
         cancelToken: cancelToken,
       );
     }
-    final isTemplate = _isMustacheTemplateRule(rule);
+    final isTemplate = _isMustacheTemplateRule(trimmed);
+    if (isTemplate) {
+      final (:selectorPart, :regexSpec) =
+          LegadoSelectorEngine.splitTrailingRegex(trimmed);
+      var value = await _resolveMustacheInRule(
+        selectorPart,
+        input: currentInput,
+        baseUrl: baseUrl,
+        keyword: keyword,
+        page: page,
+        session: session,
+        cancelToken: cancelToken,
+      );
+      if (regexSpec.isNotEmpty) {
+        final resolvedRegexSpec = await _resolveMustacheInRule(
+          regexSpec,
+          input: currentInput,
+          baseUrl: baseUrl,
+          keyword: keyword,
+          page: page,
+          session: session,
+          cancelToken: cancelToken,
+        );
+        value = LegadoSelectorEngine.applyRegexSpec(value, resolvedRegexSpec);
+      }
+      return value.isEmpty ? const <String>[] : <String>[value];
+    }
     final resolvedRule = await _resolveMustacheInRule(
-      rule,
+      trimmed,
       input: currentInput,
       baseUrl: baseUrl,
       keyword: keyword,
@@ -860,16 +1484,28 @@ class LegadoRuleEvaluator {
       session: session,
       cancelToken: cancelToken,
     );
-    if (isTemplate) {
-      final (:selectorPart, :regexSpec) =
-          LegadoSelectorEngine.splitTrailingRegex(resolvedRule);
-      final value = regexSpec.isEmpty
-          ? selectorPart
-          : LegadoSelectorEngine.applyRegexSpec(selectorPart, regexSpec);
-      return value.isEmpty ? const <String>[] : <String>[value];
-    }
     final normalized = _normalizeRuleForInput(currentInput, resolvedRule);
-    return LegadoSelectorEngine.selectValues(currentInput, normalized);
+    return LegadoSelectorEngine.selectValues(
+      currentInput,
+      normalized,
+      preserveRawHtml:
+          preserveRawHtmlForNextJs || _ruleHasTagRegexForHtml(normalized),
+    );
+  }
+
+  static bool _ruleHasTagRegexForHtml(String rule) {
+    final lower = rule.toLowerCase();
+    if (!lower.contains('@html') && !lower.contains('@all')) return false;
+    final (:selectorPart, :regexSpec) = LegadoSelectorEngine.splitTrailingRegex(
+      rule,
+    );
+    if (regexSpec.isEmpty) return false;
+    final spec = regexSpec.endsWith('###')
+        ? regexSpec.substring(0, regexSpec.length - 3)
+        : regexSpec;
+    final sepIdx = spec.indexOf('##');
+    final pat = sepIdx == -1 ? spec : spec.substring(0, sepIdx);
+    return pat.contains('<') || pat.contains('>');
   }
 
   Future<String> _evaluateRegexMatchedOne(
@@ -1120,7 +1756,7 @@ class LegadoRuleEvaluator {
         page != null &&
         out.contains('<') &&
         out.contains(',')) {
-      out = LegadoSelectorEngine.interpolateTemplate(out, page: page);
+      out = LegadoSelectorEngine.resolvePageConditionals(out, page);
     }
     if (out.contains('{{') && out.contains('}}')) {
       out = await _resolveMustacheExpressionsOnly(
@@ -1141,7 +1777,7 @@ class LegadoRuleEvaluator {
       final rawContext = (regexGroups != null && regexGroups.isNotEmpty)
           ? regexGroups[0]
           : input;
-      out = LegadoSelectorEngine.interpolateTemplate(
+      out = LegadoSelectorEngine.resolveSingleBraceTemplates(
         out,
         contextInput: rawContext,
       );
@@ -1252,8 +1888,58 @@ class LegadoRuleEvaluator {
     if (expr == 'page') return (page ?? 1).toString();
     if (expr == 'baseUrl') return baseUrl;
     if (expr == 'result') return effectiveInput;
-    if (expr == 'chapter.title') return session.chapterTitle;
+    if (expr == 'title' ||
+        expr == 'chapter.title' ||
+        expr == 'book.durChapterTitle') {
+      return session.chapterTitle;
+    }
+    if (expr == 'chapter.index' || expr == 'book.durChapterIndex') {
+      return session.chapterIndex.toString();
+    }
+    if (expr == 'chapter.url' || expr == 'book.durChapterUrl') {
+      return session.chapterUrl;
+    }
     if (expr == 'book.name') return session.bookName;
+    if (expr == 'book.bookUrl') return session.bookUrl;
+    if (expr == 'book.tocUrl') return session.tocUrl;
+    if (expr == 'book.author') return session.bookAuthor;
+    if (expr == 'book.kind') return session.bookKind;
+    if (expr == 'book.intro') return session.bookIntro;
+    if (expr == 'book.coverUrl') return session.bookCoverUrl;
+    if (expr == 'book.customIntro') return session.bookCustomIntro;
+    if (expr == 'book.lastChapterName') return session.bookLastChapterName;
+    if (expr == 'book.canUpdate') return session.bookCanUpdate.toString();
+    if (expr == 'book.totalChapterNum') {
+      return session.totalChapterNum.toString();
+    }
+    if (expr == 'book.origin') {
+      return source?.bookSourceUrl ?? baseUrl;
+    }
+    if (expr == 'book.type') {
+      return (source?.bookSourceType ?? 0).toString();
+    }
+    if (expr == 'book.variable') {
+      if (session.bookVariable.isNotEmpty) return session.bookVariable;
+      if (session.bookVars.isNotEmpty) return jsonEncode(session.bookVars);
+      return '';
+    }
+    if (expr == 'source.key' || expr == 'source.bookSourceUrl') {
+      return source?.bookSourceUrl ?? baseUrl;
+    }
+
+    final getVarMatch = RegExp(
+      r'^@get\s*:\s*\{([^}]+)\}$',
+      caseSensitive: false,
+    ).firstMatch(expr);
+    if (getVarMatch != null) {
+      return session.getVarWithFallback(_stripQuotes(getVarMatch.group(1)!));
+    }
+    final javaGetMatch = RegExp(
+      r'^java\.get\(\s*([\s\S]+?)\s*\)$',
+    ).firstMatch(expr);
+    if (javaGetMatch != null) {
+      return session.getVarWithFallback(_stripQuotes(javaGetMatch.group(1)!));
+    }
 
     if (groups != null) {
       final captureMatch = RegExp(r'^\$\{?(\d+)\}?$').firstMatch(expr);
@@ -1266,25 +1952,38 @@ class LegadoRuleEvaluator {
       }
     }
 
+    final lowerExpr = expr.toLowerCase();
     if (expr.startsWith(r'$.') ||
         expr.startsWith(r'$[') ||
-        expr.toLowerCase().startsWith('@json:')) {
-      final clean = expr.toLowerCase().startsWith('@json:')
+        lowerExpr.startsWith('@json:')) {
+      final clean = lowerExpr.startsWith('@json:')
           ? expr.substring(6).trim()
           : expr;
       return LegadoSelectorEngine.selectOne(effectiveInput, clean);
     }
-    if (expr.startsWith('@@')) {
-      return LegadoSelectorEngine.selectOne(
-        effectiveInput,
-        expr.substring(2).trim(),
-      );
-    }
-    if (expr.toLowerCase().startsWith('@xpath:')) {
+    if (lowerExpr.startsWith('@css:') ||
+        lowerExpr.startsWith('@xpath:') ||
+        expr.startsWith('//') ||
+        expr.startsWith('./') ||
+        expr.startsWith('.//')) {
       return LegadoSelectorEngine.selectOne(effectiveInput, expr);
     }
+    if (expr.startsWith('@@')) {
+      final subRule = expr.substring(2).trim();
+      return LegadoSelectorEngine.selectOne(
+        effectiveInput,
+        _normalizeRuleForInput(effectiveInput, subRule),
+      );
+    }
+    if (expr.startsWith('@') && !lowerExpr.startsWith('@js:')) {
+      final subRule = expr.substring(1).trim();
+      return LegadoSelectorEngine.selectOne(
+        effectiveInput,
+        _normalizeRuleForInput(effectiveInput, subRule),
+      );
+    }
 
-    final jsExpr = expr.toLowerCase().startsWith('@js:')
+    final jsExpr = lowerExpr.startsWith('@js:')
         ? expr.substring(4).trim()
         : expr;
     return _runJsSnippet(
@@ -1338,7 +2037,46 @@ class LegadoRuleEvaluator {
       },
       'javaGetVar': (args) {
         final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        return session.javaVars[k] ?? '';
+        return session.getVarWithFallback(k);
+      },
+      'chapterPutVar': (args) {
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        session.chapterVars[k] = v;
+        return v;
+      },
+      'chapterGetVar': (args) {
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        return session.chapterVars[k] ?? '';
+      },
+      'javaDeviceId': (_) =>
+          JsCryptoHelpers.digestHex('PureRead:$sourceId', 'SHA-256')
+              .substring(0, 16),
+      'javaInitUrl': (args) {
+        if (args.isNotEmpty && args[0] != null) {
+          final nextUrl = args[0].toString().trim();
+          if (nextUrl.isNotEmpty) {
+            final resolved = SourceHttpClient.resolveUrl(nextUrl, activeBaseUrl);
+            activeBaseUrl =
+                SourceHttpClient.tryNormalizeHttpUri(resolved)?.toString() ??
+                resolved;
+          }
+        }
+        return activeBaseUrl;
+      },
+      'javaReGetBook': (_) {
+        session.logs.add('[compat] java.reGetBook()');
+        return null;
+      },
+      'javaRefreshBookUrl': (_) {
+        session.logs.add('[compat] java.refreshBookUrl()');
+        return null;
+      },
+      'javaStartBrowser': (args) {
+        final u = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final t = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        session.logs.add('[browser] ${t.isEmpty ? u : "$t: $u"}');
+        return null;
       },
       'javaToast': (args) {
         final msg = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
@@ -1366,6 +2104,7 @@ class LegadoRuleEvaluator {
             final val = LegadoSelectorEngine.selectOne(
               itemStr,
               _normalizeRuleForInput(itemStr, rule),
+              preserveRawHtml: true,
             );
             if (val.isNotEmpty) return val;
           }
@@ -1377,6 +2116,7 @@ class LegadoRuleEvaluator {
         return LegadoSelectorEngine.selectOne(
           target,
           _normalizeRuleForInput(target, rule),
+          preserveRawHtml: true,
         );
       },
       'javaGetStringList': (args) {
@@ -1390,6 +2130,7 @@ class LegadoRuleEvaluator {
               LegadoSelectorEngine.selectValues(
                 itemStr,
                 _normalizeRuleForInput(itemStr, rule),
+                preserveRawHtml: true,
               ),
             );
           }
@@ -1401,6 +2142,7 @@ class LegadoRuleEvaluator {
         return LegadoSelectorEngine.selectValues(
           target,
           _normalizeRuleForInput(target, rule),
+          preserveRawHtml: true,
         );
       },
       'javaGetElements': (args) {
@@ -1437,7 +2179,7 @@ class LegadoRuleEvaluator {
           target,
           _normalizeRuleForInput(target, rule),
         );
-        return list.isEmpty ? '' : list.first;
+        return list.isEmpty ? const <String>[] : <String>[list.first];
       },
       'javaDigestBytes': (args) {
         final dataArg = args.isNotEmpty ? args[0] : null;
@@ -1580,14 +2322,93 @@ class LegadoRuleEvaluator {
             : '';
         return null;
       },
+      'sourceGetLoginHeader': (_) => session.loginHeader,
+      'sourcePutLoginHeader': (args) {
+        final val = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.loginHeader = val;
+        return val;
+      },
+      'bookGetName': (_) => session.bookName,
+      'bookSetName': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.bookName = v;
+        return v;
+      },
+      'bookGetBookUrl': (_) => session.bookUrl,
+      'bookSetBookUrl': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.bookUrl = v;
+        return v;
+      },
+      'bookGetTocUrl': (_) => session.tocUrl,
+      'bookSetTocUrl': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.tocUrl = v;
+        return v;
+      },
+      'bookGetAuthor': (_) => session.bookAuthor,
+      'bookSetAuthor': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.bookAuthor = v;
+        return v;
+      },
+      'bookGetKind': (_) => session.bookKind,
+      'bookSetKind': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.bookKind = v;
+        return v;
+      },
+      'bookGetIntro': (_) => session.bookIntro,
+      'bookSetIntro': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.bookIntro = v;
+        return v;
+      },
+      'bookGetCoverUrl': (_) => session.bookCoverUrl,
+      'bookSetCoverUrl': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.bookCoverUrl = v;
+        return v;
+      },
+      'bookGetCustomIntro': (_) => session.bookCustomIntro,
+      'bookSetCustomIntro': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.bookCustomIntro = v;
+        return v;
+      },
+      'bookGetLastChapterName': (_) => session.bookLastChapterName,
+      'bookSetLastChapterName': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.bookLastChapterName = v;
+        return v;
+      },
+      'bookGetCanUpdate': (_) => session.bookCanUpdate,
+      'bookSetCanUpdate': (args) {
+        session.bookCanUpdate = args.isNotEmpty && args[0] == true;
+        return session.bookCanUpdate;
+      },
+      'bookSetReverseToc': (args) {
+        session.reverseToc = args.isNotEmpty && args[0] == true;
+        return null;
+      },
+      'bookSetUseReplaceRule': (args) {
+        session.useReplaceRule = args.isEmpty || args[0] != false;
+        return null;
+      },
       'bookGetVar': (args) {
         final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.syncBookVarsFromVariable();
         return session.bookVars[k] ?? '';
       },
       'bookPutVar': (args) {
         final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
         final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        session.syncBookVarsFromVariable();
         session.bookVars[k] = v;
+        if (session.bookVariable.isEmpty ||
+            session.bookVariable.trimLeft().startsWith('{')) {
+          session.bookVariable = jsonEncode(session.bookVars);
+        }
         return v;
       },
       'bookGetVariableStr': (_) {
@@ -1598,7 +2419,9 @@ class LegadoRuleEvaluator {
       'bookSetVariableStr': (args) {
         final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
         session.bookVariable = v;
-        if (v.trimLeft().startsWith('{')) {
+        if (v.trim().isEmpty) {
+          session.bookVars.clear();
+        } else if (v.trimLeft().startsWith('{')) {
           try {
             final decoded = jsonDecode(v);
             if (decoded is Map) {
@@ -1648,9 +2471,169 @@ class LegadoRuleEvaluator {
         session.cacheEntries.remove(k);
         return null;
       },
+      'cacheGetFile': (args) {
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final expEntry = session.cacheEntries['__file__:$k'];
+        if (expEntry != null &&
+            expEntry.isExpired(DateTime.now().millisecondsSinceEpoch)) {
+          session.cacheEntries.remove('__file__:$k');
+          session.cachedFiles.remove(k);
+          return null;
+        }
+        return session.cachedFiles[k];
+      },
+      'cachePutFile': (args) {
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        final saveSeconds = args.length > 2 ? _tryParseInt(args[2]) : null;
+        session.cachedFiles[k] = v;
+        if (saveSeconds != null && saveSeconds > 0) {
+          session.cacheEntries['__file__:$k'] = LegadoCacheEntry(
+            v,
+            DateTime.now().millisecondsSinceEpoch + saveSeconds * 1000,
+          );
+        } else {
+          session.cacheEntries.remove('__file__:$k');
+        }
+        return null;
+      },
+      'cacheDeleteFile': (args) {
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.cachedFiles.remove(k);
+        session.cacheEntries.remove('__file__:$k');
+        return null;
+      },
     };
 
     final asyncHost = <String, HostAsyncCallback>{
+      '__safeSleep': (args) async {
+        final rawMs = _tryParseInt(args.isNotEmpty ? args[0] : 0) ?? 0;
+        final clampedMs = rawMs.clamp(0, 2000);
+        if (clampedMs > 0) {
+          await _cancellableSleep(
+            Duration(milliseconds: clampedMs),
+            cancelToken: cancelToken,
+          );
+        } else {
+          cancelToken?.throwIfCancelled();
+        }
+        return null;
+      },
+      '__legadoHttpRequest': (args) async {
+        final client = httpClient;
+        if (client == null) {
+          return <String, Object?>{
+            'body': '',
+            'bodyBytes': const <int>[],
+            'status': 0,
+            'statusCode': 0,
+            'url': '',
+            'headers': const <String, String>{},
+            'cookies': const <String, String>{},
+          };
+        }
+        final spec = args.isNotEmpty && args[0] is Map
+            ? args[0] as Map
+            : const <Object?, Object?>{};
+        final rawUrl = spec['url']?.toString() ?? '';
+        final method = (spec['method']?.toString() ?? 'GET').toUpperCase();
+        final body = spec['body']?.toString();
+        final timeoutMs = _tryParseInt(spec['timeoutMs']);
+        final ignoreHttpErrors = spec['ignoreHttpErrors'] == true;
+        final followRedirects = spec['followRedirects'] != false;
+        final rawHeaders = spec['headers'];
+        final hdrs = <String, String>{...?bookSource?.headers};
+        if (rawHeaders is Map) {
+          for (final e in rawHeaders.entries) {
+            hdrs[e.key.toString()] = e.value.toString();
+          }
+        }
+        final resolved = SourceHttpClient.resolveUrl(rawUrl, activeBaseUrl);
+        final resp = await client.request(
+          resolved,
+          method: method,
+          data: body,
+          headers: hdrs,
+          charsetOverride: bookSource?.charset,
+          rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          timeout: timeoutMs != null && timeoutMs > 0
+              ? Duration(milliseconds: timeoutMs)
+              : null,
+          followRedirects: followRedirects,
+          ignoreHttpErrors: ignoreHttpErrors,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
+          cancelToken: cancelToken,
+        );
+        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
+      },
+      'legadoHttpHead': (args) async {
+        final client = httpClient;
+        if (client == null) {
+          return <String, Object?>{
+            'body': '',
+            'bodyBytes': const <int>[],
+            'status': 0,
+            'statusCode': 0,
+            'url': '',
+            'headers': <String, String>{},
+            'cookies': <String, String>{},
+          };
+        }
+        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final rawHeaders = args.length > 1 ? args[1] : null;
+        final hdrs = <String, String>{...?bookSource?.headers};
+        if (rawHeaders is Map) {
+          for (final e in rawHeaders.entries) {
+            hdrs[e.key.toString()] = e.value.toString();
+          }
+        }
+        final resolved = SourceHttpClient.resolveUrl(rawUrl, activeBaseUrl);
+        final resp = await client.request(
+          resolved,
+          method: 'HEAD',
+          headers: hdrs,
+          charsetOverride: bookSource?.charset,
+          rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          ignoreHttpErrors: true,
+          cancelToken: cancelToken,
+        );
+        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
+      },
+      'legadoHttpGetStrResponse': (args) async {
+        final client = httpClient;
+        if (client == null) {
+          return <String, Object?>{
+            'body': '',
+            'bodyBytes': const <int>[],
+            'status': 0,
+            'statusCode': 0,
+            'url': '',
+            'headers': <String, String>{},
+            'cookies': <String, String>{},
+          };
+        }
+        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final rawHeaders = args.length > 1 ? args[1] : null;
+        final hdrs = <String, String>{...?bookSource?.headers};
+        if (rawHeaders is Map) {
+          for (final e in rawHeaders.entries) {
+            hdrs[e.key.toString()] = e.value.toString();
+          }
+        }
+        final resolved = rawUrl.trim().isEmpty
+            ? activeBaseUrl
+            : SourceHttpClient.resolveUrl(rawUrl, activeBaseUrl);
+        final resp = await client.request(
+          resolved,
+          method: 'GET',
+          headers: hdrs,
+          charsetOverride: bookSource?.charset,
+          rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
+          cancelToken: cancelToken,
+        );
+        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
+      },
       'legadoAjax': (args) async {
         final client = httpClient;
         if (client == null) return '';
@@ -1675,6 +2658,7 @@ class LegadoRuleEvaluator {
           headers: req.headers,
           charsetOverride: req.charset,
           rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
           cancelToken: cancelToken,
         );
         return resp.body;
@@ -1732,6 +2716,7 @@ class LegadoRuleEvaluator {
               headers: req.headers,
               charsetOverride: req.charset,
               rateLimitMs: bookSource?.rateLimitMs ?? 0,
+              useCookieJar: bookSource?.enabledCookieJar ?? true,
               cancelToken: cancelToken,
             );
             results[idx] = _buildJsHttpResponseMap(resp, requestedUrl: req.url);
@@ -1770,6 +2755,7 @@ class LegadoRuleEvaluator {
           headers: hdrs,
           charsetOverride: bookSource?.charset,
           rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
           cancelToken: cancelToken,
         );
         return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
@@ -1801,6 +2787,7 @@ class LegadoRuleEvaluator {
           headers: hdrs,
           charsetOverride: bookSource?.charset,
           rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
           cancelToken: cancelToken,
         );
         return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
@@ -1814,10 +2801,31 @@ class LegadoRuleEvaluator {
       asyncHostFunctions: asyncHost,
     );
 
-    final prepared = _prepareLegadoJsBody(jsCode);
-    final jsLibPrefix =
-        bookSource?.jsLib != null && bookSource!.jsLib!.trim().isNotEmpty
-        ? '${bookSource.jsLib!}\n'
+    final parsedJsLib = LegadoCryptoJsShim.parseJsLib(bookSource?.jsLib);
+    final asyncRewrite = LegadoJsAsyncRewriter.rewrite(
+      body: jsCode,
+      jsLib: parsedJsLib.sanitizedJsLib,
+    );
+    final prepared = asyncRewrite.body;
+    final jsLibPrefix = asyncRewrite.jsLib.isEmpty
+        ? ''
+        : '${asyncRewrite.jsLib}\n';
+    final hasInlineCryptoJs =
+        LegadoCryptoJsShim.definesInlineCryptoJs(jsCode) ||
+        LegadoCryptoJsShim.definesInlineCryptoJs(asyncRewrite.jsLib);
+    final needsCryptoJs =
+        !hasInlineCryptoJs &&
+        (parsedJsLib.requestsCryptoJs ||
+            RegExp(r'\bCryptoJS\b').hasMatch(jsCode) ||
+            RegExp(r'\bCryptoJS\b').hasMatch(asyncRewrite.jsLib));
+    final needsRhino =
+        LegadoRhinoCompatPrelude.needsPrelude(jsCode) ||
+        LegadoRhinoCompatPrelude.needsPrelude(asyncRewrite.jsLib);
+    final cryptoJsPrelude = needsCryptoJs
+        ? '${LegadoCryptoJsShim.jsPrelude}\n'
+        : '';
+    final rhinoPrelude = needsRhino
+        ? '${LegadoRhinoCompatPrelude.jsPrelude}\n'
         : '';
 
     final wrapped = '''
@@ -1843,12 +2851,43 @@ function __coerceTarget(t) {
   }
   return String(t);
 }
+function __buildRespCookies(rawCookies) {
+  const out = {};
+  if (rawCookies && typeof rawCookies === "object") {
+    const ks = Object.keys(rawCookies);
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      out[k] = rawCookies[k] == null ? "" : String(rawCookies[k]);
+    }
+  }
+  Object.defineProperty(out, "get", {
+    value: function(name) {
+      const key = name == null ? "" : String(name);
+      return Object.prototype.hasOwnProperty.call(out, key) ? out[key] : null;
+    },
+    enumerable: false,
+    configurable: true
+  });
+  Object.defineProperty(out, "toString", {
+    value: function() {
+      const pairs = Object.keys(out).map(function(k) { return k + "=" + out[k]; });
+      return "{" + pairs.join(", ") + "}";
+    },
+    enumerable: false,
+    configurable: true
+  });
+  return out;
+}
 function __wrapResp(r) {
   const hdrs = (r && r.headers) ? r.headers : {};
-  return {
-    body: () => (r && r.body) ? String(r.body) : "",
+  const cks = __buildRespCookies(r && r.cookies);
+  const bodyStr = (r && r.body) ? String(r.body) : "";
+  const respObj = {
+    body: () => bodyStr,
+    bodyAsBytes: () => Array.isArray(r && r.bodyBytes) ? r.bodyBytes.slice() : host.strToBytes(bodyStr),
     url: () => (r && r.url) ? String(r.url) : "",
     statusCode: () => (r && r.status) ? r.status : 0,
+    code: () => (r && r.status) ? r.status : 0,
     header: (k) => {
       const lk = String(k).toLowerCase();
       return hdrs[lk] || hdrs[k] || "";
@@ -1859,10 +2898,27 @@ function __wrapResp(r) {
       const v = hdrs[lk] || hdrs[k];
       return v ? [v] : [];
     },
+    cookies: () => cks,
+    cookie: (k) => cks.get(k),
     raw: () => ({ request: () => ({ url: () => (r && r.url) ? String(r.url) : "" }) })
   };
+  Object.defineProperty(respObj, "toString", {
+    value: function() { return bodyStr; },
+    enumerable: false,
+    configurable: true
+  });
+  Object.defineProperty(respObj, "toJSON", {
+    value: function(key) {
+      if (key === "") return { __pureReadOuterHtml: bodyStr };
+      return bodyStr;
+    },
+    enumerable: false,
+    configurable: true
+  });
+  return respObj;
 }
 ${LegadoJsoupBridge.jsPrelude}
+$cryptoJsPrelude
 Object.defineProperty(org.jsoup.nodes.Element.prototype, "toJSON", {
   value: function(key) {
     if (key === "") return { __pureReadOuterHtml: this.outerHtml() };
@@ -1872,80 +2928,127 @@ Object.defineProperty(org.jsoup.nodes.Element.prototype, "toJSON", {
   configurable: true,
   writable: true
 });
-Jsoup.connect = function(u) {
-  const _url = String(u);
-  const _hdrs = {};
-  let _body = null;
-  const conn = {
-    userAgent: (ua) => { _hdrs["User-Agent"] = String(ua); return conn; },
-    referrer: (r) => { _hdrs["Referer"] = String(r); return conn; },
-    header: (k, v) => { _hdrs[String(k)] = String(v); return conn; },
-    headers: (m) => { if (m && typeof m === "object") Object.assign(_hdrs, m); return conn; },
-    timeout: () => conn,
-    ignoreContentType: () => conn,
-    ignoreHttpErrors: () => conn,
-    followRedirects: () => conn,
-    data: (k, v) => {
-      if (typeof k === "object") { _body = k; }
-      else { _body = (_body ? _body + "&" : "") + encodeURIComponent(k) + "=" + encodeURIComponent(v || ""); }
-      return conn;
-    },
-    get: () => Jsoup.parse("", _url),
-    post: () => Jsoup.parse("", _url),
-    __asyncGet: async () => {
-      const r = await host.legadoHttpGet(_url, _hdrs);
-      return Jsoup.parse(r && r.body ? String(r.body) : "", (r && r.url) ? String(r.url) : _url);
-    },
-    __asyncPost: async () => {
-      const r = await host.legadoHttpPost(_url, _body == null ? "" : (typeof _body === "string" ? _body : JSON.stringify(_body)), _hdrs);
-      return Jsoup.parse(r && r.body ? String(r.body) : "", (r && r.url) ? String(r.url) : _url);
+function __blocksToElements(blocks) {
+  const els = new org.jsoup.select.Elements();
+  if (!Array.isArray(blocks)) return els;
+  for (let i = 0; i < blocks.length; i++) {
+    const raw = String(blocks[i]);
+    const tm = raw.match(/^\\s*<(tr|td|th|tbody|thead|tfoot)\\b/i);
+    if (tm) {
+      const leadTag = tm[1].toLowerCase();
+      const tdoc = org.jsoup.Jsoup.parse("<table>" + raw + "</table>", baseUrl);
+      const picked = tdoc.selectFirst(leadTag);
+      if (picked) { els.push(picked); continue; }
     }
-  };
-  return conn;
-};
-if (typeof __legadoResultBlocks !== "undefined" && Array.isArray(__legadoResultBlocks)) {
-  const __els = new org.jsoup.select.Elements();
-  for (let __i = 0; __i < __legadoResultBlocks.length; __i++) {
-    const __raw = String(__legadoResultBlocks[__i]);
-    if (/^\\s*<(tr|td|th|tbody|thead|tfoot)\\b/i.test(__raw)) {
-      const __tdoc = org.jsoup.Jsoup.parse("<table>" + __raw + "</table>", baseUrl);
-      const __picked = __tdoc.selectFirst("tr,td,th,tbody,thead,tfoot");
-      if (__picked) { __els.push(__picked); continue; }
-    }
-    const __doc = org.jsoup.Jsoup.parse(__raw, baseUrl);
-    const __body = __doc.selectFirst("body");
-    const __kids = __body ? __body.children() : __doc.children();
-    if (__kids && __kids.length > 0) {
-      for (let __j = 0; __j < __kids.length; __j++) {
-        __els.push(__kids[__j]);
+    const doc = org.jsoup.Jsoup.parse(raw, baseUrl);
+    const bodyEl = doc.selectFirst("body");
+    const kids = bodyEl ? bodyEl.children() : doc.children();
+    if (kids && kids.length > 0) {
+      for (let j = 0; j < kids.length; j++) {
+        els.push(kids[j]);
       }
     } else {
-      __els.push(__doc);
+      els.push(doc);
     }
   }
-  result = __els;
+  return els;
+}
+if (typeof __legadoResultBlocks !== "undefined" && Array.isArray(__legadoResultBlocks)) {
+  result = __blocksToElements(__legadoResultBlocks);
+}
+if (typeof chapter === "object" && chapter !== null) {
+  chapter.putVariable = (k, v) => host.chapterPutVar(k == null ? "" : String(k), v == null ? "" : String(v));
+  chapter.getVariable = (k) => host.chapterGetVar(k == null ? "" : String(k));
+}
+const __deviceIdVal = host.javaDeviceId();
+function __makeDeviceIdFn() {
+  const fn = function() { return __deviceIdVal; };
+  fn.toString = function() { return __deviceIdVal; };
+  fn.valueOf = function() { return __deviceIdVal; };
+  return fn;
 }
 var java = {
   put: (k, v) => host.javaPut(String(k), v == null ? "" : String(v)),
   get: (k) => host.javaGetVar(String(k)),
+  ruleUrl: ${jsonEncode(session.ruleUrl.isNotEmpty ? session.ruleUrl : activeBaseUrl)},
+  key: ${jsonEncode(keyword ?? session.searchKeyword)},
+  androidId: __makeDeviceIdFn(),
+  deviceID: __makeDeviceIdFn(),
+  deviceId: __makeDeviceIdFn(),
+  initUrl: (u) => host.javaInitUrl(u == null ? null : String(u)),
+  reGetBook: () => { host.javaReGetBook(); },
+  refreshBookUrl: () => { host.javaRefreshBookUrl(); },
+  startBrowser: (u, t) => { host.javaStartBrowser(u == null ? "" : String(u), t == null ? "" : String(t)); return null; },
   __asyncAjax: async (u) => await host.legadoAjax(String(u)),
   __asyncAjaxAll: async (urls) => (await host.legadoAjaxAll(Array.isArray(urls) ? urls.map(u => String(u)) : [])).map(__wrapResp),
   __asyncHttpGet: async (u, h) => __wrapResp(await host.legadoHttpGet(String(u), h || null)),
   __asyncHttpPost: async (u, b, h) => __wrapResp(await host.legadoHttpPost(String(u), b == null ? "" : String(b), h || null)),
+  __asyncHttpHead: async (u, h) => __wrapResp(await host.legadoHttpHead(String(u), h || null)),
+  __asyncHttpGetStrResponse: async (u, h) => __wrapResp(await host.legadoHttpGetStrResponse(u == null ? "" : String(u), h || null)),
   __asyncConnect: async (u, h) => __wrapResp(await host.legadoHttpGet(String(u), h || null)),
   ajax: (u) => "",
   ajaxAll: (urls) => [],
   connect: (u, h) => __wrapResp({}),
   post: (u, b, h) => __wrapResp({}),
+  head: (u, h) => __wrapResp({}),
+  getStrResponse: (u, h) => __wrapResp({}),
   setContent: (c, u) => { host.javaSetContent(c == null ? "" : String(c), u == null ? null : String(u)); },
-  getString: (r, t) => host.javaGetString(String(r), __coerceTarget(t)),
-  getStringList: (r, t) => host.javaGetStringList(String(r), __coerceTarget(t)),
-  getElements: (r, t) => host.javaGetElements(String(r), __coerceTarget(t)),
-  getElement: (r, t) => host.javaGetElement(String(r), __coerceTarget(t)),
+  getString: (r, tOrBool, isUrlFlag) => {
+    const ruleStr = r == null ? "" : String(r);
+    let target = null;
+    let isUrl = false;
+    if (typeof tOrBool === "boolean") {
+      isUrl = tOrBool;
+    } else {
+      target = __coerceTarget(tOrBool);
+      isUrl = Boolean(isUrlFlag);
+    }
+    const res = host.javaGetString(ruleStr, target);
+    return (isUrl && res) ? java.toURL(res).href : res;
+  },
+  getStringList: (r, tOrBool, isUrlFlag) => {
+    const ruleStr = r == null ? "" : String(r);
+    let target = null;
+    let isUrl = false;
+    if (typeof tOrBool === "boolean") {
+      isUrl = tOrBool;
+    } else {
+      target = __coerceTarget(tOrBool);
+      isUrl = Boolean(isUrlFlag);
+    }
+    let list = host.javaGetStringList(ruleStr, target);
+    if (!Array.isArray(list)) list = [];
+    if (isUrl) {
+      list = list.map((item) => item ? java.toURL(item).href : "").filter((item) => item.length > 0);
+    }
+    return typeof __attachJavaListMethods === "function"
+      ? __attachJavaListMethods(list)
+      : list;
+  },
+  getElements: (r, t) => __blocksToElements(host.javaGetElements(r == null ? "" : String(r), __coerceTarget(t))),
+  getElement: (r, t) => __blocksToElements(host.javaGetElement(r == null ? "" : String(r), __coerceTarget(t))),
   md5Encode: (s) => host.md5(s == null ? "" : String(s)),
   md5Encode16: (s) => host.md5Encode16(s == null ? "" : String(s)),
-  base64Encode: (s) => host.base64Encode(s == null ? "" : String(s)),
-  base64Decode: (s) => host.base64Decode(s == null ? "" : String(s)),
+  base64Encode: (s) => {
+    if (Array.isArray(s) || (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(s))) {
+      return host.bytesToBase64(__normCryptoArg(s));
+    }
+    return host.base64Encode(s == null ? "" : String(s));
+  },
+  base64Decode: (s, flagsOrCharset) => {
+    const str = s == null ? "" : String(s);
+    if (typeof flagsOrCharset === "string" && flagsOrCharset.length > 0) {
+      return host.bytesToUtf8(host.base64DecodeBytes(str), flagsOrCharset);
+    }
+    return host.base64Decode(str);
+  },
+  base64Decoder: (s, flagsOrCharset) => {
+    const str = s == null ? "" : String(s);
+    if (typeof flagsOrCharset === "string" && flagsOrCharset.length > 0) {
+      return host.bytesToUtf8(host.base64DecodeBytes(str), flagsOrCharset);
+    }
+    return host.base64Decode(str);
+  },
   digestHex: (d, alg) => host.digestHex(__normCryptoArg(d), alg == null ? "SHA-256" : String(alg)),
   digestBase64: (d, alg) => host.digestBase64(__normCryptoArg(d), alg == null ? "SHA-256" : String(alg)),
   sha256Encode: (s) => host.digestHex(s == null ? "" : String(s), "SHA-256"),
@@ -1989,8 +3092,10 @@ var java = {
   aesBase64Encode: (str, key, transformation, iv) => host.aesEncodeBase64(__normCryptoArg(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
   aesEncodeToString: (str, key, transformation, iv) => host.aesEncodeBase64(__normCryptoArg(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
   aesEncodeToBase64String: (str, key, transformation, iv) => host.aesEncodeBase64(__normCryptoArg(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
-  desEncodeToBase64String: (str, key, transformation, iv) => host.symmetricCrypto("encryptBase64", (transformation == null || String(transformation).trim() === "") ? ((iv != null && String(iv).length > 0) ? "DES/CBC/PKCS5Padding" : "DES/ECB/PKCS5Padding") : String(transformation), __normCryptoArg(key), __normCryptoArg(iv), __normCryptoArg(str)),
-  desBase64DecodeToString: (str, key, transformation, iv) => host.symmetricCrypto("decryptBase64Str", (transformation == null || String(transformation).trim() === "") ? ((iv != null && String(iv).length > 0) ? "DES/CBC/PKCS5Padding" : "DES/ECB/PKCS5Padding") : String(transformation), __normCryptoArg(key), __normCryptoArg(iv), str == null ? "" : String(str)),
+  desEncodeToBase64String: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DES/CBC/PKCS5Padding" : "DES/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DES/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("encryptBase64", _t, __normCryptoArg(key), __normCryptoArg(iv), __normCryptoArg(str)); },
+  desBase64DecodeToString: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DES/CBC/PKCS5Padding" : "DES/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DES/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("decryptBase64Str", _t, __normCryptoArg(key), __normCryptoArg(iv), str == null ? "" : String(str)); },
+  tripleDESEncodeBase64Str: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DESede/CBC/PKCS5Padding" : "DESede/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DESede/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("encryptBase64", _t, __normCryptoArg(key), __normCryptoArg(iv), __normCryptoArg(str)); },
+  tripleDESDecodeBase64Str: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DESede/CBC/PKCS5Padding" : "DESede/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DESede/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("decryptBase64Str", _t, __normCryptoArg(key), __normCryptoArg(iv), str == null ? "" : String(str)); },
   createSymmetricCrypto: (transformation, key, iv) => {
     const _t = transformation == null ? "AES/ECB/PKCS5Padding" : String(transformation);
     const _k = __normCryptoArg(key);
@@ -2020,8 +3125,8 @@ var java = {
     return host.javaTimeFormatUTC(_ts, fmtOrOff == null ? "yyyy-MM-dd HH:mm:ss" : String(fmtOrOff), off == null ? 0 : off);
   },
   toNumChapter: (s) => host.javaToNumChapter(s == null ? "" : String(s)),
-  t2s: (s) => s == null ? "" : String(s),
-  s2t: (s) => s == null ? "" : String(s),
+  t2s: (s) => host.t2s(s == null ? "" : String(s)),
+  s2t: (s) => host.s2t(s == null ? "" : String(s)),
   getWebViewUA: () => ${jsonEncode(SourceHttpClient.defaultUserAgent)},
   log: (msg) => { host.log(msg == null ? "" : String(msg)); },
   toast: (msg) => { host.javaToast(msg == null ? "" : String(msg)); },
@@ -2035,16 +3140,42 @@ var cookie = {
   removeCookie: (u) => { host.cookieRemoveCookie(String(u)); }
 };
 var book = {
-  name: ${jsonEncode(session.bookName)},
-  bookUrl: ${jsonEncode(session.bookUrl)},
-  tocUrl: ${jsonEncode(session.tocUrl)},
+  get name() { return host.bookGetName(); },
+  set name(v) { host.bookSetName(v == null ? "" : String(v)); },
+  get bookUrl() { return host.bookGetBookUrl(); },
+  set bookUrl(v) { host.bookSetBookUrl(v == null ? "" : String(v)); },
+  get tocUrl() { return host.bookGetTocUrl(); },
+  set tocUrl(v) { host.bookSetTocUrl(v == null ? "" : String(v)); },
+  get author() { return host.bookGetAuthor(); },
+  set author(v) { host.bookSetAuthor(v == null ? "" : String(v)); },
+  get kind() { return host.bookGetKind(); },
+  set kind(v) { host.bookSetKind(v == null ? "" : String(v)); },
+  get intro() { return host.bookGetIntro(); },
+  set intro(v) { host.bookSetIntro(v == null ? "" : String(v)); },
+  get coverUrl() { return host.bookGetCoverUrl(); },
+  set coverUrl(v) { host.bookSetCoverUrl(v == null ? "" : String(v)); },
+  get customIntro() { return host.bookGetCustomIntro(); },
+  set customIntro(v) { host.bookSetCustomIntro(v == null ? "" : String(v)); },
+  get lastChapterName() { return host.bookGetLastChapterName(); },
+  set lastChapterName(v) { host.bookSetLastChapterName(v == null ? "" : String(v)); },
+  get canUpdate() { return host.bookGetCanUpdate(); },
+  set canUpdate(v) { host.bookSetCanUpdate(Boolean(v)); },
+  getCanUpdate: () => host.bookGetCanUpdate(),
+  setCanUpdate: (v) => { host.bookSetCanUpdate(Boolean(v)); },
+  origin: ${jsonEncode(rawSourceKey)},
+  type: ${bookSource?.bookSourceType ?? 0},
+  durChapterTitle: ${jsonEncode(session.chapterTitle)},
+  durChapterIndex: ${session.chapterIndex},
+  durChapterUrl: ${jsonEncode(session.chapterUrl)},
+  totalChapterNum: ${session.totalChapterNum},
   get variable() { return host.bookGetVariableStr(); },
   set variable(v) { host.bookSetVariableStr(v == null ? "" : String(v)); },
   getVariable: (k) => host.bookGetVar(k == null ? "" : String(k)),
   putVariable: (k, v) => host.bookPutVar(k == null ? "" : String(k), v == null ? "" : String(v)),
   getCustomVariable: () => host.bookGetCustomVariable(),
   putCustomVariable: (v) => host.bookPutCustomVariable(v == null ? "" : String(v)),
-  setReverseToc: () => {}
+  setReverseToc: (v) => { host.bookSetReverseToc(Boolean(v)); },
+  setUseReplaceRule: (v) => { host.bookSetUseReplaceRule(Boolean(v)); }
 };
 var cache = {
   get: (k) => host.cacheGet(k == null ? "" : String(k)),
@@ -2052,13 +3183,18 @@ var cache = {
   delete: (k) => { host.cacheDelete(k == null ? "" : String(k)); },
   getFromMemory: (k) => host.cacheGet(k == null ? "" : String(k)),
   putMemory: (k, v) => { host.cachePut(k == null ? "" : String(k), v == null ? "" : String(v), null); },
-  deleteMemory: (k) => { host.cacheDelete(k == null ? "" : String(k)); }
+  deleteMemory: (k) => { host.cacheDelete(k == null ? "" : String(k)); },
+  getFile: (k) => host.cacheGetFile(k == null ? "" : String(k)),
+  putFile: (k, v, saveSeconds) => { host.cachePutFile(k == null ? "" : String(k), v == null ? "" : String(v), saveSeconds == null ? null : Number(saveSeconds)); },
+  deleteFile: (k) => { host.cacheDeleteFile(k == null ? "" : String(k)); }
 };
 var source = {
   key: ${jsonEncode(rawSourceKey)},
   bookSourceUrl: ${jsonEncode(rawSourceKey)},
   bookSourceName: ${jsonEncode(bookSource?.bookSourceName ?? '')},
+  bookSourceType: ${bookSource?.bookSourceType ?? 0},
   bookSourceComment: ${jsonEncode(bookSource?.bookSourceComment ?? '')},
+  variableComment: ${jsonEncode(bookSource?.variableComment ?? '')},
   header: ${jsonEncode(bookSource?.rawHeader ?? '')},
   loginUrl: ${jsonEncode(bookSource?.loginUrl ?? '')},
   getKey: () => ${jsonEncode(rawSourceKey)},
@@ -2069,17 +3205,19 @@ var source = {
   getHeaderMap: () => (${jsonEncode(bookSource?.headers ?? const <String, String>{})}),
   getLoginInfo: () => "",
   getLoginInfoMap: () => ({}),
-  getLoginHeader: () => "",
-  getLoginHeaderMap: () => ({})
+  getLoginHeader: () => host.sourceGetLoginHeader(),
+  putLoginHeader: (v) => host.sourcePutLoginHeader(v == null ? "" : (typeof v === "string" ? v : JSON.stringify(v))),
+  getLoginHeaderMap: () => { try { const h = host.sourceGetLoginHeader(); return h ? JSON.parse(h) : {}; } catch(_) { return {}; } }
 };
-$jsLibPrefix$prepared
+source.getSource = () => source;
+$rhinoPrelude$jsLibPrefix$prepared
 ''';
 
     final bindings = <String, Object?>{
       'result': effectiveResult,
       'src': effectiveSrc,
       'baseUrl': activeBaseUrl,
-      'key': keyword ?? '',
+      'key': keyword ?? session.searchKeyword,
       'page': page ?? 1,
       'title': session.chapterTitle,
       'chapter': <String, Object?>{
@@ -2119,356 +3257,6 @@ $jsLibPrefix$prepared
       jsoupBridge.dispose();
       await runtime.dispose();
     }
-  }
-
-  /// Rewrites synchronous-looking `java.ajax(...)`, `java.ajaxAll(...)`,
-  /// `java.post(...)`, `java.connect(...)`, 2-arg `java.get(url, headers)`,
-  /// and `Jsoup.connect(...)` `.get()`/`.post()` chains into `await` calls
-  /// inside an async IIFE when present, leaving pure sync scripts untouched
-  /// so QuickJS natively returns the final expression completion value.
-  static String _prepareLegadoJsBody(String jsCode) {
-    final hasAsyncCall =
-        jsCode.contains('java.ajax(') ||
-        jsCode.contains('java.ajaxAll(') ||
-        jsCode.contains('java.connect(') ||
-        jsCode.contains('java.post(') ||
-        jsCode.contains('Jsoup.connect(') ||
-        RegExp(r'java\.get\s*\([^,)]+,').hasMatch(jsCode);
-    if (!hasAsyncCall) {
-      return jsCode;
-    }
-    final rewritten = _rewriteAsyncHttpCalls(jsCode);
-    final withReturn = _ensureTrailingReturn(rewritten);
-    return '(async () => {\n$withReturn\n})()';
-  }
-
-  static String _rewriteAsyncHttpCalls(String code) {
-    final out = StringBuffer();
-    var i = 0;
-    var inSingle = false;
-    var inDouble = false;
-    var inTemplate = false;
-
-    while (i < code.length) {
-      final ch = code[i];
-      if (!inSingle && !inDouble && !inTemplate) {
-        if (ch == '/' && i + 1 < code.length) {
-          if (code[i + 1] == '/') {
-            final nl = code.indexOf('\n', i);
-            if (nl == -1) {
-              out.write(code.substring(i));
-              break;
-            }
-            out.write(code.substring(i, nl + 1));
-            i = nl + 1;
-            continue;
-          }
-          if (code[i + 1] == '*') {
-            final end = code.indexOf('*/', i + 2);
-            if (end == -1) {
-              out.write(code.substring(i));
-              break;
-            }
-            out.write(code.substring(i, end + 2));
-            i = end + 2;
-            continue;
-          }
-          final regexEnd = _findJsRegexLiteralEnd(code, i, code.length);
-          if (regexEnd != -1) {
-            out.write(code.substring(i, regexEnd));
-            i = regexEnd;
-            continue;
-          }
-        }
-
-        if (ch == "'") {
-          inSingle = true;
-          out.write(ch);
-          i++;
-          continue;
-        }
-        if (ch == '"') {
-          inDouble = true;
-          out.write(ch);
-          i++;
-          continue;
-        }
-        if (ch == '`') {
-          inTemplate = true;
-          out.write(ch);
-          i++;
-          continue;
-        }
-
-        if (code.startsWith('Packages.org.jsoup.Jsoup.connect(', i) ||
-            code.startsWith('org.jsoup.Jsoup.connect(', i) ||
-            code.startsWith('Jsoup.connect(', i)) {
-          final rewrittenConnect = _tryRewriteJsoupConnectChain(code, i);
-          if (rewrittenConnect != null) {
-            out.write(rewrittenConnect.replacement);
-            i = rewrittenConnect.nextIndex;
-            continue;
-          }
-        }
-
-        String? target;
-        String? replacementPrefix;
-        if (code.startsWith('java.ajaxAll(', i)) {
-          target = 'java.ajaxAll(';
-          replacementPrefix = '(await java.__asyncAjaxAll(';
-        } else if (code.startsWith('java.ajax(', i)) {
-          target = 'java.ajax(';
-          replacementPrefix = '(await java.__asyncAjax(';
-        } else if (code.startsWith('java.connect(', i)) {
-          target = 'java.connect(';
-          replacementPrefix = '(await java.__asyncConnect(';
-        } else if (code.startsWith('java.post(', i)) {
-          target = 'java.post(';
-          replacementPrefix = '(await java.__asyncHttpPost(';
-        } else if (code.startsWith('java.get(', i)) {
-          final argsEnd = _findMatchingParen(code, i + 'java.get('.length - 1);
-          if (argsEnd != -1) {
-            final inner = code.substring(i + 'java.get('.length, argsEnd);
-            if (_hasTopLevelComma(inner)) {
-              target = 'java.get(';
-              replacementPrefix = '(await java.__asyncHttpGet(';
-            }
-          }
-        }
-
-        if (target != null && replacementPrefix != null) {
-          final openIdx = i + target.length - 1;
-          final closeIdx = _findMatchingParen(code, openIdx);
-          if (closeIdx != -1) {
-            final inner = _rewriteAsyncHttpCalls(
-              code.substring(openIdx + 1, closeIdx),
-            );
-            out.write('$replacementPrefix$inner))');
-            i = closeIdx + 1;
-            continue;
-          }
-        }
-      } else {
-        if (ch == r'\' && i + 1 < code.length) {
-          out.write(code.substring(i, i + 2));
-          i += 2;
-          continue;
-        }
-        if (inSingle && ch == "'") inSingle = false;
-        if (inDouble && ch == '"') inDouble = false;
-        if (inTemplate && ch == '`') inTemplate = false;
-      }
-
-      out.write(ch);
-      i++;
-    }
-    return out.toString();
-  }
-
-  static String _ensureTrailingReturn(String code) {
-    final trimmed = code.trimRight();
-    if (trimmed.isEmpty) return trimmed;
-
-    // Find the last top-level semicolon that has non-empty code after it
-    // (excluding any single trailing semicolon at the very end).
-    final lastSemi = _findLastStatementSplitSemicolon(trimmed);
-    final prefix = lastSemi == -1 ? '' : trimmed.substring(0, lastSemi + 1);
-    final tail = lastSemi == -1 ? trimmed : trimmed.substring(lastSemi + 1);
-    final tailTrimmed = tail.trim();
-    if (tailTrimmed.isEmpty) return trimmed;
-
-    final firstLine = tailTrimmed
-        .split('\n')
-        .map((l) => l.trim())
-        .firstWhere((l) => l.isNotEmpty && !l.startsWith('//'), orElse: () => '');
-    if (firstLine.isEmpty ||
-        firstLine.startsWith('return ') ||
-        firstLine.startsWith('throw ') ||
-        firstLine.startsWith('var ') ||
-        firstLine.startsWith('let ') ||
-        firstLine.startsWith('const ') ||
-        RegExp(r'^(?:if|for|while|do|switch|try)\b').hasMatch(firstLine) ||
-        firstLine.startsWith('function ') ||
-        firstLine.startsWith('{') ||
-        tailTrimmed.endsWith('}')) {
-      return trimmed;
-    }
-
-    final cleanTail = tailTrimmed.endsWith(';')
-        ? tailTrimmed.substring(0, tailTrimmed.length - 1).trimRight()
-        : tailTrimmed;
-    if (cleanTail.isEmpty) return trimmed;
-
-    final leadingSpace = tail.substring(0, tail.length - tail.trimLeft().length);
-    return '$prefix${leadingSpace}return ($cleanTail);';
-  }
-
-  static int _findLastStatementSplitSemicolon(String code) {
-    var depth = 0;
-    var inSingle = false;
-    var inDouble = false;
-    var inTemplate = false;
-    var lastSplit = -1;
-
-    // Ignore trailing whitespace and a single trailing semicolon at the end.
-    var effectiveEnd = code.trimRight().length;
-    if (effectiveEnd > 0 && code[effectiveEnd - 1] == ';') {
-      effectiveEnd--;
-    }
-
-    for (var i = 0; i < effectiveEnd; i++) {
-      final ch = code[i];
-      if (!inSingle && !inDouble && !inTemplate) {
-        if (ch == '/' && i + 1 < effectiveEnd) {
-          if (code[i + 1] == '/') {
-            final nl = code.indexOf('\n', i);
-            if (nl == -1 || nl >= effectiveEnd) break;
-            i = nl;
-            continue;
-          }
-          if (code[i + 1] == '*') {
-            final end = code.indexOf('*/', i + 2);
-            if (end == -1 || end + 1 >= effectiveEnd) break;
-            i = end + 1;
-            continue;
-          }
-          final regexEnd = _findJsRegexLiteralEnd(code, i, effectiveEnd);
-          if (regexEnd != -1) {
-            i = regexEnd - 1;
-            continue;
-          }
-        }
-        if (ch == "'") {
-          inSingle = true;
-        } else if (ch == '"') {
-          inDouble = true;
-        } else if (ch == '`') {
-          inTemplate = true;
-        } else if (ch == '(' || ch == '[' || ch == '{') {
-          depth++;
-        } else if (ch == ')' || ch == ']' || ch == '}') {
-          if (depth > 0) depth--;
-        } else if (ch == ';' && depth == 0) {
-          if (code.substring(i + 1, effectiveEnd).trim().isNotEmpty) {
-            lastSplit = i;
-          }
-        }
-      } else {
-        if (ch == r'\' && i + 1 < effectiveEnd) {
-          i++;
-          continue;
-        }
-        if (inSingle && ch == "'") inSingle = false;
-        if (inDouble && ch == '"') inDouble = false;
-        if (inTemplate && ch == '`') inTemplate = false;
-      }
-    }
-    return lastSplit;
-  }
-
-  static int _findMatchingParen(String code, int openIdx) {
-    var depth = 0;
-    var inSingle = false;
-    var inDouble = false;
-    var inTemplate = false;
-    for (var i = openIdx; i < code.length; i++) {
-      final ch = code[i];
-      if (!inSingle && !inDouble && !inTemplate) {
-        if (ch == '/' && i + 1 < code.length) {
-          if (code[i + 1] == '/') {
-            final nl = code.indexOf('\n', i);
-            if (nl == -1) break;
-            i = nl;
-            continue;
-          }
-          if (code[i + 1] == '*') {
-            final end = code.indexOf('*/', i + 2);
-            if (end == -1) break;
-            i = end + 1;
-            continue;
-          }
-          final regexEnd = _findJsRegexLiteralEnd(code, i, code.length);
-          if (regexEnd != -1) {
-            i = regexEnd - 1;
-            continue;
-          }
-        }
-        if (ch == "'") {
-          inSingle = true;
-        } else if (ch == '"') {
-          inDouble = true;
-        } else if (ch == '`') {
-          inTemplate = true;
-        } else if (ch == '(') {
-          depth++;
-        } else if (ch == ')') {
-          depth--;
-          if (depth == 0) return i;
-        }
-      } else {
-        if (ch == r'\') {
-          i++;
-          continue;
-        }
-        if (inSingle && ch == "'") inSingle = false;
-        if (inDouble && ch == '"') inDouble = false;
-        if (inTemplate && ch == '`') inTemplate = false;
-      }
-    }
-    return -1;
-  }
-
-  static bool _hasTopLevelComma(String argsText) {
-    var depth = 0;
-    var inSingle = false;
-    var inDouble = false;
-    var inTemplate = false;
-    for (var i = 0; i < argsText.length; i++) {
-      final ch = argsText[i];
-      if (!inSingle && !inDouble && !inTemplate) {
-        if (ch == '/' && i + 1 < argsText.length) {
-          if (argsText[i + 1] == '/') {
-            final nl = argsText.indexOf('\n', i);
-            if (nl == -1) break;
-            i = nl;
-            continue;
-          }
-          if (argsText[i + 1] == '*') {
-            final end = argsText.indexOf('*/', i + 2);
-            if (end == -1) break;
-            i = end + 1;
-            continue;
-          }
-          final regexEnd = _findJsRegexLiteralEnd(argsText, i, argsText.length);
-          if (regexEnd != -1) {
-            i = regexEnd - 1;
-            continue;
-          }
-        }
-        if (ch == "'") {
-          inSingle = true;
-        } else if (ch == '"') {
-          inDouble = true;
-        } else if (ch == '`') {
-          inTemplate = true;
-        } else if (ch == '(' || ch == '[' || ch == '{') {
-          depth++;
-        } else if (ch == ')' || ch == ']' || ch == '}') {
-          if (depth > 0) depth--;
-        } else if (ch == ',' && depth == 0) {
-          return true;
-        }
-      } else {
-        if (ch == r'\') {
-          i++;
-          continue;
-        }
-        if (inSingle && ch == "'") inSingle = false;
-        if (inDouble && ch == '"') inDouble = false;
-        if (inTemplate && ch == '`') inTemplate = false;
-      }
-    }
-    return false;
   }
 
   static const Set<String> _regexPrefixKeywords = <String>{
@@ -2584,9 +3372,199 @@ $jsLibPrefix$prepared
     }
 
     if (trailingAtJs != null && trailingAtJs.isNotEmpty) {
-      stages.add(_JsStage(trailingAtJs));
+      final split = _splitTrailingRegexAfterAtJs(trailingAtJs);
+      if (split.jsCode.isNotEmpty) {
+        stages.add(_JsStage(split.jsCode));
+      }
+      if (split.trailingRegex.isNotEmpty) {
+        stages.add(_SelectorStage(split.trailingRegex));
+      }
     }
     return stages;
+  }
+
+  static ({String jsCode, String trailingRegex}) _splitTrailingRegexAfterAtJs(
+    String jsBody,
+  ) {
+    var i = 0;
+    var inSingle = false;
+    var inDouble = false;
+    var inLineComment = false;
+    var inBlockComment = false;
+    var inRegex = false;
+    var inRegexClass = false;
+    final templateDepths = <int>[];
+    var braceDepth = 0;
+    var prevSig = '';
+
+    bool canStartRegex(String prev) {
+      if (prev.isEmpty) return true;
+      return const <String>{
+        '(', '[', '{', ',', ';', ':', '=', '!', '?', '&', '|', '^', '~',
+        '+', '-', '*', '%', '<', '>', '/', '\n',
+      }.contains(prev);
+    }
+
+    while (i < jsBody.length) {
+      final ch = jsBody.codeUnitAt(i);
+      if (inLineComment) {
+        if (ch == 0x0A || ch == 0x0D) {
+          inLineComment = false;
+          prevSig = '\n';
+        }
+        i++;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch == 0x2A && i + 1 < jsBody.length && jsBody.codeUnitAt(i + 1) == 0x2F) {
+          inBlockComment = false;
+          i += 2;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      if (inSingle) {
+        if (ch == 0x5C) {
+          i += 2;
+          continue;
+        }
+        if (ch == 0x27) {
+          inSingle = false;
+          prevSig = "'";
+        }
+        i++;
+        continue;
+      }
+      if (inDouble) {
+        if (ch == 0x5C) {
+          i += 2;
+          continue;
+        }
+        if (ch == 0x22) {
+          inDouble = false;
+          prevSig = '"';
+        }
+        i++;
+        continue;
+      }
+      if (inRegex) {
+        if (ch == 0x5C) {
+          i += 2;
+          continue;
+        }
+        if (ch == 0x5B) {
+          inRegexClass = true;
+        } else if (ch == 0x5D) {
+          inRegexClass = false;
+        } else if (!inRegexClass && ch == 0x2F) {
+          inRegex = false;
+          prevSig = 'r';
+        }
+        i++;
+        continue;
+      }
+      if (templateDepths.isNotEmpty && templateDepths.last == braceDepth) {
+        if (ch == 0x5C) {
+          i += 2;
+          continue;
+        }
+        if (ch == 0x60) {
+          templateDepths.removeLast();
+          prevSig = '`';
+          i++;
+          continue;
+        }
+        if (ch == 0x24 && i + 1 < jsBody.length && jsBody.codeUnitAt(i + 1) == 0x7B) {
+          braceDepth++;
+          prevSig = '{';
+          i += 2;
+          continue;
+        }
+        i++;
+        continue;
+      }
+
+      if (ch == 0x27) {
+        inSingle = true;
+        i++;
+        continue;
+      }
+      if (ch == 0x22) {
+        inDouble = true;
+        i++;
+        continue;
+      }
+      if (ch == 0x60) {
+        templateDepths.add(braceDepth);
+        i++;
+        continue;
+      }
+      if (ch == 0x2F && i + 1 < jsBody.length) {
+        final next = jsBody.codeUnitAt(i + 1);
+        if (next == 0x2F) {
+          inLineComment = true;
+          i += 2;
+          continue;
+        }
+        if (next == 0x2A) {
+          inBlockComment = true;
+          i += 2;
+          continue;
+        }
+        if (canStartRegex(prevSig)) {
+          inRegex = true;
+          inRegexClass = false;
+          i++;
+          continue;
+        }
+      }
+      if (ch == 0x7B) {
+        braceDepth++;
+        prevSig = '{';
+        i++;
+        continue;
+      }
+      if (ch == 0x7D) {
+        if (braceDepth > 0) braceDepth--;
+        if (templateDepths.isNotEmpty && braceDepth == templateDepths.last) {
+          // Exited `${...}` back into template string body.
+          i++;
+          continue;
+        }
+        prevSig = '}';
+        i++;
+        continue;
+      }
+      if (ch == 0x0A || ch == 0x0D) {
+        // Check if the next non-horizontal-whitespace chars start with `##`.
+        var look = i + 1;
+        while (look < jsBody.length &&
+            (jsBody.codeUnitAt(look) == 0x20 || jsBody.codeUnitAt(look) == 0x09 ||
+             jsBody.codeUnitAt(look) == 0x0A || jsBody.codeUnitAt(look) == 0x0D)) {
+          look++;
+        }
+        if (braceDepth == 0 &&
+            templateDepths.isEmpty &&
+            look + 1 < jsBody.length &&
+            jsBody.codeUnitAt(look) == 0x23 &&
+            jsBody.codeUnitAt(look + 1) == 0x23) {
+          final before = jsBody.substring(0, i).trim();
+          final after = jsBody.substring(look).trim();
+          if (before.isNotEmpty && after.startsWith('##')) {
+            return (jsCode: before, trailingRegex: after);
+          }
+        }
+        prevSig = '\n';
+        i++;
+        continue;
+      }
+      if (ch != 0x20 && ch != 0x09) {
+        prevSig = String.fromCharCode(ch);
+      }
+      i++;
+    }
+    return (jsCode: jsBody, trailingRegex: '');
   }
 
   static int _findAtJsIndexOutsideTags(String rule) {
@@ -2938,7 +3916,7 @@ $jsLibPrefix$prepared
       }
       return map;
     }
-    for (final pair in body.split(',')) {
+    for (final pair in _splitTopLevelPutEntries(body)) {
       final idx = pair.indexOf(':');
       if (idx <= 0) continue;
       final k = _stripQuotes(pair.substring(0, idx));
@@ -2946,6 +3924,52 @@ $jsLibPrefix$prepared
       if (k.isNotEmpty) map[k] = v;
     }
     return map;
+  }
+
+  static List<String> _splitTopLevelPutEntries(String body) {
+    final entries = <String>[];
+    var inSingle = false;
+    var inDouble = false;
+    var braceDepth = 0;
+    var bracketDepth = 0;
+    var parenDepth = 0;
+    var start = 0;
+    for (var i = 0; i < body.length; i++) {
+      final ch = body.codeUnitAt(i);
+      if (ch == 0x5C /* \ */) {
+        i++;
+        continue;
+      }
+      if (ch == 0x27 && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == 0x22 && !inSingle) {
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble) {
+        if (ch == 0x7B) {
+          braceDepth++;
+        } else if (ch == 0x7D && braceDepth > 0) {
+          braceDepth--;
+        } else if (ch == 0x5B) {
+          bracketDepth++;
+        } else if (ch == 0x5D && bracketDepth > 0) {
+          bracketDepth--;
+        } else if (ch == 0x28) {
+          parenDepth++;
+        } else if (ch == 0x29 && parenDepth > 0) {
+          parenDepth--;
+        } else if (ch == 0x2C &&
+            braceDepth == 0 &&
+            bracketDepth == 0 &&
+            parenDepth == 0) {
+          final seg = body.substring(start, i).trim();
+          if (seg.isNotEmpty) entries.add(seg);
+          start = i + 1;
+        }
+      }
+    }
+    final tail = body.substring(start).trim();
+    if (tail.isNotEmpty) entries.add(tail);
+    return entries;
   }
 
   static List<String>? _tryDecodeJsonStringList(String raw) {
@@ -3075,7 +4099,10 @@ $jsLibPrefix$prepared
   }
 
   static final RegExp _bareJsonPathPattern = RegExp(
-    r'^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_*]+|\[\*\]|\[\d+\])*$',
+    r'^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_*]+|\[\*\]|\[-?\d*(?::-?\d*(?::-?\d*)?)?\])*$',
+  );
+  static final RegExp _rootJsonBracketPattern = RegExp(
+    r'^(?:\[\*\]|\[-?\d*(?::-?\d*(?::-?\d*)?)?\])+(?:\.[a-zA-Z0-9_*]+|\[\*\]|\[-?\d*(?::-?\d*(?::-?\d*)?)?\])*$',
   );
   static final Random _secureRandom = Random.secure();
 
@@ -3086,8 +4113,11 @@ $jsLibPrefix$prepared
         !trimmed.contains('{@@')) {
       return false;
     }
-    final (:selectorPart, regexSpec: _) =
+    final (:selectorPart, :regexSpec) =
         LegadoSelectorEngine.splitTrailingRegex(trimmed);
+    if (selectorPart.trim().isEmpty && regexSpec.isNotEmpty) {
+      return false;
+    }
     final matches = _findMustacheExpressions(selectorPart);
     final buf = StringBuffer();
     var cursor = 0;
@@ -3112,10 +4142,27 @@ $jsLibPrefix$prepared
         stripped.startsWith('text.') ||
         stripped.startsWith('children') ||
         stripped.startsWith('#') ||
-        stripped.startsWith('.')) {
+        stripped.startsWith('.') ||
+        _looksLikeCssSelectorWithPlaceholders(stripped)) {
       return false;
     }
     return true;
+  }
+
+  static bool _looksLikeCssSelectorWithPlaceholders(String stripped) {
+    // Handles selectors like `a[href*="{{$.id}}"]`, `[data-id="{{$.id}}"]`,
+    // `div.item-{{$.id}}`, `div#ch-{{$.id}}`, `div:eq({{page}})`, `ul > li[data]`.
+    if (RegExp(
+      r'^(?:[a-zA-Z*][a-zA-Z0-9_-]*\[[^\]]*\]|\[[a-zA-Z_-][a-zA-Z0-9_-]*(?:[~|^$*]?=[^\]]*)?\])',
+    ).hasMatch(stripped)) {
+      return true;
+    }
+    if (RegExp(
+      r'^(?:[a-zA-Z*][a-zA-Z0-9_-]*(?:\.[a-zA-Z_-]|#[a-zA-Z_-]|:(?!//)[a-zA-Z-])|(?:[a-zA-Z*#.\[][^\s]*\s*>\s*[a-zA-Z*#.\[:]))',
+    ).hasMatch(stripped)) {
+      return true;
+    }
+    return false;
   }
 
   static bool _isJsonInput(String input) {
@@ -3158,8 +4205,14 @@ $jsLibPrefix$prepared
         sel.startsWith('id.') ||
         sel.startsWith('tag.') ||
         sel.startsWith('text.') ||
-        sel == 'children' ||
-        !_bareJsonPathPattern.hasMatch(sel)) {
+        sel == 'children') {
+      return rule;
+    }
+    if (_rootJsonBracketPattern.hasMatch(sel)) {
+      final normalizedSel = '\$$sel';
+      return regexSpec.isEmpty ? normalizedSel : '$normalizedSel##$regexSpec';
+    }
+    if (!_bareJsonPathPattern.hasMatch(sel)) {
       return rule;
     }
     final normalizedSel = '\$.$sel';
@@ -3196,73 +4249,40 @@ $jsLibPrefix$prepared
     }
     return <String, Object?>{
       'body': resp.body,
+      'bodyBytes': resp.rawBytes,
       'status': resp.statusCode,
+      'statusCode': resp.statusCode,
       'url': finalUrl,
+      'charset': resp.detectedCharset,
       'headers': hdrs,
+      'cookies': resp.cookies,
     };
   }
 
-  static ({String replacement, int nextIndex})? _tryRewriteJsoupConnectChain(
-    String code,
-    int start,
-  ) {
-    final openIdx = code.indexOf('(', start);
-    if (openIdx == -1) return null;
-    final closeIdx = _findMatchingParen(code, openIdx);
-    if (closeIdx == -1) return null;
-
-    final prefix = code.substring(start, openIdx + 1);
-    final connectArg = _rewriteAsyncHttpCalls(
-      code.substring(openIdx + 1, closeIdx),
-    );
-    final chainBuf = StringBuffer()..write('$prefix$connectArg)');
-    var cursor = closeIdx + 1;
-
-    while (cursor < code.length) {
-      var ws = cursor;
-      while (ws < code.length && _isWhitespaceChar(code.codeUnitAt(ws))) {
-        ws++;
+  static Future<void> _cancellableSleep(
+    Duration duration, {
+    CancellationToken? cancelToken,
+  }) {
+    cancelToken?.throwIfCancelled();
+    final completer = Completer<void>();
+    Timer? timer;
+    void onCancel() {
+      timer?.cancel();
+      if (!completer.isCompleted) {
+        completer.completeError(const CancelledFailure());
       }
-      if (ws >= code.length || code.codeUnitAt(ws) != 0x2E) break;
-      final dotPos = ws;
-      var identStart = dotPos + 1;
-      while (identStart < code.length &&
-          _isWhitespaceChar(code.codeUnitAt(identStart))) {
-        identStart++;
-      }
-      var identEnd = identStart;
-      while (identEnd < code.length &&
-          _isJsIdentPart(code.codeUnitAt(identEnd))) {
-        identEnd++;
-      }
-      if (identEnd == identStart) break;
-      final ident = code.substring(identStart, identEnd);
-      var parenStart = identEnd;
-      while (parenStart < code.length &&
-          _isWhitespaceChar(code.codeUnitAt(parenStart))) {
-        parenStart++;
-      }
-      if (parenStart >= code.length || code.codeUnitAt(parenStart) != 0x28) {
-        break;
-      }
-      final parenEnd = _findMatchingParen(code, parenStart);
-      if (parenEnd == -1) break;
-
-      final callArgs = code.substring(parenStart + 1, parenEnd);
-      if ((ident == 'get' || ident == 'post') && callArgs.trim().isEmpty) {
-        final methodSuffix = ident == 'get' ? '__asyncGet()' : '__asyncPost()';
-        return (
-          replacement: '(await $chainBuf.$methodSuffix)',
-          nextIndex: parenEnd + 1,
-        );
-      }
-      chainBuf.write(code.substring(cursor, parenStart + 1));
-      chainBuf.write(_rewriteAsyncHttpCalls(callArgs));
-      chainBuf.write(')');
-      cursor = parenEnd + 1;
     }
 
-    return null;
+    cancelToken?.addListener(onCancel);
+    timer = Timer(duration, () {
+      cancelToken?.removeListener(onCancel);
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    });
+    return completer.future.whenComplete(() {
+      cancelToken?.removeListener(onCancel);
+    });
   }
 
   static bool _isWhitespaceChar(int code) =>

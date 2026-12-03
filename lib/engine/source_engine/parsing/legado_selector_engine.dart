@@ -5,6 +5,8 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:json_path/json_path.dart';
 import 'package:xpath_selector_html_parser/xpath_selector_html_parser.dart';
 
+import 'jsoup_css_selector.dart';
+
 /// Selector and rule extraction engine for JS plugins and Legado book sources.
 ///
 /// Supports:
@@ -265,12 +267,24 @@ class LegadoSelectorEngine {
 
   /// Evaluates [rule] against HTML or JSON [input], returning all extracted
   /// non-empty strings.
-  static List<String> selectValues(String input, String rule) {
+  ///
+  /// When [preserveRawHtml] is `true`, `@html` / `@all` extractors preserve
+  /// `<script>`/`<style>`/`<!--...-->`-stripped `innerHtml` rather than
+  /// collapsing tags via [htmlToParagraphs].
+  static List<String> selectValues(
+    String input,
+    String rule, {
+    bool preserveRawHtml = false,
+  }) {
     final trimmed = rule.trim();
     if (trimmed.isEmpty) return const <String>[];
     return _evalCombinators<String>(
       trimmed,
-      leafEval: (branch) => _evaluateSingleValueRule(input, branch),
+      leafEval: (branch) => _evaluateSingleValueRule(
+        input,
+        branch,
+        preserveRawHtml: preserveRawHtml,
+      ),
     );
   }
 
@@ -282,13 +296,19 @@ class LegadoSelectorEngine {
     String input,
     String rule, {
     String joinSeparator = '\n',
+    bool preserveRawHtml = false,
   }) {
     final trimmed = rule.trim();
     if (trimmed.isEmpty) return '';
     final orParts = splitTopLevel(trimmed, '||');
     if (orParts.length > 1) {
       for (final branch in orParts) {
-        final val = selectOne(input, branch, joinSeparator: joinSeparator);
+        final val = selectOne(
+          input,
+          branch,
+          joinSeparator: joinSeparator,
+          preserveRawHtml: preserveRawHtml,
+        );
         if (val.isNotEmpty) return val;
       }
       return '';
@@ -298,13 +318,21 @@ class LegadoSelectorEngine {
     if (andParts.length > 1) {
       final combined = <String>[];
       for (final branch in andParts) {
-        final vals = selectValues(input, branch);
+        final vals = selectValues(
+          input,
+          branch,
+          preserveRawHtml: preserveRawHtml,
+        );
         combined.addAll(vals.where((v) => v.isNotEmpty));
       }
       return combined.join(joinSeparator);
     }
 
-    final values = selectValues(input, trimmed);
+    final values = selectValues(
+      input,
+      trimmed,
+      preserveRawHtml: preserveRawHtml,
+    );
     return values.isEmpty ? '' : values.first;
   }
 
@@ -312,7 +340,7 @@ class LegadoSelectorEngine {
   /// returns HTML `outerHtml` snippets, JSON-encoded element strings, or
   /// capture-group envelopes for `:regex` / `@regex:` rules.
   static List<String> selectElements(String input, String listRule) {
-    final trimmed = listRule.trim();
+    final trimmed = _stripLeadingDefaultPrefix(listRule.trim());
     if (trimmed.isEmpty) return const <String>[];
     final regexGroups = decodeRegexMatch(input);
     final effectiveInput = regexGroups == null
@@ -339,32 +367,41 @@ class LegadoSelectorEngine {
 
   /// Selects elements matching standard [cssSelector] and returns `outerHtml`.
   static List<String> selectElementsHtml(String htmlText, String cssSelector) {
-    final doc = html_parser.parse(htmlText);
-    final root = doc.documentElement;
+    final parsed = _parseHtmlWithContext(htmlText);
+    final root = parsed.doc.documentElement;
     if (root == null) return const <String>[];
-    return _querySelectorSafe(root, cssSelector)
+    final queryRoot = (!parsed.hasHtmlTag && _startsWithCombinator(cssSelector))
+        ? (parsed.fragmentRoot ?? root)
+        : root;
+    return _querySelectorSafe(queryRoot, cssSelector)
         .map((e) => e.outerHtml)
         .toList(growable: false);
   }
 
   /// Evaluates an XPath expression against HTML [htmlText].
-  static List<String> selectXPath(String htmlText, String expr) {
+  static List<String> selectXPath(
+    String htmlText,
+    String expr, {
+    bool preserveRawHtml = false,
+  }) {
     final cleanExpr = expr.trim();
     if (cleanExpr.isEmpty) return const <String>[];
     try {
-      final xpath = _createHtmlXPath(htmlText);
-      if (xpath == null) return const <String>[];
-      final result = xpath.query(cleanExpr);
-      final attrs = result.attrs
-          .whereType<String>()
-          .map(_cleanText)
-          .where((s) => s.isNotEmpty)
-          .toList(growable: false);
-      if (attrs.isNotEmpty) return attrs;
-      return result.nodes
-          .map((n) => _cleanText(n.text ?? ''))
-          .where((s) => s.isNotEmpty)
-          .toList(growable: false);
+      final parsed = _parseHtmlWithContext(htmlText);
+      final rootNode = _createXPathRootNode(parsed);
+      if (rootNode == null) return const <String>[];
+      final branches = _splitTopLevelPipe(cleanExpr);
+      final out = <String>[];
+      for (final branch in branches) {
+        out.addAll(
+          _evaluateXPathValueBranch(
+            rootNode,
+            branch,
+            preserveRawHtml: preserveRawHtml,
+          ),
+        );
+      }
+      return out;
     } catch (_) {
       return const <String>[];
     }
@@ -375,14 +412,14 @@ class LegadoSelectorEngine {
     final cleanExpr = expr.trim();
     if (cleanExpr.isEmpty) return const <String>[];
     try {
-      final xpath = _createHtmlXPath(htmlText);
-      if (xpath == null) return const <String>[];
-      final result = xpath.query(cleanExpr);
+      final parsed = _parseHtmlWithContext(htmlText);
+      final rootNode = _createXPathRootNode(parsed);
+      if (rootNode == null) return const <String>[];
+      final branches = _splitTopLevelPipe(cleanExpr);
       final out = <String>[];
-      for (final xNode in result.nodes) {
-        final domNode = xNode.node;
-        if (domNode is Element) {
-          out.add(domNode.outerHtml);
+      for (final branch in branches) {
+        for (final el in _evaluateXPathElementBranch(rootNode, branch)) {
+          out.add(el.outerHtml);
         }
       }
       return out;
@@ -446,15 +483,22 @@ class LegadoSelectorEngine {
     }
   }
 
-  /// Applies Legado `##pattern##replacement` (and trailing `###` first-only)
+  /// Applies Legado `##pattern##replacement` (and trailing `###` extraction)
   /// to [text]. Supports `$0`..`$9` and `${n}` capture group substitutions.
+  ///
+  /// When [regexSpec] ends with `###`, authentic Legado semantics are used:
+  /// only the first regex match is extracted and expanded with `replacement`
+  /// (returning `''` if the pattern does not match).
   static String applyRegexSpec(String text, String regexSpec) {
     if (regexSpec.isEmpty) return text;
-    var firstOnly = false;
+    var extractFirstOnly = false;
     var spec = regexSpec;
     if (spec.endsWith('###')) {
-      firstOnly = true;
+      extractFirstOnly = true;
       spec = spec.substring(0, spec.length - 3);
+    }
+    if (spec.startsWith('##') && !spec.startsWith('###')) {
+      spec = spec.substring(2);
     }
 
     final sepIdx = spec.indexOf('##');
@@ -477,15 +521,16 @@ class LegadoSelectorEngine {
       defaultDotAll: true,
     );
     if (regex == null) return text;
-    final updated = firstOnly
-        ? text.replaceFirstMapped(
-            regex,
-            (m) => _expandReplacement(replacement, m),
-          )
-        : text.replaceAllMapped(
-            regex,
-            (m) => _expandReplacement(replacement, m),
-          );
+    if (extractFirstOnly) {
+      final match = regex.firstMatch(text);
+      if (match == null) return '';
+      if (sepIdx == -1) return (match.group(0) ?? '').trim();
+      return _expandReplacement(replacement, match).trim();
+    }
+    final updated = text.replaceAllMapped(
+      regex,
+      (m) => _expandReplacement(replacement, m),
+    );
     return updated.trim();
   }
 
@@ -494,8 +539,17 @@ class LegadoSelectorEngine {
     if (!rawTemplate.contains('<') || !rawTemplate.contains(',')) {
       return rawTemplate;
     }
+    if (rawTemplate.trimLeft().toLowerCase().startsWith('data:')) {
+      return rawTemplate;
+    }
     return rawTemplate.replaceAllMapped(RegExp(r'<([^<>]*),([^<>]*)>'), (m) {
       final first = m.group(1) ?? '';
+      // Avoid rewriting HTML open tags like `<a href="data:...,...">`.
+      if (RegExp(
+        r'^/?[a-zA-Z][a-zA-Z0-9]*\s+[a-zA-Z_-]+\s*=',
+      ).hasMatch(first.trimLeft())) {
+        return m.group(0)!;
+      }
       final rest = m.group(2) ?? '';
       return page <= 1 ? first : rest;
     });
@@ -535,6 +589,14 @@ class LegadoSelectorEngine {
           final k = _stripQuotes(trimmed.substring(9, trimmed.length - 1));
           return variables[k] ?? '';
         }
+        if (trimmed == 'book.durChapterTitle' &&
+            variables.containsKey('book.durChapterTitle')) {
+          return variables['book.durChapterTitle'] ?? '';
+        }
+        if (trimmed == 'chapter.title' &&
+            variables.containsKey('chapter.title')) {
+          return variables['chapter.title'] ?? '';
+        }
         if (trimmed.startsWith(r'$.') ||
             trimmed.startsWith(r'$[') ||
             trimmed.startsWith('@Json:') ||
@@ -545,9 +607,19 @@ class LegadoSelectorEngine {
                 : trimmed;
             return selectOne(contextInput, clean);
           }
+          return '';
         }
-        if (trimmed.startsWith('@@') && contextInput != null) {
-          return selectOne(contextInput, trimmed.substring(2).trim());
+        if (trimmed.startsWith('@@')) {
+          return contextInput == null
+              ? ''
+              : selectOne(contextInput, trimmed.substring(2).trim());
+        }
+        if (trimmed.startsWith('@css:') ||
+            trimmed.startsWith('@XPath:') ||
+            trimmed.startsWith('@xpath:') ||
+            trimmed.startsWith('//') ||
+            trimmed.startsWith('./')) {
+          return contextInput == null ? '' : selectOne(contextInput, trimmed);
         }
         if (jsEvaluator != null) {
           var jsExpr = trimmed;
@@ -561,15 +633,29 @@ class LegadoSelectorEngine {
     }
 
     // Resolve single-brace JSONPath/selector tokens such as `/i/{$.NovelID}/`.
-    if (contextInput != null && (out.contains(r'{$.') || out.contains('{@@'))) {
-      out = out.replaceAllMapped(RegExp(r'\{(\$\.[^}]+|@@[^}]+)\}'), (m) {
-        final inner = m.group(1)!.trim();
-        final rule = inner.startsWith('@@') ? inner.substring(2) : inner;
-        return selectOne(contextInput, rule);
-      });
+    if (contextInput != null) {
+      out = resolveSingleBraceTemplates(out, contextInput: contextInput);
     }
 
     return out;
+  }
+
+  /// Resolves single-brace JSONPath/selector tokens such as `/i/{$.NovelID}/`
+  /// or `{@@.id@text}` without altering `{{...}}` mustache blocks.
+  static String resolveSingleBraceTemplates(
+    String rawTemplate, {
+    required String contextInput,
+  }) {
+    if (!rawTemplate.contains(r'{$.') && !rawTemplate.contains('{@@')) {
+      return rawTemplate;
+    }
+    return rawTemplate.replaceAllMapped(RegExp(r'\{(\$\.[^}]+|@@[^}]+)\}'), (
+      m,
+    ) {
+      final inner = m.group(1)!.trim();
+      final rule = inner.startsWith('@@') ? inner.substring(2) : inner;
+      return selectOne(contextInput, rule);
+    });
   }
 
   static List<T> _evalCombinators<T>(
@@ -619,12 +705,17 @@ class LegadoSelectorEngine {
     return leafEval(rule.trim());
   }
 
-  static List<String> _evaluateSingleValueRule(String input, String rule) {
+  static List<String> _evaluateSingleValueRule(
+    String input,
+    String rule, {
+    bool preserveRawHtml = false,
+  }) {
     final regexGroups = decodeRegexMatch(input);
     final effectiveInput = regexGroups == null
         ? input
         : (regexGroups.isEmpty ? '' : regexGroups[0]);
-    final (:selectorPart, :regexSpec) = splitTrailingRegex(rule);
+    final cleanRule = _stripLeadingDefaultPrefix(rule);
+    final (:selectorPart, :regexSpec) = splitTrailingRegex(cleanRule);
 
     List<String> extracted;
     if (selectorPart.isEmpty) {
@@ -633,7 +724,11 @@ class LegadoSelectorEngine {
       extracted = <String>[expandCaptureGroups(selectorPart, regexGroups)];
     } else if (_isXPathRule(selectorPart)) {
       final expr = _stripPrefixCaseInsensitive(selectorPart, '@xpath:');
-      extracted = selectXPath(effectiveInput, expr);
+      extracted = selectXPath(
+        effectiveInput,
+        expr,
+        preserveRawHtml: preserveRawHtml,
+      );
     } else if (_isJsonPathRule(selectorPart)) {
       final expr = _stripPrefixCaseInsensitive(selectorPart, '@json:');
       extracted = selectJsonPath(effectiveInput, expr);
@@ -643,9 +738,14 @@ class LegadoSelectorEngine {
         effectiveInput,
         cssRule,
         forceStandardCss: true,
+        preserveRawHtml: preserveRawHtml,
       );
     } else {
-      extracted = _evaluateCssChain(effectiveInput, selectorPart);
+      extracted = _evaluateCssChain(
+        effectiveInput,
+        selectorPart,
+        preserveRawHtml: preserveRawHtml,
+      );
     }
 
     if (regexSpec.isEmpty) {
@@ -821,12 +921,13 @@ class LegadoSelectorEngine {
     String input,
     String listRule,
   ) {
-    if (isRegexListRule(listRule)) {
-      return _selectRegexElements(input, listRule);
+    final cleanRule = _stripLeadingDefaultPrefix(listRule);
+    if (isRegexListRule(cleanRule)) {
+      return _selectRegexElements(input, cleanRule);
     }
 
-    final (:selectorPart, :regexSpec) = splitTrailingRegex(listRule);
-    final targetRule = selectorPart.isEmpty ? listRule : selectorPart;
+    final (:selectorPart, :regexSpec) = splitTrailingRegex(cleanRule);
+    final targetRule = selectorPart.isEmpty ? cleanRule : selectorPart;
 
     if (_isXPathRule(targetRule)) {
       final expr = _stripPrefixCaseInsensitive(targetRule, '@xpath:');
@@ -840,14 +941,19 @@ class LegadoSelectorEngine {
     final forceStdCss = targetRule.toLowerCase().startsWith('@css:');
     final effective = forceStdCss ? targetRule.substring(5).trim() : targetRule;
 
-    final doc = html_parser.parse(input);
-    final root = doc.documentElement;
+    final parsed = _parseHtmlWithContext(input);
+    final root = parsed.doc.documentElement;
     if (root == null) return const <String>[];
 
     final parts = _splitAtSteps(effective);
     if (parts.isEmpty) return const <String>[];
 
-    var currentNodes = <Element>[root];
+    var currentNodes = <Element>[
+      if (!parsed.hasHtmlTag && _startsWithCombinator(parts.first))
+        parsed.fragmentRoot ?? root
+      else
+        root,
+    ];
     for (final step in parts) {
       currentNodes = _applyElementStep(
         currentNodes,
@@ -871,9 +977,10 @@ class LegadoSelectorEngine {
     String htmlText,
     String rule, {
     bool forceStandardCss = false,
+    bool preserveRawHtml = false,
   }) {
-    final doc = html_parser.parse(htmlText);
-    final root = doc.documentElement;
+    final parsed = _parseHtmlWithContext(htmlText);
+    final root = parsed.doc.documentElement;
     if (root == null) return const <String>[];
 
     final parts = _splitAtSteps(rule);
@@ -895,7 +1002,14 @@ class LegadoSelectorEngine {
       }
     }
 
-    var currentNodes = <Element>[root];
+    var currentNodes = <Element>[
+      if (selectorParts.isNotEmpty &&
+          !parsed.hasHtmlTag &&
+          _startsWithCombinator(selectorParts.first))
+        parsed.fragmentRoot ?? root
+      else
+        root,
+    ];
     for (var i = 0; i < selectorParts.length; i++) {
       final step = selectorParts[i];
       final nextNodes = _applyElementStep(
@@ -910,7 +1024,9 @@ class LegadoSelectorEngine {
           i == selectorParts.length - 1 &&
           extractor == 'text' &&
           _isPlainIdentifier(step) &&
-          currentNodes.any((el) => el.attributes.containsKey(step))) {
+          currentNodes.any(
+            (el) => JsoupCssSelector.findAttributeValue(el, step) != null,
+          )) {
         extractor = step;
         break;
       }
@@ -923,20 +1039,39 @@ class LegadoSelectorEngine {
         currentNodes.length == 1 &&
         identical(currentNodes.first, root)) {
       // Unwrap synthetic <html><body> wrapper for HTML snippet inputs when
-      // evaluating bare `@text` / `@html` / `@href`.
-      final body = doc.body;
-      if (body != null && !htmlText.toLowerCase().contains('<html')) {
-        if (body.children.length == 1 &&
-            _commonAttributes.contains(extractor.toLowerCase())) {
-          currentNodes = <Element>[body.children.first];
+      // evaluating bare `@text` / `@html` / `@href` / `@ownText`.
+      final fragRoot = parsed.fragmentRoot;
+      final body = parsed.doc.body;
+      final extLower = extractor.toLowerCase();
+      if (!parsed.hasHtmlTag && body != null) {
+        if (fragRoot != null &&
+            fragRoot != body &&
+            (_commonAttributes.contains(extLower) ||
+                extLower == 'owntext' ||
+                extLower == 'textnodes')) {
+          currentNodes = <Element>[fragRoot];
         } else {
-          currentNodes = <Element>[body];
+          currentNodes = <Element>[fragRoot ?? body];
+          if (currentNodes.first != body &&
+              body.children.length == 1 &&
+              extLower == 'html') {
+            // Keep parent container `body` when single child element had its
+            // own outer tag intended inside `@html`, unless `preserveRawHtml`
+            // on a wrapper fragment.
+            currentNodes = <Element>[body];
+          }
         }
       }
     }
 
     return currentNodes
-        .map((el) => _extractValue(el, extractor))
+        .map(
+          (el) => _extractValue(
+            el,
+            extractor,
+            preserveRawHtml: preserveRawHtml,
+          ),
+        )
         .where((s) => s.isNotEmpty)
         .toList(growable: false);
   }
@@ -957,18 +1092,11 @@ class LegadoSelectorEngine {
     final stepSpec = _parseLegadoStep(rawStep);
     for (final node in currentNodes) {
       var matched = _querySingleLegadoSelector(node, stepSpec.selector);
-      if (stepSpec.excludedIndices.isNotEmpty && matched.isNotEmpty) {
-        matched = _applyExclusions(matched, stepSpec.excludedIndices);
+      for (final filter in stepSpec.filters) {
+        if (matched.isEmpty) break;
+        matched = filter.apply(matched);
       }
-      if (stepSpec.index != null) {
-        final rawIdx = stepSpec.index!;
-        final idx = rawIdx < 0 ? matched.length + rawIdx : rawIdx;
-        if (idx >= 0 && idx < matched.length) {
-          nextNodes.add(matched[idx]);
-        }
-      } else {
-        nextNodes.addAll(matched);
-      }
+      nextNodes.addAll(matched);
     }
     return nextNodes;
   }
@@ -1017,89 +1145,47 @@ class LegadoSelectorEngine {
           .toList(growable: false);
       if (classes.isEmpty) return const <Element>[];
       final css = classes.map((c) => '.${_escapeCssIdentIfNeeded(c)}').join();
-      return _querySelectorSafe(node, css);
+      return _querySelectorWithEmbeddedBrackets(node, css);
     }
 
     if (trimmed.startsWith('id.')) {
       final idValue = trimmed.substring(3).trim();
       if (idValue.isEmpty) return const <Element>[];
       final escaped = idValue.replaceAll('"', r'\"');
-      return _querySelectorSafe(node, '[id="$escaped"]');
+      return _querySelectorWithEmbeddedBrackets(node, '[id="$escaped"]');
     }
 
     if (trimmed.startsWith('tag.')) {
       final tagSelector = trimmed.substring(4).trim();
       if (tagSelector.isEmpty) return const <Element>[];
-      return _querySelectorSafe(node, tagSelector);
+      return _querySelectorWithEmbeddedBrackets(node, tagSelector);
     }
 
-    return _querySelectorSafe(node, trimmed);
+    return _querySelectorWithEmbeddedBrackets(node, trimmed);
   }
 
-  static List<Element> _querySelectorSafe(Element node, String selector) {
-    final trimmed = selector.trim();
-    if (trimmed.isEmpty) return <Element>[node];
-
-    // Support jQuery-style `:contains(text)` and `:eq(n)` extensions seen in
-    // real Legado sources.
-    if (trimmed.contains(':contains(') || trimmed.contains(':eq(')) {
-      return _queryExtendedCss(node, trimmed);
+  static List<Element> _querySelectorWithEmbeddedBrackets(
+    Element node,
+    String selector,
+  ) {
+    final segments = _splitEmbeddedLegadoCombinators(selector);
+    if (segments == null) {
+      return _querySelectorSafe(node, selector);
     }
-
-    try {
-      return node.querySelectorAll(trimmed);
-    } catch (_) {
-      return const <Element>[];
-    }
-  }
-
-  static List<Element> _queryExtendedCss(Element root, String selector) {
-    final parts = selector.split('>');
-    var current = <Element>[root];
-
-    for (final rawPart in parts) {
-      var part = rawPart.trim();
-      if (part.isEmpty) continue;
-
-      String? containsText;
-      final containsMatch = RegExp(r':contains\(([^)]+)\)').firstMatch(part);
-      if (containsMatch != null) {
-        containsText = _stripQuotes(containsMatch.group(1)!);
-        part = part.replaceRange(
-          containsMatch.start,
-          containsMatch.end,
-          '',
-        ).trim();
-      }
-
-      int? eqIndex;
-      final eqMatch = RegExp(r':eq\((-?\d+)\)').firstMatch(part);
-      if (eqMatch != null) {
-        eqIndex = int.tryParse(eqMatch.group(1)!);
-        part = part.replaceRange(eqMatch.start, eqMatch.end, '').trim();
-      }
-
-      final baseSelector = part.isEmpty ? '*' : part;
+    var current = <Element>[node];
+    for (final seg in segments) {
+      final stepSpec = _parseLegadoStep(seg.part);
+      final query = seg.combinator.isEmpty
+          ? stepSpec.selector
+          : '${seg.combinator}${stepSpec.selector}';
       final next = <Element>[];
-      for (final node in current) {
-        try {
-          var matches = node.querySelectorAll(baseSelector);
-          if (containsText != null) {
-            matches = matches
-                .where((el) => el.text.contains(containsText!))
-                .toList(growable: false);
-          }
-          if (eqIndex != null) {
-            final idx = eqIndex < 0 ? matches.length + eqIndex : eqIndex;
-            if (idx >= 0 && idx < matches.length) {
-              next.add(matches[idx]);
-            }
-          } else {
-            next.addAll(matches);
-          }
-        } catch (_) {
-          return const <Element>[];
+      for (final root in current) {
+        var matched = _querySelectorSafe(root, query);
+        for (final filter in stepSpec.filters) {
+          if (matched.isEmpty) break;
+          matched = filter.apply(matched);
         }
+        next.addAll(matched);
       }
       current = next;
       if (current.isEmpty) return const <Element>[];
@@ -1107,66 +1193,308 @@ class LegadoSelectorEngine {
     return current;
   }
 
+  static List<Element> _querySelectorSafe(Element node, String selector) {
+    final trimmed = selector.trim();
+    if (trimmed.isEmpty) return <Element>[node];
+    return JsoupCssSelector.select(
+      node,
+      trimmed,
+      includeRoot: node.localName == 'html',
+    );
+  }
+
   static ({
     String selector,
-    int? index,
-    List<String> excludedIndices,
+    List<_LegadoStepFilter> filters,
   }) _parseLegadoStep(String raw) {
     var working = raw.trim();
-    var excludedTokens = const <String>[];
+    final trailingFiltersReversed = <_LegadoStepFilter>[];
 
-    // Extract trailing `!0`, `!-1`, `!0:-1`, `!0,1` outside `[...]`.
-    final bangIdx = _lastIndexOutsideBrackets(working, '!');
-    if (bangIdx != -1) {
-      final spec = working.substring(bangIdx + 1).trim();
-      if (RegExp(r'^-?\d+(?:[:,\s]+-?\d+)*$').hasMatch(spec)) {
-        excludedTokens = spec
-            .split(RegExp(r'[:,\s]+'))
-            .where((t) => t.isNotEmpty)
-            .toList(growable: false);
-        working = working.substring(0, bangIdx).trim();
+    // Iteratively pop trailing filters from right to left (`[...]`, `!idx`, `.idx`)
+    // so compound forms like `li[1]!0` or `li.1!0` strip in strict precedence.
+    var popped = true;
+    while (popped) {
+      popped = false;
+
+      // 1. Pop trailing Legado bracket index/slice/exclude filters `[...]`
+      //    distinct from CSS attribute selectors (`[class=foo]`).
+      if (working.endsWith(']')) {
+        final openIdx = _findMatchingOpenBracket(working, working.length - 1);
+        if (openIdx != -1) {
+          final inside = working.substring(openIdx + 1, working.length - 1).trim();
+          final filter = _tryParseLegadoBracketFilter(inside);
+          if (filter != null) {
+            trailingFiltersReversed.add(filter);
+            working = working.substring(0, openIdx).trimRight();
+            popped = true;
+            continue;
+          }
+        }
       }
-    }
 
-    int? index;
-    final idxMatch = RegExp(r'^(.*)\.(-?\d+)$').firstMatch(working);
-    if (idxMatch != null) {
-      final prefix = idxMatch.group(1)!.trim();
-      final parsedIdx = int.tryParse(idxMatch.group(2)!);
-      if (prefix.isNotEmpty && parsedIdx != null) {
-        working = prefix;
-        index = parsedIdx;
+      // 2. Pop trailing unbracketed bang exclusions `!0`, `!-1`, `!0:-1`, `!0,1`.
+      final bangIdx = _lastIndexOutsideBrackets(working, '!');
+      if (bangIdx != -1) {
+        final spec = working.substring(bangIdx + 1).trim();
+        if (_discreteIndexListRegex.hasMatch(spec)) {
+          final indices = _parseDiscreteIndexList(spec);
+          if (indices.isNotEmpty) {
+            trailingFiltersReversed.add(
+              _LegadoStepFilter.excludeIndices(indices),
+            );
+            working = working.substring(0, bangIdx).trim();
+            popped = true;
+            continue;
+          }
+        }
+      }
+
+      // 3. Pop trailing dot index `.0` / `.-1` or dot-colon index list `.1:2:4`.
+      final dotColonMatch = RegExp(
+        r'^(.*)\.(-?\d+(?::-?\d+)+)$',
+      ).firstMatch(working);
+      if (dotColonMatch != null) {
+        final prefix = dotColonMatch.group(1)!.trim();
+        final spec = dotColonMatch.group(2)!;
+        if (prefix.isNotEmpty) {
+          final indices = _parseDiscreteIndexList(spec);
+          if (indices.isNotEmpty) {
+            working = prefix;
+            trailingFiltersReversed.add(
+              _LegadoStepFilter.selectIndices(indices),
+            );
+            popped = true;
+            continue;
+          }
+        }
+      } else {
+        final idxMatch = RegExp(r'^(.*)\.(-?\d+)$').firstMatch(working);
+        if (idxMatch != null) {
+          final prefix = idxMatch.group(1)!.trim();
+          final parsedIdx = int.tryParse(idxMatch.group(2)!);
+          if (prefix.isNotEmpty && parsedIdx != null) {
+            working = prefix;
+            trailingFiltersReversed.add(
+              _LegadoStepFilter.selectIndices(<int>[parsedIdx]),
+            );
+            popped = true;
+            continue;
+          }
+        }
       }
     }
 
     return (
       selector: working,
-      index: index,
-      excludedIndices: excludedTokens,
+      filters: trailingFiltersReversed.reversed.toList(growable: false),
     );
   }
 
-  static List<Element> _applyExclusions(
-    List<Element> items,
-    List<String> excludedTokens,
-  ) {
-    final excluded = <int>{};
-    for (final token in excludedTokens) {
-      final rawIdx = int.tryParse(token);
-      if (rawIdx == null) continue;
-      final resolved = rawIdx < 0 ? items.length + rawIdx : rawIdx;
-      if (resolved >= 0 && resolved < items.length) {
-        excluded.add(resolved);
-      }
-    }
-    if (excluded.isEmpty) return items;
-    final out = <Element>[];
-    for (var i = 0; i < items.length; i++) {
-      if (!excluded.contains(i)) {
-        out.add(items[i]);
-      }
+  static final RegExp _discreteIndexListRegex = RegExp(
+    r'^-?\d+(?:[:,\s]+-?\d+)*$',
+  );
+
+  static List<int> _parseDiscreteIndexList(String spec) {
+    final out = <int>[];
+    for (final token in spec.split(RegExp(r'[:,\s]+'))) {
+      if (token.isEmpty) continue;
+      final parsed = int.tryParse(token);
+      if (parsed != null) out.add(parsed);
     }
     return out;
+  }
+
+  static int _findMatchingOpenBracket(String input, int closeIdx) {
+    var depth = 0;
+    var inSingle = false;
+    var inDouble = false;
+    for (var i = closeIdx; i >= 0; i--) {
+      final ch = input.codeUnitAt(i);
+      if (ch == 0x27 && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == 0x22 && !inSingle) {
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble) {
+        if (ch == 0x5D) {
+          depth++;
+        } else if (ch == 0x5B) {
+          depth--;
+          if (depth == 0) return i;
+        }
+      }
+    }
+    return -1;
+  }
+
+  static _LegadoStepFilter? _tryParseLegadoBracketFilter(String inside) {
+    if (inside.isEmpty) return null;
+    var s = inside.trim();
+    var isExclude = false;
+    if (s.startsWith('!')) {
+      isExclude = true;
+      s = s.substring(1).trim();
+      if (s.isEmpty) return null;
+    }
+
+    // Reject CSS attribute filters immediately if letters, '=', or quotes appear.
+    for (var i = 0; i < s.length; i++) {
+      final ch = s.codeUnitAt(i);
+      final allowed =
+          (ch >= 0x30 && ch <= 0x39) || // 0-9
+          ch == 0x2D || // '-'
+          ch == 0x3A || // ':'
+          ch == 0x2C || // ','
+          ch == 0x20 || // ' '
+          ch == 0x09; // '\t'
+      if (!allowed) return null;
+    }
+
+    if (s.contains(',')) {
+      final segments = <_BracketIndexTerm>[];
+      for (final rawSeg in s.split(',')) {
+        final seg = _parseBracketSingleTerm(rawSeg.trim());
+        if (seg == null) return null;
+        segments.add(seg);
+      }
+      if (segments.isEmpty) return null;
+      return _LegadoStepFilter(isExclude: isExclude, terms: segments);
+    }
+
+    final single = _parseBracketSingleTerm(s);
+    if (single == null) return null;
+    return _LegadoStepFilter(
+      isExclude: isExclude,
+      terms: <_BracketIndexTerm>[single],
+    );
+  }
+
+  static _BracketIndexTerm? _parseBracketSingleTerm(String s) {
+    if (s.isEmpty) return null;
+    final clean = s.replaceAll(RegExp(r'\s+'), '');
+    if (!clean.contains(':')) {
+      final idx = int.tryParse(clean);
+      if (idx == null) return null;
+      return _BracketIndexTerm.single(idx);
+    }
+    final parts = clean.split(':');
+    if (parts.length > 3) return null;
+    final start = parts[0].isEmpty ? null : int.tryParse(parts[0]);
+    if (parts[0].isNotEmpty && start == null) return null;
+    final end = parts[1].isEmpty ? null : int.tryParse(parts[1]);
+    if (parts[1].isNotEmpty && end == null) return null;
+    int? step;
+    if (parts.length == 3) {
+      step = parts[2].isEmpty ? null : int.tryParse(parts[2]);
+      if (parts[2].isNotEmpty && step == null) return null;
+    }
+    return _BracketIndexTerm.slice(start: start, end: end, step: step);
+  }
+
+  static List<({String combinator, String part})>?
+  _splitEmbeddedLegadoCombinators(String selector) {
+    // Only split if there is a non-trailing `[...]` matching Legado index syntax
+    // outside quotes/parens.
+    var hasNonTrailingLegadoBracket = false;
+    final segments = <({String combinator, String part})>[];
+    var inSingle = false;
+    var inDouble = false;
+    var bracketDepth = 0;
+    var parenDepth = 0;
+    var currentCombinator = '';
+    var start = 0;
+
+    for (var i = 0; i < selector.length; i++) {
+      final ch = selector.codeUnitAt(i);
+      if (ch == 0x5C) {
+        i++;
+        continue;
+      }
+      if (ch == 0x27 && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == 0x22 && !inSingle) {
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble) {
+        if (bracketDepth == 0 && ch == 0x28) {
+          parenDepth++;
+        } else if (bracketDepth == 0 && ch == 0x29 && parenDepth > 0) {
+          parenDepth--;
+        } else if (ch == 0x5B) {
+          if (parenDepth == 0 && bracketDepth == 0) {
+            final close = _findCloseBracket(selector, i);
+            if (close != -1 && close < selector.length - 1) {
+              final inside = selector.substring(i + 1, close).trim();
+              if (_tryParseLegadoBracketFilter(inside) != null) {
+                hasNonTrailingLegadoBracket = true;
+              }
+            }
+          }
+          bracketDepth++;
+        } else if (ch == 0x5D && bracketDepth > 0) {
+          bracketDepth--;
+        } else if (parenDepth == 0 && bracketDepth == 0) {
+          final isCombChar = ch == 0x3E || ch == 0x2B || ch == 0x7E;
+          final isWs = ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D;
+          if (isCombChar || isWs) {
+            final seg = selector.substring(start, i).trim();
+            if (seg.isNotEmpty) {
+              segments.add((combinator: currentCombinator, part: seg));
+              currentCombinator = isCombChar ? String.fromCharCode(ch) : '';
+              var j = i + 1;
+              while (j < selector.length) {
+                final nextCh = selector.codeUnitAt(j);
+                if (nextCh == 0x20 ||
+                    nextCh == 0x09 ||
+                    nextCh == 0x0A ||
+                    nextCh == 0x0D) {
+                  j++;
+                } else if (currentCombinator.isEmpty &&
+                    (nextCh == 0x3E || nextCh == 0x2B || nextCh == 0x7E)) {
+                  currentCombinator = String.fromCharCode(nextCh);
+                  j++;
+                } else {
+                  break;
+                }
+              }
+              start = j;
+              i = j - 1;
+            }
+          }
+        }
+      }
+    }
+
+    if (!hasNonTrailingLegadoBracket) return null;
+    final tail = selector.substring(start).trim();
+    if (tail.isNotEmpty) {
+      segments.add((combinator: currentCombinator, part: tail));
+    }
+    return segments.length > 1 ? segments : null;
+  }
+
+  static int _findCloseBracket(String input, int openIdx) {
+    var depth = 0;
+    var inSingle = false;
+    var inDouble = false;
+    for (var i = openIdx; i < input.length; i++) {
+      final ch = input.codeUnitAt(i);
+      if (ch == 0x5C) {
+        i++;
+        continue;
+      }
+      if (ch == 0x27 && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == 0x22 && !inSingle) {
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble) {
+        if (ch == 0x5B) {
+          depth++;
+        } else if (ch == 0x5D) {
+          depth--;
+          if (depth == 0) return i;
+        }
+      }
+    }
+    return -1;
   }
 
   static bool _isLikelyExtractorToken(String token) {
@@ -1181,7 +1509,11 @@ class LegadoSelectorEngine {
   static bool _isPlainIdentifier(String token) =>
       RegExp(r'^[a-zA-Z_][a-zA-Z0-9_-]*$').hasMatch(token);
 
-  static String _extractValue(Element el, String extractor) {
+  static String _extractValue(
+    Element el,
+    String extractor, {
+    bool preserveRawHtml = false,
+  }) {
     switch (extractor.toLowerCase()) {
       case 'text':
         return _cleanText(el.text);
@@ -1190,14 +1522,32 @@ class LegadoSelectorEngine {
         return _cleanText(_directText(el));
       case 'html':
       case 'all':
-        return htmlToParagraphs(el.innerHtml);
+        return preserveRawHtml
+            ? _stripScriptAndStyle(el.innerHtml).trim()
+            : htmlToParagraphs(el.innerHtml);
       case 'innerhtml':
         return el.innerHtml.trim();
       case 'outerhtml':
         return el.outerHtml.trim();
       default:
-        return (el.attributes[extractor] ?? '').trim();
+        return (JsoupCssSelector.findAttributeValue(el, extractor) ?? '').trim();
     }
+  }
+
+  static String _stripScriptAndStyle(String htmlSnippet) {
+    return htmlSnippet
+        .replaceAll(
+          RegExp(r'<!--[\s\S]*?-->', caseSensitive: false),
+          '',
+        )
+        .replaceAll(
+          RegExp(r'<script[\s\S]*?</script>', caseSensitive: false),
+          '',
+        )
+        .replaceAll(
+          RegExp(r'<style[\s\S]*?</style>', caseSensitive: false),
+          '',
+        );
   }
 
   static String _directText(Element el) {
@@ -1210,19 +1560,7 @@ class LegadoSelectorEngine {
   /// Converts an HTML fragment into clean newline-separated paragraphs while
   /// stripping `<script>`, `<style>`, and HTML comments.
   static String htmlToParagraphs(String htmlSnippet) {
-    var text = htmlSnippet
-        .replaceAll(
-          RegExp(r'<!--[\s\S]*?-->', caseSensitive: false),
-          '',
-        )
-        .replaceAll(
-          RegExp(r'<script[\s\S]*?</script>', caseSensitive: false),
-          '',
-        )
-        .replaceAll(
-          RegExp(r'<style[\s\S]*?</style>', caseSensitive: false),
-          '',
-        )
+    var text = _stripScriptAndStyle(htmlSnippet)
         .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
         .replaceAll(
           RegExp(r'</(p|div|li|h[1-6]|tr)\s*>', caseSensitive: false),
@@ -1274,25 +1612,441 @@ class LegadoSelectorEngine {
         .trim();
   }
 
-  static HtmlXPath? _createHtmlXPath(String htmlText) {
-    final trimmed = htmlText.trim();
-    if (trimmed.isEmpty) return null;
+  static final RegExp _leadingTableTagRegex = RegExp(
+    r'^<(tr|td|th|tbody|thead|tfoot)(?:[\s>/]|$)',
+    caseSensitive: false,
+  );
+
+  static ({
+    Document doc,
+    bool hasHtmlTag,
+    Element? fragmentRoot,
+  }) _parseHtmlWithContext(String rawHtml) {
+    final trimmed = rawHtml.trim();
     final lower = trimmed.toLowerCase();
-    if (lower.contains('<html')) {
-      return HtmlXPath.html(trimmed);
+    final hasHtmlTag = lower.contains('<html');
+    if (hasHtmlTag) {
+      final doc = html_parser.parse(rawHtml);
+      return (doc: doc, hasHtmlTag: true, fragmentRoot: doc.documentElement);
     }
-    final frag = html_parser.parseFragment(trimmed);
-    if (frag.children.length == 1) {
-      return HtmlXPath.node(frag.children.first);
+
+    final tableMatch = _leadingTableTagRegex.firstMatch(trimmed);
+    if (tableMatch != null) {
+      final tag = tableMatch.group(1)!.toLowerCase();
+      final wrapped = switch (tag) {
+        'td' || 'th' => '<table><tbody><tr>$rawHtml</tr></tbody></table>',
+        'tr' => '<table><tbody>$rawHtml</tbody></table>',
+        _ => '<table>$rawHtml</table>',
+      };
+      final doc = html_parser.parse(wrapped);
+      Element? fragRoot;
+      if (tag == 'td' || tag == 'th') {
+        final tr = doc.querySelector('tr');
+        if (tr != null) {
+          fragRoot = tr.children.length == 1 ? tr.children.first : tr;
+        }
+      } else if (tag == 'tr') {
+        final tbody = doc.querySelector('tbody');
+        if (tbody != null) {
+          fragRoot = tbody.children.length == 1 ? tbody.children.first : tbody;
+        }
+      } else {
+        final table = doc.querySelector('table');
+        if (table != null) {
+          fragRoot = table.children.length == 1 ? table.children.first : table;
+        }
+      }
+      return (doc: doc, hasHtmlTag: false, fragmentRoot: fragRoot ?? doc.body);
     }
-    return HtmlXPath.html(trimmed);
+
+    final doc = html_parser.parse(rawHtml);
+    final body = doc.body;
+    final fragRoot = body != null && body.children.length == 1
+        ? body.children.first
+        : body;
+    return (doc: doc, hasHtmlTag: false, fragmentRoot: fragRoot);
+  }
+
+  static bool _startsWithCombinator(String selector) {
+    final trimmed = selector.trimLeft();
+    if (trimmed.isEmpty) return false;
+    final ch = trimmed[0];
+    return ch == '>' || ch == '+' || ch == '~';
+  }
+
+  static String _stripLeadingDefaultPrefix(String rule) =>
+      rule.startsWith('@@') ? rule.substring(2).trim() : rule;
+
+  static Element? _createXPathRootNode(
+    ({Document doc, bool hasHtmlTag, Element? fragmentRoot}) parsed,
+  ) {
+    if (parsed.hasHtmlTag) return parsed.doc.documentElement;
+    return parsed.fragmentRoot ?? parsed.doc.documentElement;
+  }
+
+  static List<String> _splitTopLevelPipe(String expr) {
+    final out = <String>[];
+    var inSingle = false;
+    var inDouble = false;
+    var bracketDepth = 0;
+    var parenDepth = 0;
+    var start = 0;
+    for (var i = 0; i < expr.length; i++) {
+      final ch = expr.codeUnitAt(i);
+      if (ch == 0x27 && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == 0x22 && !inSingle) {
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble) {
+        if (ch == 0x5B) {
+          bracketDepth++;
+        } else if (ch == 0x5D && bracketDepth > 0) {
+          bracketDepth--;
+        } else if (bracketDepth == 0 && ch == 0x28) {
+          parenDepth++;
+        } else if (bracketDepth == 0 && ch == 0x29 && parenDepth > 0) {
+          parenDepth--;
+        } else if (ch == 0x7C && bracketDepth == 0 && parenDepth == 0) {
+          final seg = expr.substring(start, i).trim();
+          if (seg.isNotEmpty) out.add(seg);
+          start = i + 1;
+        }
+      }
+    }
+    final tail = expr.substring(start).trim();
+    if (tail.isNotEmpty) out.add(tail);
+    return out;
+  }
+
+  static final RegExp _trailingXPathExtractorRegex = RegExp(
+    r'^(.*?)(?:/)?@(html|text|owntext|textnodes|all|innerhtml|outerhtml)\s*$',
+    caseSensitive: false,
+    dotAll: true,
+  );
+
+  static ({String path, String extractor}) _splitTrailingXPathExtractor(
+    String branch,
+  ) {
+    final trimmed = branch.trim();
+    final match = _trailingXPathExtractorRegex.firstMatch(trimmed);
+    if (match == null) return (path: trimmed, extractor: '');
+    final prefix = match.group(1)!.trim();
+    // Ensure the `@` wasn't inside an unclosed `[` predicate.
+    var bracketDepth = 0;
+    var inSingle = false;
+    var inDouble = false;
+    for (var i = 0; i < prefix.length; i++) {
+      final ch = prefix.codeUnitAt(i);
+      if (ch == 0x27 && !inDouble) {
+        inSingle = !inSingle;
+      } else if (ch == 0x22 && !inSingle) {
+        inDouble = !inDouble;
+      } else if (!inSingle && !inDouble) {
+        if (ch == 0x5B) {
+          bracketDepth++;
+        } else if (ch == 0x5D && bracketDepth > 0) {
+          bracketDepth--;
+        }
+      }
+    }
+    if (bracketDepth != 0) return (path: trimmed, extractor: '');
+    if (prefix.endsWith('/')) {
+      return (
+        path: prefix.substring(0, prefix.length - 1).trim(),
+        extractor: match.group(2)!,
+      );
+    }
+    if (prefix == '.' || prefix == './') {
+      return (path: '', extractor: match.group(2)!);
+    }
+    return (path: prefix, extractor: match.group(2)!);
+  }
+
+  static String _normalizeXPathPath(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty || trimmed == '.') return '';
+    if (trimmed.startsWith('.//')) return '//${trimmed.substring(3)}';
+    if (trimmed.startsWith('./')) return '/${trimmed.substring(2)}';
+    if (trimmed.startsWith('/')) return trimmed;
+    return '/$trimmed';
+  }
+
+  static bool _containsXPathPositionalFunc(String path) =>
+      RegExp(r'\b(?:position|last)\s*\(', caseSensitive: false).hasMatch(path);
+
+  static List<String> _evaluateXPathValueBranch(
+    Element rootNode,
+    String rawBranch, {
+    required bool preserveRawHtml,
+  }) {
+    final (:path, :extractor) = _splitTrailingXPathExtractor(rawBranch);
+    final normalizedPath = _normalizeXPathPath(path);
+
+    if (extractor.isNotEmpty) {
+      final elements = normalizedPath.isEmpty
+          ? <Element>[rootNode]
+          : _evaluateNormalizedXPathElements(rootNode, normalizedPath);
+      return elements
+          .map(
+            (el) => _extractValue(
+              el,
+              extractor,
+              preserveRawHtml: preserveRawHtml,
+            ),
+          )
+          .where((s) => s.isNotEmpty)
+          .toList(growable: false);
+    }
+
+    if (normalizedPath.isEmpty) return const <String>[];
+    if (_containsXPathPositionalFunc(normalizedPath)) {
+      return _evaluateXPathValuesWithPositional(rootNode, normalizedPath);
+    }
+
+    final result = HtmlXPath.node(rootNode).query(normalizedPath);
+    final attrs = result.attrs
+        .whereType<String>()
+        .map(_cleanText)
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    if (attrs.isNotEmpty) return attrs;
+    return result.nodes
+        .map((n) => _cleanText(n.text ?? ''))
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  static List<Element> _evaluateXPathElementBranch(
+    Element rootNode,
+    String rawBranch,
+  ) {
+    final normalized = _normalizeXPathPath(rawBranch);
+    if (normalized.isEmpty) return <Element>[rootNode];
+    return _evaluateNormalizedXPathElements(rootNode, normalized);
+  }
+
+  static List<Element> _evaluateNormalizedXPathElements(
+    Element rootNode,
+    String normalizedPath,
+  ) {
+    if (_containsXPathPositionalFunc(normalizedPath)) {
+      return _queryXPathElementsWithPositional(rootNode, normalizedPath);
+    }
+    final result = HtmlXPath.node(rootNode).query(normalizedPath);
+    final out = <Element>[];
+    for (final xNode in result.nodes) {
+      final domNode = xNode.node;
+      if (domNode is Element) {
+        out.add(domNode);
+      }
+    }
+    return out;
+  }
+
+  static List<({bool descendant, String step})> _splitXPathSteps(String path) {
+    final steps = <({bool descendant, String step})>[];
+    var i = 0;
+    while (i < path.length) {
+      var descendant = false;
+      if (path.startsWith('//', i)) {
+        descendant = true;
+        i += 2;
+      } else if (path[i] == '/') {
+        i++;
+      }
+      if (i >= path.length) break;
+
+      final start = i;
+      var bracketDepth = 0;
+      var inSingle = false;
+      var inDouble = false;
+      while (i < path.length) {
+        final ch = path.codeUnitAt(i);
+        if (ch == 0x27 && !inDouble) {
+          inSingle = !inSingle;
+        } else if (ch == 0x22 && !inSingle) {
+          inDouble = !inDouble;
+        } else if (!inSingle && !inDouble) {
+          if (ch == 0x5B) {
+            bracketDepth++;
+          } else if (ch == 0x5D && bracketDepth > 0) {
+            bracketDepth--;
+          } else if (ch == 0x2F && bracketDepth == 0) {
+            break;
+          }
+        }
+        i++;
+      }
+      final seg = path.substring(start, i).trim();
+      if (seg.isNotEmpty) {
+        steps.add((descendant: descendant, step: seg));
+      }
+    }
+    return steps;
+  }
+
+  static ({String baseStep, List<String> posPredicates})
+  _extractXPathPosPredicates(String rawStep) {
+    final baseBuf = StringBuffer();
+    final posPredicates = <String>[];
+    var i = 0;
+    var inSingle = false;
+    var inDouble = false;
+    while (i < rawStep.length) {
+      final ch = rawStep.codeUnitAt(i);
+      if (ch == 0x27 && !inDouble) {
+        inSingle = !inSingle;
+        baseBuf.writeCharCode(ch);
+        i++;
+      } else if (ch == 0x22 && !inSingle) {
+        inDouble = !inDouble;
+        baseBuf.writeCharCode(ch);
+        i++;
+      } else if (!inSingle && !inDouble && ch == 0x5B) {
+        final close = _findCloseBracket(rawStep, i);
+        if (close == -1) {
+          baseBuf.write(rawStep.substring(i));
+          break;
+        }
+        final predContent = rawStep.substring(i + 1, close).trim();
+        if (_containsXPathPositionalFunc(predContent)) {
+          posPredicates.add(predContent);
+        } else {
+          baseBuf.write(rawStep.substring(i, close + 1));
+        }
+        i = close + 1;
+      } else {
+        baseBuf.writeCharCode(ch);
+        i++;
+      }
+    }
+    return (baseStep: baseBuf.toString().trim(), posPredicates: posPredicates);
+  }
+
+  static List<Element> _queryXPathElementsWithPositional(
+    Element rootNode,
+    String normalizedPath,
+  ) {
+    final steps = _splitXPathSteps(normalizedPath);
+    if (steps.isEmpty) return const <Element>[];
+    var current = <Element>[rootNode];
+
+    for (final s in steps) {
+      final (:baseStep, :posPredicates) = _extractXPathPosPredicates(s.step);
+      if (baseStep.isEmpty) return const <Element>[];
+      final prefix = s.descendant ? '//' : '/';
+      final next = <Element>[];
+      final seen = Set<Element>.identity();
+
+      for (final parentEl in current) {
+        final result = HtmlXPath.node(parentEl).query('$prefix$baseStep');
+        var candidates = <Element>[];
+        for (final xNode in result.nodes) {
+          final domNode = xNode.node;
+          if (domNode is Element) candidates.add(domNode);
+        }
+        for (final pred in posPredicates) {
+          if (candidates.isEmpty) break;
+          final total = candidates.length;
+          final filtered = <Element>[];
+          for (var idx = 0; idx < total; idx++) {
+            if (_evalXPathPositionalPredicate(pred, idx + 1, total)) {
+              filtered.add(candidates[idx]);
+            }
+          }
+          candidates = filtered;
+        }
+        for (final el in candidates) {
+          if (seen.add(el)) next.add(el);
+        }
+      }
+      current = next;
+      if (current.isEmpty) return const <Element>[];
+    }
+    return current;
+  }
+
+  static List<String> _evaluateXPathValuesWithPositional(
+    Element rootNode,
+    String normalizedPath,
+  ) {
+    final steps = _splitXPathSteps(normalizedPath);
+    if (steps.isEmpty) return const <String>[];
+    final last = steps.last;
+    if (last.step.startsWith('@') ||
+        last.step == 'text()' ||
+        last.step == 'string()') {
+      final parentSteps = steps.sublist(0, steps.length - 1);
+      final els = parentSteps.isEmpty
+          ? <Element>[rootNode]
+          : _queryXPathElementsWithPositional(
+              rootNode,
+              parentSteps
+                  .map((s) => '${s.descendant ? '//' : '/'}${s.step}')
+                  .join(),
+            );
+      if (last.step.startsWith('@')) {
+        final attrName = last.step.substring(1).trim();
+        return els
+            .map(
+              (el) => _cleanText(
+                JsoupCssSelector.findAttributeValue(el, attrName) ?? '',
+              ),
+            )
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false);
+      }
+      if (last.descendant) {
+        return els
+            .expand((el) => HtmlXPath.node(el).query('//text()').nodes)
+            .map((n) => _cleanText(n.text ?? ''))
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false);
+      }
+      return els
+          .map((el) => _cleanText(el.text))
+          .where((s) => s.isNotEmpty)
+          .toList(growable: false);
+    }
+
+    return _queryXPathElementsWithPositional(rootNode, normalizedPath)
+        .map((el) => _cleanText(el.text))
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  static bool _evalXPathPositionalPredicate(String pred, int pos, int last) {
+    try {
+      final parser = _XPathPosPredParser(pred, pos, last);
+      final value = parser.parsePredicate();
+      if (value is bool) return value;
+      if (value is int) return pos == value;
+      return false;
+    } catch (_) {
+      return false;
+    }
   }
 
   static bool _isXPathRule(String rule) {
-    final lower = rule.toLowerCase();
-    return lower.startsWith('@xpath:') ||
-        rule.startsWith('//') ||
-        rule.startsWith('./');
+    final trimmed = rule.trim();
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('@css:') ||
+        lower.startsWith('class.') ||
+        lower.startsWith('id.') ||
+        lower.startsWith('tag.') ||
+        lower.startsWith('text.')) {
+      return false;
+    }
+    if (lower.startsWith('@xpath:') ||
+        trimmed.startsWith('//') ||
+        trimmed.startsWith('./') ||
+        trimmed.startsWith('.//') ||
+        lower.startsWith('/html')) {
+      return true;
+    }
+    return RegExp(
+      r'^(?:[a-zA-Z_*][\w-]*(?:\[[^\]]*\])?)(?:/(?:[a-zA-Z_*][\w-]*(?:\[[^\]]*\])?|@[a-zA-Z_-]+|text\(\)|string\(\)))+$',
+    ).hasMatch(trimmed);
   }
 
   static bool _isJsonPathRule(String rule) {
@@ -1336,9 +2090,9 @@ class LegadoSelectorEngine {
           bracketDepth++;
         } else if (ch == 0x5D && bracketDepth > 0) {
           bracketDepth--;
-        } else if (ch == 0x28) {
+        } else if (bracketDepth == 0 && ch == 0x28) {
           parenDepth++;
-        } else if (ch == 0x29 && parenDepth > 0) {
+        } else if (bracketDepth == 0 && ch == 0x29 && parenDepth > 0) {
           parenDepth--;
         } else if (ch == 0x7B) {
           braceDepth++;
@@ -1385,9 +2139,9 @@ class LegadoSelectorEngine {
           bracketDepth++;
         } else if (ch == 0x5D && bracketDepth > 0) {
           bracketDepth--;
-        } else if (ch == 0x28) {
+        } else if (bracketDepth == 0 && ch == 0x28) {
           parenDepth++;
-        } else if (ch == 0x29 && parenDepth > 0) {
+        } else if (bracketDepth == 0 && ch == 0x29 && parenDepth > 0) {
           parenDepth--;
         } else if (ch == 0x7B) {
           braceDepth++;
@@ -1430,9 +2184,9 @@ class LegadoSelectorEngine {
           bracketDepth++;
         } else if (ch == 0x5D && bracketDepth > 0) {
           bracketDepth--;
-        } else if (ch == 0x28) {
+        } else if (bracketDepth == 0 && ch == 0x28) {
           parenDepth++;
-        } else if (ch == 0x29 && parenDepth > 0) {
+        } else if (bracketDepth == 0 && ch == 0x29 && parenDepth > 0) {
           parenDepth--;
         } else if (ch == 0x40 && bracketDepth == 0 && parenDepth == 0) {
           final seg = rule.substring(start, i).trim();
@@ -1465,9 +2219,9 @@ class LegadoSelectorEngine {
           bracketDepth++;
         } else if (ch == 0x5D && bracketDepth > 0) {
           bracketDepth--;
-        } else if (ch == 0x28) {
+        } else if (bracketDepth == 0 && ch == 0x28) {
           parenDepth++;
-        } else if (ch == 0x29 && parenDepth > 0) {
+        } else if (bracketDepth == 0 && ch == 0x29 && parenDepth > 0) {
           parenDepth--;
         } else if (ch == targetCode && bracketDepth == 0 && parenDepth == 0) {
           last = i;
@@ -1560,4 +2314,349 @@ class LegadoSelectorEngine {
     }
     return '[class~="${className.replaceAll('"', r'\"')}"]';
   }
+}
+
+class _BracketIndexTerm {
+  final bool isSlice;
+  final int? start;
+  final int? end;
+  final int? step;
+
+  const _BracketIndexTerm.single(int index)
+    : isSlice = false,
+      start = index,
+      end = null,
+      step = null;
+
+  const _BracketIndexTerm.slice({this.start, this.end, this.step})
+    : isSlice = true;
+
+  List<int> resolveIndices(int len) {
+    if (len <= 0) return const <int>[];
+    if (!isSlice) {
+      final raw = start!;
+      final idx = raw < 0 ? len + raw : raw;
+      return (idx >= 0 && idx < len) ? <int>[idx] : const <int>[];
+    }
+
+    if (step != null) {
+      final effectiveStep = step == 0 ? 1 : step!;
+      var s = start == null
+          ? (effectiveStep > 0 ? 0 : len - 1)
+          : (start! < 0 ? len + start! : start!);
+      var e = end == null
+          ? (effectiveStep > 0 ? len - 1 : 0)
+          : (end! < 0 ? len + end! : end!);
+      if (effectiveStep > 0) {
+        if (s < 0) s = 0;
+        if (e >= len) e = len - 1;
+        if (s > e) return const <int>[];
+        return <int>[for (var i = s; i <= e; i += effectiveStep) i];
+      } else {
+        if (s >= len) s = len - 1;
+        if (e < 0) e = 0;
+        if (s < e) return const <int>[];
+        return <int>[for (var i = s; i >= e; i += effectiveStep) i];
+      }
+    }
+
+    if (start == null && end == null) {
+      return <int>[for (var i = 0; i < len; i++) i];
+    }
+
+    var s = start == null ? 0 : (start! < 0 ? len + start! : start!);
+    var e = end == null ? len - 1 : (end! < 0 ? len + end! : end!);
+    final isForwardEndFromTail =
+        start != null && end != null && start! >= 0 && end! < 0;
+    final hasOmittedBound = start == null || end == null;
+
+    if (isForwardEndFromTail || hasOmittedBound || s <= e) {
+      if (s < 0) s = 0;
+      if (e >= len) e = len - 1;
+      if (s > e) return const <int>[];
+      return <int>[for (var i = s; i <= e; i++) i];
+    }
+
+    return <int>[for (var i = s; i >= e; i--) if (i >= 0 && i < len) i];
+  }
+}
+
+class _LegadoStepFilter {
+  final bool isExclude;
+  final List<_BracketIndexTerm> terms;
+
+  const _LegadoStepFilter({required this.isExclude, required this.terms});
+
+  factory _LegadoStepFilter.selectIndices(List<int> indices) =>
+      _LegadoStepFilter(
+        isExclude: false,
+        terms: indices
+            .map(_BracketIndexTerm.single)
+            .toList(growable: false),
+      );
+
+  factory _LegadoStepFilter.excludeIndices(List<int> indices) =>
+      _LegadoStepFilter(
+        isExclude: true,
+        terms: indices
+            .map(_BracketIndexTerm.single)
+            .toList(growable: false),
+      );
+
+  List<Element> apply(List<Element> items) {
+    if (items.isEmpty || terms.isEmpty) return items;
+    final selectedIndices = <int>[];
+    for (final term in terms) {
+      selectedIndices.addAll(term.resolveIndices(items.length));
+    }
+    if (isExclude) {
+      final excluded = selectedIndices.toSet();
+      if (excluded.isEmpty) return items;
+      return <Element>[
+        for (var i = 0; i < items.length; i++)
+          if (!excluded.contains(i)) items[i],
+      ];
+    }
+    return <Element>[for (final idx in selectedIndices) items[idx]];
+  }
+}
+
+class _XPathPosPredParser {
+  final String input;
+  final int positionValue;
+  final int lastValue;
+  int _pos = 0;
+
+  _XPathPosPredParser(this.input, this.positionValue, this.lastValue);
+
+  Object parsePredicate() {
+    final val = _parseOr();
+    _skipWs();
+    if (_pos != input.length) {
+      throw const FormatException('Trailing tokens in XPath predicate');
+    }
+    return val;
+  }
+
+  Object _parseOr() {
+    var left = _parseAnd();
+    while (true) {
+      _skipWs();
+      if (_matchKeyword('or')) {
+        final right = _parseAnd();
+        left = _toBool(left) || _toBool(right);
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  Object _parseAnd() {
+    var left = _parseCompare();
+    while (true) {
+      _skipWs();
+      if (_matchKeyword('and')) {
+        final right = _parseCompare();
+        left = _toBool(left) && _toBool(right);
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  Object _parseCompare() {
+    final left = _parseAdd();
+    _skipWs();
+    String? op;
+    for (final candidate in const <String>['<=', '>=', '!=', '==', '=', '<', '>']) {
+      if (input.startsWith(candidate, _pos)) {
+        op = candidate;
+        _pos += candidate.length;
+        break;
+      }
+    }
+    if (op == null) return left;
+    final right = _parseAdd();
+    final lInt = _toInt(left);
+    final rInt = _toInt(right);
+    return switch (op) {
+      '=' || '==' => lInt == rInt,
+      '!=' => lInt != rInt,
+      '<' => lInt < rInt,
+      '<=' => lInt <= rInt,
+      '>' => lInt > rInt,
+      '>=' => lInt >= rInt,
+      _ => false,
+    };
+  }
+
+  Object _parseAdd() {
+    var left = _parseMul();
+    while (true) {
+      _skipWs();
+      if (_pos < input.length &&
+          (input[_pos] == '+' || input[_pos] == '-')) {
+        final op = input[_pos++];
+        final right = _parseMul();
+        final lInt = _toInt(left);
+        final rInt = _toInt(right);
+        left = op == '+' ? lInt + rInt : lInt - rInt;
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  Object _parseMul() {
+    var left = _parseUnary();
+    while (true) {
+      _skipWs();
+      if (_pos < input.length && input[_pos] == '*') {
+        _pos++;
+        left = _toInt(left) * _toInt(_parseUnary());
+      } else if (_matchKeyword('div')) {
+        final r = _toInt(_parseUnary());
+        left = r == 0 ? 0 : _toInt(left) ~/ r;
+      } else if (_matchKeyword('mod')) {
+        final r = _toInt(_parseUnary());
+        left = r == 0 ? 0 : _toInt(left) % r;
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  Object _parseUnary() {
+    _skipWs();
+    if (_pos < input.length && input[_pos] == '-') {
+      _pos++;
+      return -_toInt(_parseUnary());
+    }
+    if (_pos < input.length && input[_pos] == '+') {
+      _pos++;
+      return _toInt(_parseUnary());
+    }
+    return _parsePrimary();
+  }
+
+  Object _parsePrimary() {
+    _skipWs();
+    if (_pos >= input.length) {
+      throw const FormatException('Unexpected end of XPath predicate');
+    }
+    if (input[_pos] == '(') {
+      _pos++;
+      final inner = _parseOr();
+      _skipWs();
+      if (_pos >= input.length || input[_pos] != ')') {
+        throw const FormatException('Unclosed paren in XPath predicate');
+      }
+      _pos++;
+      return inner;
+    }
+
+    final ident = _readIdent();
+    if (ident.isNotEmpty) {
+      _skipWs();
+      if (_pos < input.length && input[_pos] == '(') {
+        _pos++;
+        _skipWs();
+        final lower = ident.toLowerCase();
+        if (lower == 'not') {
+          final inner = _parseOr();
+          _skipWs();
+          if (_pos >= input.length || input[_pos] != ')') {
+            throw const FormatException('Unclosed not() in XPath predicate');
+          }
+          _pos++;
+          return !_toBool(inner);
+        }
+        if (_pos >= input.length || input[_pos] != ')') {
+          throw const FormatException('Expected () for zero-arg XPath func');
+        }
+        _pos++;
+        return switch (lower) {
+          'position' => positionValue,
+          'last' => lastValue,
+          'true' => true,
+          'false' => false,
+          _ => throw FormatException('Unsupported XPath func $ident'),
+        };
+      }
+      final lower = ident.toLowerCase();
+      if (lower == 'true') return true;
+      if (lower == 'false') return false;
+      throw FormatException('Unknown identifier $ident in XPath predicate');
+    }
+
+    final start = _pos;
+    while (_pos < input.length &&
+        input.codeUnitAt(_pos) >= 0x30 &&
+        input.codeUnitAt(_pos) <= 0x39) {
+      _pos++;
+    }
+    if (_pos == start) {
+      throw FormatException('Unexpected char in XPath predicate at $_pos');
+    }
+    return int.parse(input.substring(start, _pos));
+  }
+
+  bool _matchKeyword(String kw) {
+    if (_pos + kw.length > input.length) return false;
+    final sub = input.substring(_pos, _pos + kw.length).toLowerCase();
+    if (sub != kw) return false;
+    if (_pos + kw.length < input.length) {
+      final next = input.codeUnitAt(_pos + kw.length);
+      if (_isIdentChar(next)) return false;
+    }
+    _pos += kw.length;
+    return true;
+  }
+
+  String _readIdent() {
+    if (_pos >= input.length || !_isIdentStart(input.codeUnitAt(_pos))) {
+      return '';
+    }
+    final start = _pos;
+    _pos++;
+    while (_pos < input.length && _isIdentChar(input.codeUnitAt(_pos))) {
+      _pos++;
+    }
+    return input.substring(start, _pos);
+  }
+
+  void _skipWs() {
+    while (_pos < input.length) {
+      final c = input.codeUnitAt(_pos);
+      if (c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D) {
+        _pos++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  bool _toBool(Object v) {
+    if (v is bool) return v;
+    if (v is int) return positionValue == v;
+    return false;
+  }
+
+  int _toInt(Object v) {
+    if (v is int) return v;
+    if (v is bool) return v ? 1 : 0;
+    return 0;
+  }
+
+  static bool _isIdentStart(int code) =>
+      (code >= 0x61 && code <= 0x7A) ||
+      (code >= 0x41 && code <= 0x5A) ||
+      code == 0x5F;
+
+  static bool _isIdentChar(int code) =>
+      _isIdentStart(code) || (code >= 0x30 && code <= 0x39);
 }

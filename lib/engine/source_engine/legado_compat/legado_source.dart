@@ -169,6 +169,8 @@ class LegadoTocRule {
   final String isPay;
   final String updateTime;
   final String preUpdateJs;
+  final String isVolume;
+  final String formatJs;
   final bool webView;
 
   const LegadoTocRule({
@@ -180,6 +182,8 @@ class LegadoTocRule {
     this.isPay = '',
     this.updateTime = '',
     this.preUpdateJs = '',
+    this.isVolume = '',
+    this.formatJs = '',
     this.webView = false,
   });
 
@@ -193,6 +197,8 @@ class LegadoTocRule {
       isPay: (json['isPay'] ?? '').toString(),
       updateTime: (json['updateTime'] ?? '').toString(),
       preUpdateJs: (json['preUpdateJs'] ?? '').toString(),
+      isVolume: (json['isVolume'] ?? '').toString(),
+      formatJs: (json['formatJs'] ?? '').toString(),
       webView: json['webView'] == true,
     );
   }
@@ -201,6 +207,7 @@ class LegadoTocRule {
 /// Legado `ruleContent` rule subset.
 class LegadoContentRule {
   final String content;
+  final String title;
   final String nextContentUrl;
   final String replaceRegex;
   final String sourceRegex;
@@ -209,6 +216,7 @@ class LegadoContentRule {
 
   const LegadoContentRule({
     this.content = '',
+    this.title = '',
     this.nextContentUrl = '',
     this.replaceRegex = '',
     this.sourceRegex = '',
@@ -219,6 +227,7 @@ class LegadoContentRule {
   factory LegadoContentRule.fromJson(Map<String, dynamic> json) {
     return LegadoContentRule(
       content: (json['content'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
       nextContentUrl: (json['nextContentUrl'] ?? '').toString(),
       replaceRegex: (json['replaceRegex'] ?? '').toString(),
       sourceRegex: (json['sourceRegex'] ?? '').toString(),
@@ -237,10 +246,13 @@ class LegadoBookSource {
   final String bookSourceGroup;
   final int bookSourceType;
   final String bookSourceComment;
+  final String? variableComment;
   final bool enabled;
   final bool enabledExplore;
+  final bool enabledCookieJar;
   final int weight;
   final int rateLimitMs;
+  final String? bookUrlPattern;
   final String? searchUrl;
   final String? exploreUrl;
   final String? loginUrl;
@@ -264,10 +276,13 @@ class LegadoBookSource {
     this.bookSourceGroup = '默认',
     this.bookSourceType = 0,
     this.bookSourceComment = '',
+    this.variableComment,
     this.enabled = true,
     this.enabledExplore = true,
+    this.enabledCookieJar = true,
     this.weight = 0,
     this.rateLimitMs = 500,
+    this.bookUrlPattern,
     this.searchUrl,
     this.exploreUrl,
     this.loginUrl,
@@ -333,16 +348,21 @@ class LegadoBookSource {
       bookSourceGroup: rawGroup.isEmpty ? '默认' : rawGroup,
       bookSourceType: sourceType,
       bookSourceComment: (json['bookSourceComment'] ?? '').toString(),
+      variableComment: _normalizeOptional(json['variableComment']),
       enabled: json['enabled'] is bool
           ? json['enabled'] as bool
           : json['enabled']?.toString().toLowerCase() != 'false',
       enabledExplore: json['enabledExplore'] is bool
           ? json['enabledExplore'] as bool
           : json['enabledExplore']?.toString().toLowerCase() != 'false',
+      enabledCookieJar: json['enabledCookieJar'] is bool
+          ? json['enabledCookieJar'] as bool
+          : json['enabledCookieJar']?.toString().toLowerCase() != 'false',
       weight: json['weight'] is int
           ? json['weight'] as int
           : int.tryParse(json['weight']?.toString() ?? '') ?? 0,
       rateLimitMs: parseConcurrentRateMs(json['concurrentRate']),
+      bookUrlPattern: _normalizeOptional(json['bookUrlPattern']),
       searchUrl: _normalizeOptional(json['searchUrl']),
       exploreUrl: _normalizeOptional(rawExploreUrl),
       loginUrl: _normalizeOptional(json['loginUrl']),
@@ -814,14 +834,23 @@ class LegadoSourceParser {
     );
   }
 
-  static final RegExp _nonJsoupPackagesPattern = RegExp(
-    r'Packages\.(?!org\.jsoup\b)',
+  static final RegExp _importClassCallPattern = RegExp(
+    r'\bimportClass\s*\(([^()]*)\)',
   );
-  static final RegExp _rhinoJavaPackagePattern = RegExp(
-    r'\bjava\.(?:lang|net|io|util)\.',
+  static final RegExp _importPackageCallPattern = RegExp(
+    r'\b(?:importPackage|JavaImporter)\s*\(([^()]*)\)',
   );
-  static final RegExp _nonJsoupImportClassPattern = RegExp(
-    r'importClass\(\s*(?!(?:Packages\.)?org\.jsoup\.)',
+  static final RegExp _allowlistedImportClass = RegExp(
+    r'^(?:org\.jsoup(?:\.[A-Za-z_]\w*|\.\*)+|javax\.crypto\.(?:Cipher|SecretKeyFactory)|javax\.crypto\.spec\.(?:SecretKeySpec|DESKeySpec|DESedeKeySpec|IvParameterSpec)|java\.util\.(?:Base64|Arrays)|android\.util\.Base64|android\.text\.TextUtils|java\.lang\.(?:String|System|Thread)|cn\.hutool\.core\.util\.ZipUtil|cn\.hutool\.crypto\.digest\.DigestUtil)$',
+  );
+  static final RegExp _allowlistedImportPackage = RegExp(
+    r'^(?:org\.jsoup(?:\.[A-Za-z_]\w*|\.\*)*|javax\.crypto(?:\.spec)?|java\.(?:util|lang)|android\.(?:util|text)|cn\.hutool\.(?:core\.util|crypto\.digest)|javax\.crypto\.(?:Cipher|SecretKeyFactory)|javax\.crypto\.spec\.(?:SecretKeySpec|DESKeySpec|DESedeKeySpec|IvParameterSpec)|java\.util\.(?:Base64|Arrays)|android\.util\.Base64|android\.text\.TextUtils|java\.lang\.(?:String|System|Thread)|cn\.hutool\.core\.util\.ZipUtil|cn\.hutool\.crypto\.digest\.DigestUtil)$',
+  );
+  static final RegExp _rhinoPackageRefPattern = RegExp(
+    r'\b(?:Packages\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|java\.(?:lang|net|io|util|security|nio|text|math|time|sql|reflect|awt|applet|beans|rmi)\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|javax\.[a-z]\w*\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|android\.(?:util|text|os|content|app|net|webkit|provider|graphics|database|media|telephony|view|widget)\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|okhttp3\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|cn\.hutool\.[a-z]\w*\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|org\.(?!jsoup\b)(?:apache|json|mozilla|xml|w3c|xhtmlrenderer|cc)\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|dalvik\.[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)',
+  );
+  static final RegExp _allowlistedRuntimeRef = RegExp(
+    r'^(?:org\.jsoup(?:\.[A-Za-z_]\w*)*|javax\.crypto\.(?:Cipher|SecretKeyFactory)(?:\.[A-Za-z_]\w*)*|javax\.crypto\.spec\.(?:SecretKeySpec|DESKeySpec|DESedeKeySpec|IvParameterSpec)(?:\.[A-Za-z_]\w*)*|java\.util\.(?:Base64|Arrays)(?:\.[A-Za-z_]\w*)*|android\.util\.Base64(?:\.[A-Za-z_]\w*)*|android\.text\.TextUtils(?:\.[A-Za-z_]\w*)*|java\.lang\.String(?:\.[A-Za-z_]\w*)*|java\.lang\.System\.(?:currentTimeMillis|err\.(?:println|print)|out\.(?:println|print))|java\.lang\.Thread\.sleep|cn\.hutool\.core\.util\.ZipUtil(?:\.(?:unGzip|gzip))?|cn\.hutool\.crypto\.digest\.DigestUtil(?:\.(?:md5|md5Hex|sha1|sha1Hex|sha256|sha256Hex|sha512|sha512Hex))?)$',
   );
   static final RegExp _symmetricCryptoPattern = RegExp(
     r'(?:createSymmetricCrypto|\b(?:aes|des)(?:Base64|Encode|Decode|Encrypt|Decrypt)|CryptoJS\.(?:AES|DES)|(?:AES|DES)/)',
@@ -836,12 +865,135 @@ class LegadoSourceParser {
   );
 
   /// Returns `true` when [text] references Rhino/Java APIs outside the
-  /// supported `org.jsoup.*` DOM bridge (`Packages.<non-jsoup>`, `java.lang.*`,
-  /// `java.net.*`, `java.io.*`, `java.util.*`, or non-Jsoup `importClass(...)`).
+  /// supported `org.jsoup.*` DOM bridge and emulated safe Rhino subset
+  /// (`JavaImporter`, `importPackage`, `javax.crypto.*`, `java.util.{Base64,Arrays}`,
+  /// `android.util.Base64`, `android.text.TextUtils`, `java.lang.{String,System.currentTimeMillis,System.err.println,Thread.sleep}`,
+  /// `cn.hutool.core.util.ZipUtil.unGzip`, `cn.hutool.crypto.digest.DigestUtil.md5`).
   static bool hasUnsupportedRhinoApi(String text) {
-    return _nonJsoupPackagesPattern.hasMatch(text) ||
-        _rhinoJavaPackagePattern.hasMatch(text) ||
-        _nonJsoupImportClassPattern.hasMatch(text);
+    final masked = StringBuffer();
+    var cursor = 0;
+
+    bool checkImportMatch(RegExpMatch match, RegExp allowedArgPattern) {
+      final rawArgs = (match.group(1) ?? '')
+          .replaceAll(r'\r', '\r')
+          .replaceAll(r'\n', '\n')
+          .replaceAll(r'\t', '\t')
+          .replaceAll(RegExp(r'//[^\r\n]*'), ' ')
+          .replaceAll(RegExp(r'/\*[\s\S]*?\*/'), ' ');
+      final args = rawArgs.split(',');
+      var hasNonEmpty = false;
+      for (final rawArg in args) {
+        final cleaned = rawArg
+            .trim()
+            .replaceFirst(RegExp(r'^Packages\.'), '');
+        if (cleaned.isEmpty) continue;
+        hasNonEmpty = true;
+        if (!allowedArgPattern.hasMatch(cleaned)) {
+          return false;
+        }
+      }
+      return hasNonEmpty || rawArgs.trim().isEmpty;
+    }
+
+    final importMatches = <({RegExpMatch match, bool isClass})>[
+      for (final m in _importClassCallPattern.allMatches(text))
+        (match: m, isClass: true),
+      for (final m in _importPackageCallPattern.allMatches(text))
+        (match: m, isClass: false),
+    ]..sort((a, b) => a.match.start.compareTo(b.match.start));
+
+    for (final entry in importMatches) {
+      final m = entry.match;
+      if (m.start < cursor) continue;
+      final ok = checkImportMatch(
+        m,
+        entry.isClass ? _allowlistedImportClass : _allowlistedImportPackage,
+      );
+      if (!ok) return true;
+      masked.write(text.substring(cursor, m.start));
+      masked.write(' ');
+      cursor = m.end;
+    }
+    masked.write(text.substring(cursor));
+    final remaining = masked.toString();
+
+    for (final m in _rhinoPackageRefPattern.allMatches(remaining)) {
+      final token = m.group(0)!;
+      final normalized = token.startsWith('Packages.')
+          ? token.substring('Packages.'.length)
+          : token;
+      if (!_allowlistedRuntimeRef.hasMatch(normalized)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static String _collectExecutableRuleText(LegadoBookSource s) {
+    final buf = StringBuffer()
+      ..writeln(s.searchUrl ?? '')
+      ..writeln(s.exploreUrl ?? '')
+      ..writeln(s.loginUrl ?? '')
+      ..writeln(s.jsLib ?? '')
+      ..writeln(s.rawHeader ?? '')
+      ..writeln(s.bookUrlPattern ?? '')
+      ..writeln(s.ruleSearch.bookList)
+      ..writeln(s.ruleSearch.name)
+      ..writeln(s.ruleSearch.author)
+      ..writeln(s.ruleSearch.bookUrl)
+      ..writeln(s.ruleSearch.coverUrl)
+      ..writeln(s.ruleSearch.intro)
+      ..writeln(s.ruleSearch.lastChapter)
+      ..writeln(s.ruleSearch.kind)
+      ..writeln(s.ruleSearch.wordCount)
+      ..writeln(s.ruleSearch.checkKeyWord)
+      ..writeln(s.ruleExplore.bookList)
+      ..writeln(s.ruleExplore.name)
+      ..writeln(s.ruleExplore.author)
+      ..writeln(s.ruleExplore.bookUrl)
+      ..writeln(s.ruleExplore.coverUrl)
+      ..writeln(s.ruleExplore.intro)
+      ..writeln(s.ruleExplore.lastChapter)
+      ..writeln(s.ruleExplore.kind)
+      ..writeln(s.ruleExplore.wordCount)
+      ..writeln(s.ruleBookInfo.init)
+      ..writeln(s.ruleBookInfo.name)
+      ..writeln(s.ruleBookInfo.author)
+      ..writeln(s.ruleBookInfo.intro)
+      ..writeln(s.ruleBookInfo.coverUrl)
+      ..writeln(s.ruleBookInfo.tocUrl)
+      ..writeln(s.ruleBookInfo.lastChapter)
+      ..writeln(s.ruleBookInfo.kind)
+      ..writeln(s.ruleBookInfo.wordCount)
+      ..writeln(s.ruleBookInfo.canReName)
+      ..writeln(s.ruleToc.chapterList)
+      ..writeln(s.ruleToc.chapterName)
+      ..writeln(s.ruleToc.chapterUrl)
+      ..writeln(s.ruleToc.nextTocUrl)
+      ..writeln(s.ruleToc.isVip)
+      ..writeln(s.ruleToc.isPay)
+      ..writeln(s.ruleToc.updateTime)
+      ..writeln(s.ruleToc.preUpdateJs)
+      ..writeln(s.ruleToc.isVolume)
+      ..writeln(s.ruleToc.formatJs)
+      ..writeln(s.ruleContent.content)
+      ..writeln(s.ruleContent.title)
+      ..writeln(s.ruleContent.nextContentUrl)
+      ..writeln(s.ruleContent.replaceRegex)
+      ..writeln(s.ruleContent.sourceRegex)
+      ..writeln(s.ruleContent.webJs);
+    final rulesOnly = buf.toString();
+    if (s.bookSourceComment.isNotEmpty &&
+        rulesOnly.contains('bookSourceComment')) {
+      buf.writeln(s.bookSourceComment);
+    }
+    final varComment = s.variableComment ?? '';
+    if (varComment.isNotEmpty &&
+        (rulesOnly.contains('variableComment') ||
+            rulesOnly.contains('getVariableComment'))) {
+      buf.writeln(varComment);
+    }
+    return buf.toString();
   }
 
   /// Classifies a [LegadoBookSource] and collects its detected DSL features.
@@ -850,7 +1002,13 @@ class LegadoSourceParser {
     List<String> unsupportedReasons,
     Set<String> features,
   }) classifySource(LegadoBookSource legado, [String? rawBlob]) {
-    final blob = rawBlob ?? legado.rawJson;
+    final executableText = _collectExecutableRuleText(legado);
+    final blob = (rawBlob != null &&
+            rawBlob.trim().isNotEmpty &&
+            rawBlob != legado.rawJson &&
+            !rawBlob.trimLeft().startsWith('{'))
+        ? '$executableText\n$rawBlob'
+        : executableText;
     final features = _detectFeatures(legado, blob);
     final reasons = <String>[];
 
