@@ -29,6 +29,7 @@ Future<void> _launchPureReadApp() async {
           bookProviderFactory: runtime.bookProviderFactory,
           sourceImportExportService: runtime.sourceImportExportService,
           backupRepository: runtime.backupRepository,
+          onBeforeAppExit: runtime.dispose,
         ),
         child: const PureReadApp(),
       ),

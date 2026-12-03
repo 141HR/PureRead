@@ -92,6 +92,8 @@ bool FlutterWindow::OnCreate() {
   SetupPlatformChannel();
   tts_channel_handler_ = std::make_unique<TtsChannelHandler>(
       flutter_controller_->engine()->messenger(), GetHandle());
+  update_channel_handler_ = std::make_unique<AppUpdateChannelHandler>(
+      flutter_controller_->engine()->messenger(), GetHandle());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -107,6 +109,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (update_channel_handler_) {
+    update_channel_handler_->Shutdown();
+    update_channel_handler_.reset();
+  }
   if (tts_channel_handler_) {
     tts_channel_handler_->Shutdown();
     tts_channel_handler_.reset();

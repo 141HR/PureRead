@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,7 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/application/backup/backup.dart';
 import 'package:pureread/application/core_providers.dart';
 import 'package:pureread/application/reader/reader_theme_x.dart';
+import 'package:pureread/application/update/update.dart';
 import 'package:pureread/domain/domain.dart';
+import 'package:pureread/infrastructure/js/js_crypto_helpers.dart';
 import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/presentation/settings/settings_page.dart';
 
@@ -463,5 +466,195 @@ void main() {
         expect(find.text('当前字体：系统默认字体'), findsOneWidget);
       },
     );
+
+    testWidgets(
+      'supports in-app update checking dialog, download verification, mirror settings, and opt-in startup toggle',
+      (tester) async {
+        tester.view.devicePixelRatio = 1.0;
+        tester.view.physicalSize = const Size(1280, 900);
+        addTearDown(tester.view.reset);
+
+        final tempDir = Directory.systemTemp.createTempSync('pureread_ui_upd_');
+        addTearDown(() {
+          if (tempDir.existsSync()) {
+            tempDir.deleteSync(recursive: true);
+          }
+        });
+
+        final updateBytes = List<int>.generate(48, (i) => i);
+        final updateSha = JsCryptoHelpers.digestHex(updateBytes, 'SHA-256');
+
+        final repo = _FakeUiUpdateRepository(
+          bytes: updateBytes,
+          release: AppUpdateRelease(
+            tagName: 'v0.7.0',
+            version: AppVersion.parse('0.7.0'),
+            name: 'PureRead v0.7.0',
+            body: '新增应用内更新与国内 Gitee 镜像直连支持。',
+            htmlUrl: 'https://gitee.com/rui141/PureRead/releases/tag/v0.7.0',
+            manifestSourceLabel: 'Gitee 国内清单',
+            assets: <AppUpdateAsset>[
+              AppUpdateAsset(
+                name: 'pureread-windows-x64.zip',
+                downloadUrl:
+                    'https://github.com/141HR/PureRead/releases/download/v0.7.0/pureread-windows-x64.zip',
+                sizeBytes: updateBytes.length,
+                sha256: updateSha,
+                mirrorUrls: const <String>[
+                  'https://gitee.com/rui141/PureRead/releases/download/v0.7.0/pureread-windows-x64.zip',
+                ],
+              ),
+            ],
+          ),
+        );
+        final updateBridge = _FakeUiUpdateBridge();
+        final themeRepo = _FakeThemeRepository();
+
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              backupRepositoryProvider.overrideWithValue(_FakeBackupRepository()),
+              cacheManagementGatewayProvider.overrideWithValue(
+                _FakeCacheGateway(),
+              ),
+              platformBridgeProvider.overrideWithValue(_FakePlatformBridge()),
+              themeRepositoryProvider.overrideWithValue(themeRepo),
+              fontLoaderGatewayProvider.overrideWithValue(
+                _FakeFontLoaderGateway(),
+              ),
+              appUpdateRepositoryProvider.overrideWithValue(repo),
+              appUpdatePlatformBridgeProvider.overrideWithValue(updateBridge),
+              updatesCacheDirProvider.overrideWithValue(() async => tempDir),
+            ],
+            child: const MaterialApp(home: SettingsPage()),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('v0.6.0+6 (x64)'), findsOneWidget);
+
+        final toggleFinder = find.text('启动时静默检查更新');
+        await tester.ensureVisible(toggleFinder);
+        await tester.tap(toggleFinder);
+        await tester.pumpAndSettle();
+        expect(themeRepo.settings[kUpdateAutoCheckSettingKey]?.value, 'true');
+
+        final customChipFinder = find.text('自定义镜像 / 代理');
+        await tester.ensureVisible(customChipFinder);
+        await tester.tap(customChipFinder);
+        await tester.pumpAndSettle();
+        expect(
+          themeRepo.settings[kUpdateMirrorModeSettingKey]?.value,
+          'custom',
+        );
+
+        await tester.enterText(find.byType(TextField), 'http://bad-url');
+        await tester.tap(find.text('保存'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('https://'), findsAtLeastNWidgets(1));
+
+        await tester.enterText(
+          find.byType(TextField),
+          'https://mirror.example.com/',
+        );
+        await tester.tap(find.text('保存'));
+        await tester.pumpAndSettle();
+        expect(
+          themeRepo.settings[kUpdateCustomMirrorUrlSettingKey]?.value,
+          'https://mirror.example.com/',
+        );
+
+        final checkBtn = find.text('检查更新');
+        await tester.ensureVisible(checkBtn);
+        await tester.tap(checkBtn);
+        await tester.pumpAndSettle();
+
+        expect(find.text('发现新版本 v0.7.0'), findsOneWidget);
+        expect(find.text('清单：Gitee 国内清单'), findsOneWidget);
+
+        await tester.tap(find.text('下载并更新'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('安装并重启'), findsOneWidget);
+        expect(find.textContaining('SHA-256 已通过本地完整性验证'), findsOneWidget);
+      },
+    );
   });
+}
+
+class _FakeUiUpdateRepository implements AppUpdateRepository {
+  final AppUpdateRelease release;
+  final List<int> bytes;
+
+  _FakeUiUpdateRepository({required this.release, required this.bytes});
+
+  @override
+  Future<({String filePath, String verifiedSha256, String sourceLabel})>
+  downloadAndVerifyAsset({
+    required AppUpdateAsset asset,
+    required String targetFilePath,
+    required String expectedSha256,
+    UpdateMirrorSettings mirrorSettings = const UpdateMirrorSettings(),
+    List<String> downloadProxies = const <String>[],
+    void Function(AppUpdateDownloadProgress progress)? onProgress,
+    CancellationToken? cancelToken,
+  }) async {
+    await Future<void>.value();
+    File(targetFilePath)
+      ..parent.createSync(recursive: true)
+      ..writeAsBytesSync(bytes, flush: true);
+    return (
+      filePath: targetFilePath,
+      verifiedSha256: expectedSha256.toLowerCase(),
+      sourceLabel: 'Gitee 国内镜像',
+    );
+  }
+
+  @override
+  Future<AppUpdateRelease> fetchLatestRelease({
+    UpdateMirrorSettings mirrorSettings = const UpdateMirrorSettings(),
+    CancellationToken? cancelToken,
+  }) async => release;
+
+  @override
+  Future<Map<String, String>> fetchSha256Checksums(
+    AppUpdateAsset checksumAsset, {
+    UpdateMirrorSettings mirrorSettings = const UpdateMirrorSettings(),
+    List<String> downloadProxies = const <String>[],
+    CancellationToken? cancelToken,
+  }) async => const <String, String>{};
+}
+
+class _FakeUiUpdateBridge implements AppUpdatePlatformBridge {
+  @override
+  Future<AppRuntimeInfo> getRuntimeInfo() async => AppRuntimeInfo(
+    version: AppVersion.parse('0.6.0+6'),
+    rawVersion: '0.6.0+6',
+    platform: AppTargetPlatform.windows,
+    supportedAbis: const <String>['x64'],
+  );
+
+  @override
+  Future<AppUpdateInstallResult> installAndroidApk(String apkPath) async =>
+      const AppUpdateInstallResult(outcome: AppUpdateInstallOutcome.unsupported);
+
+  @override
+  Future<AppUpdateInstallResult> launchWindowsUpdater({
+    required String scriptPath,
+    required String configPath,
+    bool elevate = false,
+  }) async =>
+      const AppUpdateInstallResult(outcome: AppUpdateInstallOutcome.launched);
+
+  @override
+  Future<bool> openExternalUrl(String url) async => true;
+
+  @override
+  Future<bool> openUnknownSourcesSettings() async => true;
+
+  @override
+  Future<void> requestAppExit() async {}
+
+  @override
+  Future<bool> revealFileInExplorer(String filePath) async => true;
 }

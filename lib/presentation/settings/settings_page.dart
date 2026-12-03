@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
 import '../../application/backup/backup.dart';
+import '../../application/update/update.dart';
 import '../../domain/domain.dart';
+import 'app_update_dialog.dart';
 
 const double _kSettingsTwoColumnBreakpoint = 820.0;
 
@@ -639,12 +641,40 @@ class _ThemeAndFontCard extends StatelessWidget {
   }
 }
 
-class _AboutSectionCard extends StatelessWidget {
+class _AboutSectionCard extends ConsumerStatefulWidget {
   const _AboutSectionCard();
+
+  @override
+  ConsumerState<_AboutSectionCard> createState() => _AboutSectionCardState();
+}
+
+class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
+  final TextEditingController _customMirrorController = TextEditingController();
+  bool _customMirrorDirty = false;
+  String? _customMirrorError;
+
+  @override
+  void dispose() {
+    _customMirrorController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final updateState = ref.watch(appUpdateControllerProvider);
+    final updateController = ref.read(appUpdateControllerProvider.notifier);
+
+    final persistedCustom = updateState.mirrorSettings.customMirrorUrl;
+    if (!_customMirrorDirty && _customMirrorController.text != persistedCustom) {
+      _customMirrorController.text = persistedCustom;
+    }
+
+    final abis = updateState.runtimeInfo.supportedAbis;
+    final archLabel = abis.isNotEmpty ? ' (${abis.first})' : '';
+    final versionDisplay = '${updateState.currentVersion.fullDisplay}$archLabel';
+    final isChecking = updateState.phase == AppUpdatePhase.checking;
+
     return _SectionCardShell(
       icon: Icons.verified_user_outlined,
       title: '关于 PureRead（净读）',
@@ -652,15 +682,204 @@ class _AboutSectionCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const _InfoKeyValueRow(label: '应用版本', value: 'v0.6.0+6'),
+          _InfoKeyValueRow(label: '应用版本', value: versionDisplay),
           const SizedBox(height: 6),
           const _InfoKeyValueRow(
             label: '开源协议',
             value: 'MIT License',
           ),
-          const SizedBox(height: 10),
+          const Divider(height: 22),
+          Row(
+            children: [
+              Text(
+                '应用更新（正式版）',
+                style: theme.textTheme.labelLarge?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (updateState.hasUpdate && updateState.release != null)
+                Chip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text('新版本 ${updateState.release!.version.displayTag}'),
+                )
+              else if (updateState.phase == AppUpdatePhase.upToDate)
+                const Chip(
+                  visualDensity: VisualDensity.compact,
+                  label: Text('已是最新'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (updateState.previousUpdateNotice != null) ...[
+            _InlineUpdateBanner(
+              isError: true,
+              text: updateState.previousUpdateNotice!,
+              onDismiss: updateController.clearMessages,
+            ),
+            const SizedBox(height: 8),
+          ] else if (updateState.errorMessage != null) ...[
+            _InlineUpdateBanner(
+              isError: true,
+              text: updateState.errorMessage!,
+              onDismiss: updateController.clearMessages,
+            ),
+            const SizedBox(height: 8),
+          ] else if (updateState.statusMessage != null) ...[
+            _InlineUpdateBanner(
+              isError: false,
+              text: updateState.statusMessage!,
+              onDismiss: updateController.clearMessages,
+            ),
+            const SizedBox(height: 8),
+          ],
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (updateState.hasUpdate)
+                FilledButton.icon(
+                  onPressed: () => showAppUpdateDialog(context),
+                  icon: const Icon(Icons.system_update_alt, size: 18),
+                  label: Text(
+                    updateState.phase == AppUpdatePhase.readyToInstall
+                        ? '安装 ${updateState.release!.version.displayTag}'
+                        : '查看新版本 ${updateState.release!.version.displayTag}',
+                  ),
+                ),
+              OutlinedButton.icon(
+                onPressed: updateState.isBusy
+                    ? null
+                    : () async {
+                        final res = await updateController.checkForUpdates();
+                        if (res != null && res.hasUpdate && context.mounted) {
+                          await showAppUpdateDialog(context);
+                        }
+                      },
+                icon: Icon(
+                  isChecking ? Icons.sync : Icons.update_outlined,
+                  size: 18,
+                ),
+                label: Text(isChecking ? '正在检查...' : '检查更新'),
+              ),
+              TextButton.icon(
+                onPressed: () =>
+                    updateController.openReleasePage(preferGitee: true),
+                icon: const Icon(Icons.open_in_new, size: 16),
+                label: const Text('Gitee 发布页'),
+              ),
+              TextButton.icon(
+                onPressed: () =>
+                    updateController.openReleasePage(preferGitee: false),
+                icon: const Icon(Icons.open_in_new, size: 16),
+                label: const Text('GitHub 发布页'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
           Text(
-            '零遥测与隐私承诺：PureRead 100% 本地运行，内置零第三方统计或遥测上报；除您自行配置并主动触发的在线书源请求外，绝不主动发起任何外部联网通信。',
+            '更新下载线路',
+            style: theme.textTheme.labelMedium?.copyWith(
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ChoiceChip(
+                selected:
+                    updateState.mirrorSettings.mode == UpdateMirrorMode.auto,
+                label: const Text('自动优选（Gitee / CDN / 代理）'),
+                onSelected: updateState.isBusy
+                    ? null
+                    : (_) => updateController.setMirrorMode(
+                        UpdateMirrorMode.auto,
+                      ),
+              ),
+              ChoiceChip(
+                selected:
+                    updateState.mirrorSettings.mode ==
+                    UpdateMirrorMode.officialOnly,
+                label: const Text('仅 GitHub 官方'),
+                onSelected: updateState.isBusy
+                    ? null
+                    : (_) => updateController.setMirrorMode(
+                        UpdateMirrorMode.officialOnly,
+                      ),
+              ),
+              ChoiceChip(
+                selected:
+                    updateState.mirrorSettings.mode == UpdateMirrorMode.custom,
+                label: const Text('自定义镜像 / 代理'),
+                onSelected: updateState.isBusy
+                    ? null
+                    : (_) => updateController.setMirrorMode(
+                        UpdateMirrorMode.custom,
+                      ),
+              ),
+            ],
+          ),
+          if (updateState.mirrorSettings.mode == UpdateMirrorMode.custom ||
+              persistedCustom.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _customMirrorController,
+                    enabled: !updateState.isBusy,
+                    onChanged: (_) {
+                      _customMirrorDirty = true;
+                      if (_customMirrorError != null) {
+                        setState(() => _customMirrorError = null);
+                      }
+                    },
+                    decoration: InputDecoration(
+                      isDense: true,
+                      border: const OutlineInputBorder(),
+                      labelText: '自定义加速代理前缀或 latest.json 地址',
+                      hintText: 'https://proxy.example.com/',
+                      errorText: _customMirrorError,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  onPressed: updateState.isBusy
+                      ? null
+                      : () async {
+                          final err = await updateController
+                              .saveCustomMirrorUrl(_customMirrorController.text);
+                          if (!mounted) return;
+                          setState(() {
+                            _customMirrorError = err;
+                            if (err == null) {
+                              _customMirrorDirty = false;
+                            }
+                          });
+                        },
+                  child: const Text('保存'),
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 6),
+          SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('启动时静默检查更新'),
+            subtitle: const Text('默认关闭；开启后仅在冷启动时静默查询正式版公开清单'),
+            value: updateState.autoCheckOnLaunch,
+            onChanged: updateState.isBusy
+                ? null
+                : updateController.setAutoCheckOnLaunch,
+          ),
+          const Divider(height: 18),
+          Text(
+            '零遥测与隐私承诺：PureRead 100% 本地运行，内置零第三方统计或遥测上报；除您自行配置并主动触发的在线书源请求，以及您手动检查更新或主动开启「启动时静默检查更新」后的版本清单查询外，绝不主动发起任何外部联网通信。',
             style: theme.textTheme.bodySmall?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
             ),
@@ -671,6 +890,60 @@ class _AboutSectionCard extends StatelessWidget {
             style: theme.textTheme.bodySmall?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _InlineUpdateBanner extends StatelessWidget {
+  final bool isError;
+  final String text;
+  final VoidCallback onDismiss;
+
+  const _InlineUpdateBanner({
+    required this.isError,
+    required this.text,
+    required this.onDismiss,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final bg = isError
+        ? theme.colorScheme.errorContainer
+        : theme.colorScheme.secondaryContainer;
+    final fg = isError
+        ? theme.colorScheme.onErrorContainer
+        : theme.colorScheme.onSecondaryContainer;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            isError ? Icons.error_outline : Icons.info_outline,
+            size: 16,
+            color: fg,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: theme.textTheme.bodySmall?.copyWith(color: fg),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          IconButton(
+            onPressed: onDismiss,
+            icon: Icon(Icons.close, size: 16, color: fg),
+            visualDensity: VisualDensity.compact,
           ),
         ],
       ),

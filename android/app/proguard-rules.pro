@@ -5,6 +5,7 @@
 
 # PureRead app entry point, MethodChannel, and EventChannel handlers
 -keep class com.pureread.pureread.** { *; }
+-keep class androidx.core.content.FileProvider { *; }
 
 # Flutter engine, embedding, and plugin registrant
 -keep class io.flutter.app.** { *; }

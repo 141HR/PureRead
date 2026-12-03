@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "app_update_channel_handler.h"
 #include "tts_channel_handler.h"
 #include "win32_window.h"
 
@@ -51,6 +52,9 @@ class FlutterWindow : public Win32Window {
 
   // Windows SAPI 5 / OneCore TTS channel handler.
   std::unique_ptr<TtsChannelHandler> tts_channel_handler_;
+
+  // Zero-plugin Windows self-update handler.
+  std::unique_ptr<AppUpdateChannelHandler> update_channel_handler_;
 
   // Fullscreen restore state.
   bool is_fullscreen_ = false;

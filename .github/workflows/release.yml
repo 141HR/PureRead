@@ -162,6 +162,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Download build artifacts
         uses: actions/download-artifact@v8
@@ -208,6 +210,234 @@ jobs:
           fi
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
 
+      - name: Sync Git & Release artifacts to Gitee mirror (optional)
+        if: ${{ secrets.GITEE_TOKEN != '' }}
+        continue-on-error: true
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER || 'rui141' }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'PureRead' }}
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          ASKPASS_SCRIPT="$(mktemp)"
+          trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
+          chmod 700 "$ASKPASS_SCRIPT"
+          printf '%s\n' '#!/usr/bin/env sh' 'printf "%s\n" "$GITEE_TOKEN"' > "$ASKPASS_SCRIPT"
+
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS_SCRIPT" git push --force \
+            "https://${GITEE_OWNER}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
+            HEAD:refs/heads/master "HEAD:refs/tags/${RELEASE_TAG}"
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          token = os.environ["GITEE_TOKEN"]
+          owner = os.environ["GITEE_OWNER"]
+          repo = os.environ["GITEE_REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          is_pre = "-" in tag
+          api_base = f"https://gitee.com/api/v5/repos/{owner}/{repo}"
+
+          body_text = ""
+          if os.path.exists("CHANGELOG.md"):
+              with open("CHANGELOG.md", "r", encoding="utf-8") as fh:
+                  content = fh.read()
+              m = re.search(rf"^##\s+\[?{re.escape(tag)}\]?.*?\n(.*?)(?=^##\s+|\Z)", content, flags=re.M | re.S)
+              if m:
+                  body_text = m.group(1).strip()
+          if not body_text:
+              body_text = f"PureRead {tag}"
+
+          def api_json(method, url, payload=None):
+              data = None if payload is None else json.dumps(payload).encode("utf-8")
+              headers = {"Content-Type": "application/json; charset=utf-8"} if payload is not None else {}
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  raw = resp.read().decode("utf-8")
+                  return json.loads(raw) if raw.strip() else {}
+
+          release_id = None
+          try:
+              created = api_json(
+                  "POST",
+                  f"{api_base}/releases",
+                  {
+                      "access_token": token,
+                      "tag_name": tag,
+                      "name": f"PureRead {tag}",
+                      "body": body_text,
+                      "prerelease": is_pre,
+                      "target_commitish": "master",
+                  },
+              )
+              release_id = created.get("id")
+          except urllib.error.HTTPError:
+              existing = api_json(
+                  "GET",
+                  f"{api_base}/releases/tags/{urllib.parse.quote(tag)}?access_token={urllib.parse.quote(token)}",
+              )
+              release_id = existing.get("id")
+
+          if not release_id:
+              raise RuntimeError("Failed to create or locate Gitee release id")
+
+          existing_files = api_json(
+              "GET",
+              f"{api_base}/releases/{release_id}/attach_files?access_token={urllib.parse.quote(token)}",
+          )
+          upload_names = [
+              "pureread-windows-x64.zip",
+              "pureread-android-arm64-v8a.apk",
+              "pureread-android-armeabi-v7a.apk",
+              "pureread-android-x86_64.apk",
+              "SHA256SUMS.txt",
+              "latest.json",
+          ]
+          if isinstance(existing_files, list):
+              for item in existing_files:
+                  if item.get("name") in upload_names and item.get("id"):
+                      api_json(
+                          "DELETE",
+                          f"{api_base}/releases/{release_id}/attach_files/{item['id']}?access_token={urllib.parse.quote(token)}",
+                      )
+
+          mirror_urls = {}
+          for fname in upload_names[:-1]:
+              fpath = os.path.join("dist", fname)
+              out = subprocess.check_output(
+                  [
+                      "curl",
+                      "-fsS",
+                      "-X",
+                      "POST",
+                      f"{api_base}/releases/{release_id}/attach_files",
+                      "-F",
+                      f"access_token={token}",
+                      "-F",
+                      f"file=@{fpath}",
+                  ],
+                  text=True,
+              )
+              resp = json.loads(out)
+              dl = resp.get("browser_download_url", "").strip()
+              if dl:
+                  mirror_urls[fname] = dl
+
+          with open("dist/gitee_mirror_urls.json", "w", encoding="utf-8") as fh:
+              json.dump(mirror_urls, fh, ensure_ascii=False, indent=2)
+          with open("dist/gitee_release_id.txt", "w", encoding="utf-8") as fh:
+              fh.write(str(release_id))
+          print("Uploaded Gitee release assets:", sorted(mirror_urls.keys()))
+          PY
+
+      - name: Generate latest.json update manifest
+        env:
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag_name }}
+          UPDATE_MIRROR_BASE_URL: ${{ vars.UPDATE_MIRROR_BASE_URL }}
+          UPDATE_DOWNLOAD_PROXIES: ${{ vars.UPDATE_DOWNLOAD_PROXIES }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+
+          tag = os.environ["RELEASE_TAG"]
+          version = tag[1:] if tag.startswith(("v", "V")) else tag
+          repo = os.environ["GITHUB_REPOSITORY"]
+          mirror_base = os.environ.get("UPDATE_MIRROR_BASE_URL", "").strip().rstrip("/")
+          raw_proxies = os.environ.get("UPDATE_DOWNLOAD_PROXIES", "").strip()
+          proxies = [p.strip() for p in re.split(r"[\s,]+", raw_proxies) if p.strip()]
+          if not proxies:
+              proxies = ["https://gh-proxy.com/", "https://ghfast.top/"]
+
+          sha_map = {}
+          with open("dist/SHA256SUMS.txt", "r", encoding="utf-8") as fh:
+              for line in fh:
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      sha_map[parts[1].lstrip("*")] = parts[0].lower()
+
+          gitee_urls = {}
+          if os.path.exists("dist/gitee_mirror_urls.json"):
+              with open("dist/gitee_mirror_urls.json", "r", encoding="utf-8") as fh:
+                  gitee_urls = json.load(fh)
+
+          body_text = ""
+          if os.path.exists("CHANGELOG.md"):
+              with open("CHANGELOG.md", "r", encoding="utf-8") as fh:
+                  content = fh.read()
+              m = re.search(rf"^##\s+\[?{re.escape(tag)}\]?.*?\n(.*?)(?=^##\s+|\Z)", content, flags=re.M | re.S)
+              if m:
+                  body_text = m.group(1).strip()
+          if not body_text:
+              body_text = f"PureRead {tag}"
+
+          asset_names = [
+              "pureread-windows-x64.zip",
+              "pureread-android-arm64-v8a.apk",
+              "pureread-android-armeabi-v7a.apk",
+              "pureread-android-x86_64.apk",
+              "SHA256SUMS.txt",
+          ]
+          assets = []
+          for name in asset_names:
+              fpath = os.path.join("dist", name)
+              size = os.path.getsize(fpath)
+              mirrors = []
+              if name in gitee_urls and gitee_urls[name]:
+                  mirrors.append(gitee_urls[name])
+              if mirror_base:
+                  mirrors.append(f"{mirror_base}/{tag}/{name}")
+              entry = {
+                  "name": name,
+                  "size": size,
+                  "downloadUrl": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "mirrorUrls": mirrors,
+              }
+              if name in sha_map:
+                  entry["sha256"] = sha_map[name]
+              assets.append(entry)
+
+          manifest = {
+              "schemaVersion": 1,
+              "tagName": tag,
+              "version": version,
+              "name": f"PureRead {tag}",
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "htmlUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "body": body_text,
+              "downloadProxies": proxies,
+              "assets": assets,
+          }
+          with open("dist/latest.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, ensure_ascii=False, indent=2)
+          PY
+          cat dist/latest.json
+
+      - name: Upload latest.json to Gitee release (optional)
+        if: ${{ secrets.GITEE_TOKEN != '' && !contains(steps.resolve_tag.outputs.tag_name, '-') }}
+        continue-on-error: true
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER || 'rui141' }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'PureRead' }}
+        run: |
+          if [ -s dist/gitee_release_id.txt ]; then
+            RELEASE_ID="$(cat dist/gitee_release_id.txt)"
+            curl -fsS -X POST \
+              "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${RELEASE_ID}/attach_files" \
+              -F "access_token=${GITEE_TOKEN}" \
+              -F "file=@dist/latest.json" > /dev/null
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -221,5 +451,45 @@ jobs:
             dist/pureread-android-armeabi-v7a.apk
             dist/pureread-android-x86_64.apk
             dist/SHA256SUMS.txt
+            dist/latest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish update-channel manifest branch & purge CDN
+        if: ${{ !contains(steps.resolve_tag.outputs.tag_name, '-') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: ${{ vars.GITEE_OWNER || 'rui141' }}
+          GITEE_REPO: ${{ vars.GITEE_REPO || 'PureRead' }}
+          RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          GH_ASKPASS="$(mktemp)"
+          trap 'rm -rf "$STAGE_DIR" "$GH_ASKPASS"' EXIT
+
+          cp dist/latest.json "$STAGE_DIR/latest.json"
+          printf '# PureRead Update Channel\n\nLatest stable release manifest: `latest.json` (%s)\n' "$RELEASE_TAG" > "$STAGE_DIR/README.md"
+
+          git -C "$STAGE_DIR" init -b update-channel
+          git -C "$STAGE_DIR" config user.name "github-actions[bot]"
+          git -C "$STAGE_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$STAGE_DIR" add latest.json README.md
+          git -C "$STAGE_DIR" commit -m "chore(release): publish update manifest for ${RELEASE_TAG}"
+
+          chmod 700 "$GH_ASKPASS"
+          printf '%s\n' '#!/usr/bin/env sh' 'printf "%s\n" "$GITHUB_TOKEN"' > "$GH_ASKPASS"
+
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$GH_ASKPASS" git -C "$STAGE_DIR" push --force \
+            "https://x-access-token@github.com/${GITHUB_REPOSITORY}.git" \
+            update-channel:refs/heads/update-channel
+
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@update-channel/latest.json" || true
+
+          if [ -n "$GITEE_TOKEN" ]; then
+            printf '%s\n' '#!/usr/bin/env sh' 'printf "%s\n" "$GITEE_TOKEN"' > "$GH_ASKPASS"
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$GH_ASKPASS" git -C "$STAGE_DIR" push --force \
+              "https://${GITEE_OWNER}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
+              update-channel:refs/heads/update-channel || echo "::warning::Gitee update-channel push failed"
+          fi

@@ -120,6 +120,10 @@ class AppPathResolver {
   /// Temporary extraction / import staging directory (`cache/tmp/`).
   Directory get tmpCacheDir => Directory(p.join(cacheRootDir.path, 'tmp'));
 
+  /// Downloaded app update installers and staging workspace (`cache/updates/`).
+  Directory get updatesCacheDir =>
+      Directory(p.join(cacheRootDir.path, 'updates'));
+
   /// Ensures all managed storage subdirectories exist on disk.
   Future<void> ensureDirectoriesExist() async {
     try {
@@ -131,6 +135,7 @@ class AppPathResolver {
         importsDir,
         chaptersCacheDir,
         tmpCacheDir,
+        updatesCacheDir,
       ];
       for (final dir in dirs) {
         if (!await dir.exists()) {

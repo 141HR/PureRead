@@ -40,12 +40,18 @@ class MainActivity : FlutterActivity() {
     private var preImmersiveSystemBarsBehavior: Int? = null
     private var preImmersiveSystemUiVisibility: Int? = null
     private var ttsChannelHandler: TtsChannelHandler? = null
+    private var appUpdateChannelHandler: AppUpdateChannelHandler? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
         ttsChannelHandler?.dispose()
         ttsChannelHandler = TtsChannelHandler(
+            applicationContext,
+            flutterEngine.dartExecutor.binaryMessenger,
+        )
+        appUpdateChannelHandler?.dispose()
+        appUpdateChannelHandler = AppUpdateChannelHandler(
             applicationContext,
             flutterEngine.dartExecutor.binaryMessenger,
         )
@@ -432,6 +438,8 @@ class MainActivity : FlutterActivity() {
         }
         ttsChannelHandler?.dispose()
         ttsChannelHandler = null
+        appUpdateChannelHandler?.dispose()
+        appUpdateChannelHandler = null
         ioExecutor.shutdownNow()
         super.onDestroy()
     }

@@ -1524,67 +1524,87 @@ class JsCryptoHelpers {
     return digest;
   }
 
-  static Uint8List _sha256Bytes(List<int> bytes) {
-    final padded = _padMessageBigEndian(bytes, 64);
-    final state = Uint32List.fromList(_sha256Init);
-    final w = Uint32List(64);
+  /// Allocates a fresh 8-word SHA-256 initial hash state vector.
+  static Uint32List newSha256State() => Uint32List.fromList(_sha256Init);
 
-    for (var offset = 0; offset < padded.length; offset += 64) {
-      for (var t = 0; t < 16; t++) {
-        w[t] = _readUint32Be(padded, offset + t * 4);
-      }
-      for (var t = 16; t < 64; t++) {
-        final s0 =
-            _rotr32(w[t - 15], 7) ^ _rotr32(w[t - 15], 18) ^ (w[t - 15] >>> 3);
-        final s1 =
-            _rotr32(w[t - 2], 17) ^ _rotr32(w[t - 2], 19) ^ (w[t - 2] >>> 10);
-        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & 0xFFFFFFFF;
-      }
-
-      var a = state[0];
-      var b = state[1];
-      var c = state[2];
-      var d = state[3];
-      var e = state[4];
-      var f = state[5];
-      var g = state[6];
-      var h = state[7];
-
-      for (var t = 0; t < 64; t++) {
-        final sum1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25);
-        final ch = (e & f) ^ ((~e) & g);
-        final temp1 =
-            (h + sum1 + (ch & 0xFFFFFFFF) + _sha256Constants[t] + w[t]) &
-            0xFFFFFFFF;
-        final sum0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22);
-        final maj = (a & b) ^ (a & c) ^ (b & c);
-        final temp2 = (sum0 + (maj & 0xFFFFFFFF)) & 0xFFFFFFFF;
-
-        h = g;
-        g = f;
-        f = e;
-        e = (d + temp1) & 0xFFFFFFFF;
-        d = c;
-        c = b;
-        b = a;
-        a = (temp1 + temp2) & 0xFFFFFFFF;
-      }
-
-      state[0] = (state[0] + a) & 0xFFFFFFFF;
-      state[1] = (state[1] + b) & 0xFFFFFFFF;
-      state[2] = (state[2] + c) & 0xFFFFFFFF;
-      state[3] = (state[3] + d) & 0xFFFFFFFF;
-      state[4] = (state[4] + e) & 0xFFFFFFFF;
-      state[5] = (state[5] + f) & 0xFFFFFFFF;
-      state[6] = (state[6] + g) & 0xFFFFFFFF;
-      state[7] = (state[7] + h) & 0xFFFFFFFF;
+  /// Compresses one 64-byte big-endian message [block] starting at [offset]
+  /// into the 8-word SHA-256 [state] vector.
+  static void compressSha256Block(
+    Uint32List state,
+    Uint8List block, [
+    int offset = 0,
+    Uint32List? scratch,
+  ]) {
+    final w = scratch ?? Uint32List(64);
+    for (var t = 0; t < 16; t++) {
+      w[t] = _readUint32Be(block, offset + t * 4);
+    }
+    for (var t = 16; t < 64; t++) {
+      final s0 =
+          _rotr32(w[t - 15], 7) ^ _rotr32(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+      final s1 =
+          _rotr32(w[t - 2], 17) ^ _rotr32(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) & 0xFFFFFFFF;
     }
 
+    var a = state[0];
+    var b = state[1];
+    var c = state[2];
+    var d = state[3];
+    var e = state[4];
+    var f = state[5];
+    var g = state[6];
+    var h = state[7];
+
+    for (var t = 0; t < 64; t++) {
+      final sum1 = _rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25);
+      final ch = (e & f) ^ ((~e) & g);
+      final temp1 =
+          (h + sum1 + (ch & 0xFFFFFFFF) + _sha256Constants[t] + w[t]) &
+          0xFFFFFFFF;
+      final sum0 = _rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22);
+      final maj = (a & b) ^ (a & c) ^ (b & c);
+      final temp2 = (sum0 + (maj & 0xFFFFFFFF)) & 0xFFFFFFFF;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) & 0xFFFFFFFF;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) & 0xFFFFFFFF;
+    }
+
+    state[0] = (state[0] + a) & 0xFFFFFFFF;
+    state[1] = (state[1] + b) & 0xFFFFFFFF;
+    state[2] = (state[2] + c) & 0xFFFFFFFF;
+    state[3] = (state[3] + d) & 0xFFFFFFFF;
+    state[4] = (state[4] + e) & 0xFFFFFFFF;
+    state[5] = (state[5] + f) & 0xFFFFFFFF;
+    state[6] = (state[6] + g) & 0xFFFFFFFF;
+    state[7] = (state[7] + h) & 0xFFFFFFFF;
+  }
+
+  /// Serializes an 8-word SHA-256 [state] vector into 32 big-endian bytes.
+  static Uint8List encodeSha256StateBytes(Uint32List state) {
     final digest = Uint8List(32);
     for (var i = 0; i < 8; i++) {
       _writeUint32Be(digest, i * 4, state[i]);
     }
     return digest;
+  }
+
+  static Uint8List _sha256Bytes(List<int> bytes) {
+    final padded = _padMessageBigEndian(bytes, 64);
+    final state = newSha256State();
+    final w = Uint32List(64);
+
+    for (var offset = 0; offset < padded.length; offset += 64) {
+      compressSha256Block(state, padded, offset, w);
+    }
+
+    return encodeSha256StateBytes(state);
   }
 
   static final List<int> _sha512Constants = _computeSha512Constants();

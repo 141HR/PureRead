@@ -11,6 +11,7 @@ import '../application/core_providers.dart';
 import '../application/m2_providers.dart';
 import '../application/reader/local_epub_reader_provider.dart';
 import '../application/reader/tts_controller.dart';
+import '../application/update/update.dart';
 import '../domain/domain.dart';
 import '../engine/reader_engine/reader_engine.dart';
 import '../engine/source_engine/local_epub/local_epub.dart';
@@ -24,6 +25,7 @@ import '../infrastructure/platform/platform_bridge.dart';
 import '../infrastructure/storage/chapter_cache_store.dart';
 import '../infrastructure/storage/storage.dart';
 import '../infrastructure/tts/tts.dart';
+import '../infrastructure/update/update.dart';
 
 /// Viewport width breakpoint separating mobile bottom-tab layout from desktop
 /// side-rail layout.
@@ -284,6 +286,10 @@ List<Override> buildPureReadOverrides({
   BookProviderFactory? bookProviderFactory,
   SourceImportExportService? sourceImportExportService,
   DriftBackupRepository? backupRepository,
+  AppUpdateRepository? appUpdateRepository,
+  AppUpdatePlatformBridge? appUpdateBridge,
+  WindowsUpdateInstaller? windowsUpdateInstaller,
+  AppBeforeExitCallback? onBeforeAppExit,
 }) {
   final ownsTxtProvider = localTxtProvider == null;
   final txtProvider = localTxtProvider ?? LocalTxtProvider();
@@ -422,6 +428,19 @@ List<Override> buildPureReadOverrides({
         formatBackupArchiveFileName(ts),
       ),
     ),
+    updatesCacheDirProvider.overrideWithValue(
+      () async => pathResolver.updatesCacheDir,
+    ),
+    appUpdatePlatformBridgeProvider.overrideWithValue(
+      appUpdateBridge ?? MethodChannelAppUpdateBridge(),
+    ),
+    windowsUpdateInstallerProvider.overrideWithValue(
+      windowsUpdateInstaller ?? const WindowsUpdateInstaller(),
+    ),
+    if (appUpdateRepository != null)
+      appUpdateRepositoryProvider.overrideWithValue(appUpdateRepository),
+    if (onBeforeAppExit != null)
+      appBeforeExitCallbackProvider.overrideWithValue(onBeforeAppExit),
     if (platformBridge != null)
       platformBridgeProvider.overrideWithValue(platformBridge),
     if (ttsEngine != null) ttsEngineProvider.overrideWithValue(ttsEngine),
