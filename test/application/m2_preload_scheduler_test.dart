@@ -422,5 +422,66 @@ void main() {
       expect(provider.requestedIndices, <int>[1]);
       expect(progressEvents, isNotEmpty);
     });
+
+    test('cacheRange re-caches chapters whose isCached flag is stale', () async {
+      // The database still says "cached" but the cache directory was cleared.
+      chapters[0] = chapters[0].copyWith(isCached: true, cacheKey: 'book_1/0.txt');
+      chapters[1] = chapters[1].copyWith(isCached: true, cacheKey: 'book_1/1.txt');
+      cacheGateway.files['book_1/1.txt'] = 'cached-1';
+
+      final provider = _FakeBookProvider('s1', (chapter, token) async {
+        return '正文-${chapter.chapterIndex}';
+      });
+
+      final scheduler = ChapterPreloadScheduler(
+        bookRepository: bookRepo,
+        sourceRepository: sourceRepo,
+        providerFactory: _FakeFactoryGateway(provider),
+        cacheGateway: cacheGateway,
+        maxConcurrentTasks: 1,
+        maxBackgroundTasks: 1,
+      );
+      addTearDown(scheduler.dispose);
+
+      final summary = await scheduler.cacheRange(
+        book: book,
+        chapters: chapters,
+        startChapterIndex: 0,
+        endChapterIndex: 1,
+      );
+
+      expect(provider.requestedIndices, <int>[0]);
+      expect(cacheGateway.files['book_1/0.txt'], '正文-0');
+      expect(summary.cachedCount, 1);
+      expect(summary.skippedCachedCount, 1);
+      expect(summary.failedCount, 0);
+    });
+
+    test('scheduleAhead re-caches chapters whose isCached flag is stale', () async {
+      chapters[1] = chapters[1].copyWith(isCached: true, cacheKey: 'book_1/1.txt');
+      chapters[2] = chapters[2].copyWith(isCached: true, cacheKey: 'book_1/2.txt');
+      cacheGateway.files['book_1/2.txt'] = 'cached-2';
+
+      final provider = _FakeBookProvider('s1', (chapter, token) async {
+        return '正文-${chapter.chapterIndex}';
+      });
+
+      final scheduler = ChapterPreloadScheduler(
+        bookRepository: bookRepo,
+        sourceRepository: sourceRepo,
+        providerFactory: _FakeFactoryGateway(provider),
+        cacheGateway: cacheGateway,
+      );
+      addTearDown(scheduler.dispose);
+
+      await scheduler.scheduleAhead(
+        book: book,
+        chapters: chapters,
+        currentChapterIndex: 0,
+      );
+
+      expect(provider.requestedIndices, <int>[1, 3]);
+      expect(cacheGateway.files['book_1/1.txt'], '正文-1');
+    });
   });
 }

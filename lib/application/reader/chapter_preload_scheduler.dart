@@ -85,8 +85,8 @@ class PreloadBatchResult {
 /// - Active user reads ([fetchActiveChapter]) have highest priority and
 ///   preempt queued batch downloads and silent `N+1..N+3` preloads.
 /// - Silent ahead preloads ([scheduleAhead]) skip already-cached chapters
-///   (`isCached == true` or cache hit) and record failures silently without
-///   throwing unhandled errors to UI.
+///   on cache hit and record failures silently without throwing unhandled
+///   errors to UI.
 /// - Batch offline caching ([cacheRange]) caches chapter ranges cooperatively
 ///   under [CancellationToken] and reports incremental progress.
 class ChapterPreloadScheduler {
@@ -210,7 +210,6 @@ class ChapterPreloadScheduler {
     for (var i = startIdx; i <= endIdx; i++) {
       if (_disposed || linkedToken.isCancelled) break;
       final chapter = chapters[i];
-      if (chapter.isCached) continue;
 
       final existingCached = await _readFromCacheIfPresent(book, chapter);
       if (existingCached != null) continue;
@@ -295,22 +294,12 @@ class ChapterPreloadScheduler {
         break;
       }
 
-      if (chapter.isCached) {
-        final existing = await _readFromCacheIfPresent(book, chapter);
-        if (existing != null || chapter.isCached) {
-          skippedCount++;
-          completed++;
-          emitProgress();
-          continue;
-        }
-      } else {
-        final existing = await _readFromCacheIfPresent(book, chapter);
-        if (existing != null) {
-          skippedCount++;
-          completed++;
-          emitProgress();
-          continue;
-        }
+      final existing = await _readFromCacheIfPresent(book, chapter);
+      if (existing != null) {
+        skippedCount++;
+        completed++;
+        emitProgress();
+        continue;
       }
 
       if (_disposed || (cancelToken?.isCancelled ?? false)) {

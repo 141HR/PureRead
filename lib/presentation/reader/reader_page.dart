@@ -52,13 +52,15 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
   double? _pendingSeekRatio;
   bool _isSearchSheetOpen = false;
 
-  EpubImageCache? _epubImageCache;
   AutoReadController? _autoReadController;
   TtsController? _ttsController;
   TtsReaderHost? _ttsHost;
   PlatformBridge? _platformBridge;
+  ReaderSessionController? _sessionController;
   bool _lastSessionKeepScreenOn = false;
   bool _autoReadKeepScreenOnApplied = false;
+  bool _isDisposed = false;
+  bool _isExiting = false;
   ({int chapterIndex, int start, int end})? _lastViewportLocation;
 
   @override
@@ -72,15 +74,23 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
 
   @override
   void dispose() {
+    _isDisposed = true;
     WidgetsBinding.instance.removeObserver(this);
-    _autoReadController?.stop();
+    final autoRead = _autoReadController;
+    if (autoRead != null) {
+      // Defer provider state mutation until after widget unmount completes.
+      unawaited(Future<void>.microtask(autoRead.stop));
+    }
     if (_autoReadKeepScreenOnApplied) {
       _autoReadKeepScreenOnApplied = false;
-      unawaited(_platformBridge?.setKeepScreenOn(_lastSessionKeepScreenOn));
+      unawaited(_platformBridge?.setKeepScreenOn(false));
     }
     _ttsController?.detachHost(_ttsHost);
-    _epubImageCache?.dispose();
-    _epubImageCache = null;
+    _autoReadController = null;
+    _ttsController = null;
+    _ttsHost = null;
+    _platformBridge = null;
+    _sessionController = null;
     _focusNode.dispose();
     super.dispose();
   }
@@ -161,10 +171,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     final autoReadController = ref.read(autoReadControllerProvider.notifier);
     final imageCache = ref.watch(epubImageCacheProvider);
 
-    _epubImageCache = imageCache;
     _autoReadController = autoReadController;
     _ttsController = ttsController;
     _platformBridge = ref.read(platformBridgeProvider);
+    _sessionController = controller;
     _lastSessionKeepScreenOn = state.keepScreenOn;
 
     final activeTheme = state.activeTheme;
@@ -877,11 +887,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     BuildContext context,
     ReaderSessionController controller,
   ) async {
+    _isExiting = true;
     ref.read(autoReadControllerProvider.notifier).stop();
     await ref.read(ttsControllerProvider.notifier).stop();
+    if (!mounted || _isDisposed) return;
     _syncAutoReadKeepScreenOn(
       autoReadRunning: false,
-      sessionKeepScreenOn: _lastSessionKeepScreenOn,
+      sessionKeepScreenOn: false,
     );
     await controller.flushProgress();
     if (context.mounted) {
@@ -938,16 +950,21 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     required bool autoReadRunning,
     required bool sessionKeepScreenOn,
   }) {
+    if (_isDisposed || !mounted) return;
+    final sessionDisposed = _sessionController?.isDisposed ?? false;
     final platform = _platformBridge;
     if (platform == null) return;
     if (autoReadRunning) {
+      if (_isExiting || sessionDisposed) return;
       if (!_autoReadKeepScreenOnApplied) {
         _autoReadKeepScreenOnApplied = true;
         unawaited(platform.setKeepScreenOn(true));
       }
     } else if (_autoReadKeepScreenOnApplied) {
       _autoReadKeepScreenOnApplied = false;
-      unawaited(platform.setKeepScreenOn(sessionKeepScreenOn));
+      final shouldKeepOn =
+          !_isExiting && !sessionDisposed && sessionKeepScreenOn;
+      unawaited(platform.setKeepScreenOn(shouldKeepOn));
     }
   }
 

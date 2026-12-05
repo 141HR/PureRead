@@ -626,64 +626,87 @@ class TtsController extends Notifier<TtsState> {
       return true;
     }
 
-    final init = await engine.initialize();
-    if (!_isAlive || epoch != _playbackEpoch) return false;
-    if (!init.available) {
+    try {
+      final init = await engine.initialize();
+      if (!_isAlive || epoch != _playbackEpoch) return false;
+      if (!init.available) {
+        _commit(
+          state.copyWith(
+            status: TtsStatus.error,
+            errorMessage: init.error ?? '当前设备没有可用的系统 TTS 引擎',
+          ),
+        );
+        return false;
+      }
+
+      final engines = await engine.getEngines();
+      if (!_isAlive || epoch != _playbackEpoch) return false;
+
+      var activeEngineId = state.engineId;
+      var appliedPersistedEngine = false;
+      if (activeEngineId != null &&
+          activeEngineId.isNotEmpty &&
+          activeEngineId != init.engine &&
+          engines.any((e) => e.id == activeEngineId)) {
+        appliedPersistedEngine = await engine.setEngine(activeEngineId);
+        if (!_isAlive || epoch != _playbackEpoch) return false;
+      }
+      if (!appliedPersistedEngine) {
+        if (init.engine != null && init.engine!.isNotEmpty) {
+          activeEngineId = init.engine;
+        } else if (engines.isNotEmpty) {
+          final defaultEngine = engines.where((e) => e.isDefault).firstOrNull;
+          activeEngineId = (defaultEngine ?? engines.first).id;
+        } else {
+          activeEngineId = null;
+        }
+      }
+
+      final voices = sortVoicesZhFirst(await engine.getVoices());
+      if (!_isAlive || epoch != _playbackEpoch) return false;
+
+      var activeVoiceId = state.voiceId;
+      if (activeVoiceId != null &&
+          activeVoiceId.isNotEmpty &&
+          (voices.isEmpty || voices.any((v) => v.id == activeVoiceId))) {
+        final voiceApplied = await engine.setVoice(activeVoiceId);
+        if (!_isAlive || epoch != _playbackEpoch) return false;
+        if (!voiceApplied) {
+          activeVoiceId = null;
+        }
+      } else {
+        activeVoiceId = null;
+      }
+
+      await engine.setSpeechRate(state.speechRate);
+      if (!_isAlive || epoch != _playbackEpoch) return false;
+      await engine.setPitch(state.pitch);
+      if (!_isAlive || epoch != _playbackEpoch) return false;
+
+      _engineInitialized = true;
       _commit(
         state.copyWith(
-          status: TtsStatus.error,
-          errorMessage: init.error ?? '当前设备没有可用的系统 TTS 引擎',
+          engines: engines,
+          voices: voices,
+          engineId: activeEngineId,
+          clearEngineId: activeEngineId == null,
+          voiceId: activeVoiceId,
+          clearVoiceId: activeVoiceId == null,
         ),
       );
+      return true;
+    } catch (error) {
+      if (!_isAlive || epoch != _playbackEpoch) return false;
+      if (state.isActive) {
+        _commit(
+          state.copyWith(
+            status: TtsStatus.error,
+            errorMessage: '语音服务初始化失败：$error',
+          ),
+        );
+      }
       return false;
     }
-
-    _engineInitialized = true;
-    final engines = await engine.getEngines();
-    if (!_isAlive || epoch != _playbackEpoch) return false;
-
-    var activeEngineId = state.engineId;
-    if (activeEngineId != null &&
-        activeEngineId.isNotEmpty &&
-        activeEngineId != init.engine &&
-        engines.any((e) => e.id == activeEngineId)) {
-      await engine.setEngine(activeEngineId);
-      if (!_isAlive || epoch != _playbackEpoch) return false;
-    } else if (init.engine != null && init.engine!.isNotEmpty) {
-      activeEngineId = init.engine;
-    } else if (engines.isNotEmpty) {
-      final defaultEngine = engines.where((e) => e.isDefault).firstOrNull;
-      activeEngineId = (defaultEngine ?? engines.first).id;
-    }
-
-    final voices = sortVoicesZhFirst(await engine.getVoices());
-    if (!_isAlive || epoch != _playbackEpoch) return false;
-
-    var activeVoiceId = state.voiceId;
-    if (activeVoiceId != null &&
-        activeVoiceId.isNotEmpty &&
-        (voices.isEmpty || voices.any((v) => v.id == activeVoiceId))) {
-      await engine.setVoice(activeVoiceId);
-      if (!_isAlive || epoch != _playbackEpoch) return false;
-    } else {
-      activeVoiceId = null;
-    }
-
-    await engine.setSpeechRate(state.speechRate);
-    await engine.setPitch(state.pitch);
-    if (!_isAlive || epoch != _playbackEpoch) return false;
-
-    _commit(
-      state.copyWith(
-        engines: engines,
-        voices: voices,
-        engineId: activeEngineId,
-        clearEngineId: activeEngineId == null,
-        voiceId: activeVoiceId,
-        clearVoiceId: activeVoiceId == null,
-      ),
-    );
-    return true;
   }
 
   Future<void> _speakCurrentUtterance(int epoch) async {
