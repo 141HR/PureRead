@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:path/path.dart' as p;
@@ -278,9 +279,8 @@ class WindowsUpdateInstaller {
         continue;
       }
 
-      final match = RegExp(
-        r'(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)',
-      ).firstMatch(name);
+      final match = RegExp(r'(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)')
+          .firstMatch(name);
       if (match == null) continue;
       final itemVersion = AppVersion.tryParse(match.group(1)!);
       if (itemVersion != null && !itemVersion.isNewerThan(currentVersion)) {
@@ -476,52 +476,47 @@ Future<void> _extractZipSafelySync({
   required String stagingDirPath,
   required String requiredExecutableName,
 }) async {
-  final stagingDir = Directory(stagingDirPath);
-  if (stagingDir.existsSync()) {
-    stagingDir.deleteSync(recursive: true);
-  }
-  stagingDir.createSync(recursive: true);
-
-  final canonicalRoot = p.canonicalize(stagingDir.path);
+  final canonicalRoot = p.canonicalize(stagingDirPath);
   final input = InputFileStream(zipPath);
+  final decoder = ZipDecoder();
   Archive? archive;
-  try {
-    archive = ZipDecoder().decodeStream(
-      input,
-      verify: true,
-      throwOnError: true,
-    );
+  var stagingPrepared = false;
+  var extractionSucceeded = false;
 
-    var entryCount = 0;
+  try {
+    archive = decoder.decodeStream(input, verify: true, throwOnError: true);
+
+    // Pass 1: validate the entire archive directory before creating or writing
+    // anything inside stagingDirPath.
+    if (decoder.directory.fileHeaders.length > _maxEntryCount ||
+        archive.length > _maxEntryCount) {
+      throw FileAccessFailure(
+        message: '更新包条目数超过上限 $_maxEntryCount',
+        filePath: zipPath,
+      );
+    }
+
+    final plannedEntries = <_ValidatedZipEntry>[];
     var totalDeclaredBytes = 0;
     for (final entry in archive) {
-      if (++entryCount > _maxEntryCount) {
-        throw FileAccessFailure(
-          message: '更新包条目数超过上限 $_maxEntryCount',
-          filePath: zipPath,
-        );
-      }
-      if (!entry.isDirectory) {
-        if (entry.size > _maxEntryBytes) {
-          throw FileAccessFailure(
-            message: '更新包内单个文件超过上限：${entry.name}',
-            filePath: entry.name,
-          );
-        }
-        totalDeclaredBytes += entry.size;
-        if (totalDeclaredBytes > _maxTotalBytes) {
-          throw FileAccessFailure(
-            message: '更新包解压总大小超过上限',
-            filePath: zipPath,
-          );
-        }
-      }
-
       if (entry.isSymbolicLink || entry.isHardLink) {
         throw FileAccessFailure(
           message: '更新包禁止包含符号链接或硬链接条目：${entry.name}',
           filePath: entry.name,
         );
+      }
+
+      if (!entry.isDirectory) {
+        if (entry.size < 0 || entry.size > _maxEntryBytes) {
+          throw FileAccessFailure(
+            message: '更新包内单个文件超过上限：${entry.name}',
+            filePath: entry.name,
+          );
+        }
+        if (entry.size > _maxTotalBytes - totalDeclaredBytes) {
+          throw FileAccessFailure(message: '更新包解压总大小超过上限', filePath: zipPath);
+        }
+        totalDeclaredBytes += entry.size;
       }
 
       final segments = WindowsUpdateInstaller.validateArchiveEntrySegments(
@@ -539,6 +534,23 @@ Future<void> _extractZipSafelySync({
         );
       }
 
+      plannedEntries.add(_ValidatedZipEntry(entry: entry, destPath: destPath));
+    }
+
+    // Pass 2: create clean staging directory and extract verified entries
+    // while enforcing actual decompressed byte budgets mid-stream.
+    final stagingDir = Directory(canonicalRoot);
+    if (stagingDir.existsSync()) {
+      stagingDir.deleteSync(recursive: true);
+    }
+    stagingDir.createSync(recursive: true);
+    stagingPrepared = true;
+
+    final totalBudget = _TotalByteBudget(_maxTotalBytes);
+    for (final planned in plannedEntries) {
+      final entry = planned.entry;
+      final destPath = planned.destPath;
+
       if (entry.isDirectory) {
         Directory(destPath).createSync(recursive: true);
         continue;
@@ -546,22 +558,220 @@ Future<void> _extractZipSafelySync({
 
       File(destPath).parent.createSync(recursive: true);
       final output = OutputFileStream(destPath);
+      final boundedOutput = _BoundedOutputStream(
+        delegate: output,
+        maxEntryBytes: _maxEntryBytes,
+        totalBudget: totalBudget,
+        entryName: entry.name,
+        zipPath: zipPath,
+      );
       try {
-        entry.writeContent(output);
+        entry.writeContent(boundedOutput);
       } finally {
-        await output.close();
+        await boundedOutput.close();
       }
     }
+
+    final exeFile = File(p.join(canonicalRoot, requiredExecutableName));
+    if (!exeFile.existsSync() || exeFile.lengthSync() <= 0) {
+      throw FileAccessFailure(
+        message: '更新包缺少有效主程序文件 $requiredExecutableName',
+        filePath: zipPath,
+      );
+    }
+
+    extractionSucceeded = true;
   } finally {
     await archive?.clear();
     await input.close();
+    if (stagingPrepared && !extractionSucceeded) {
+      try {
+        final stagingDir = Directory(canonicalRoot);
+        if (stagingDir.existsSync()) {
+          stagingDir.deleteSync(recursive: true);
+        }
+      } catch (_) {}
+    }
+  }
+}
+
+class _ValidatedZipEntry {
+  const _ValidatedZipEntry({required this.entry, required this.destPath});
+
+  final ArchiveFile entry;
+  final String destPath;
+}
+
+class _TotalByteBudget {
+  _TotalByteBudget(this.maxTotalBytes);
+
+  final int maxTotalBytes;
+  int _written = 0;
+
+  int get remaining => maxTotalBytes - _written;
+
+  void consume(int count) {
+    _written += count;
+  }
+}
+
+class _BoundedOutputStream implements OutputStream {
+  _BoundedOutputStream({
+    required this.delegate,
+    required this.maxEntryBytes,
+    required this.totalBudget,
+    required this.entryName,
+    required this.zipPath,
+  });
+
+  final OutputStream delegate;
+  final int maxEntryBytes;
+  final _TotalByteBudget totalBudget;
+  final String entryName;
+  final String zipPath;
+  int _entryWritten = 0;
+
+  @override
+  ByteOrder get byteOrder => delegate.byteOrder;
+
+  @override
+  set byteOrder(ByteOrder value) => delegate.byteOrder = value;
+
+  @override
+  int get length => delegate.length;
+
+  @override
+  bool get isOpen => delegate.isOpen;
+
+  @override
+  void open() => delegate.open();
+
+  @override
+  Future<void> close() => delegate.close();
+
+  @override
+  void closeSync() => delegate.closeSync();
+
+  @override
+  void clear() => delegate.clear();
+
+  @override
+  void flush() => delegate.flush();
+
+  @override
+  void reserve(int total) {}
+
+  @override
+  void writeByte(int value) {
+    _consume(1);
+    delegate.writeByte(value);
   }
 
-  final exeFile = File(p.join(canonicalRoot, requiredExecutableName));
-  if (!exeFile.existsSync() || exeFile.lengthSync() <= 0) {
-    throw FileAccessFailure(
-      message: '更新包缺少有效主程序文件 $requiredExecutableName',
-      filePath: zipPath,
-    );
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    final count = length ?? bytes.length;
+    _consume(count);
+    delegate.writeBytes(bytes, length: length);
+  }
+
+  @override
+  void writeRange(Uint8List bytes, int start, int end) {
+    final count = end - start;
+    _consume(count);
+    delegate.writeRange(bytes, start, end);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    if (stream is InputDecodeStream) {
+      final held = stream.position;
+      final chunk = Uint8List(16 * 1024);
+      try {
+        while (!stream.isEOS) {
+          final got = stream.readInto(chunk, 0, chunk.length);
+          if (got <= 0) {
+            return;
+          }
+          _consume(got);
+          delegate.writeBytes(chunk, length: got);
+        }
+      } finally {
+        stream.setPosition(held);
+      }
+      return;
+    }
+
+    var left = stream.length;
+    if (left <= 0) {
+      return;
+    }
+    _ensureAvailable(left);
+    final held = stream.position;
+    const maxChunkSize = 1 << 20;
+    final chunk = Uint8List(left < maxChunkSize ? left : maxChunkSize);
+    try {
+      while (left > 0) {
+        final toRead = left < chunk.length ? left : chunk.length;
+        final got = stream.readInto(chunk, 0, toRead);
+        if (got <= 0) {
+          return;
+        }
+        _consume(got);
+        delegate.writeBytes(chunk, length: got);
+        left -= got;
+      }
+    } finally {
+      stream.setPosition(held);
+    }
+  }
+
+  @override
+  void writeUint16(int value) {
+    _consume(2);
+    delegate.writeUint16(value);
+  }
+
+  @override
+  void writeUint32(int value) {
+    _consume(4);
+    delegate.writeUint32(value);
+  }
+
+  @override
+  void writeUint64(int value) {
+    _consume(8);
+    delegate.writeUint64(value);
+  }
+
+  @override
+  void writeBackReference(int distance, int count) {
+    _consume(count);
+    delegate.writeBackReference(distance, count);
+  }
+
+  @override
+  Uint8List subset(int start, [int? end]) => delegate.subset(start, end);
+
+  @override
+  Uint8List getBytes() => delegate.getBytes();
+
+  void _ensureAvailable(int count) {
+    if (count <= 0) return;
+    if (count > maxEntryBytes - _entryWritten) {
+      throw FileAccessFailure(
+        message: '更新包内单个文件超过上限：$entryName',
+        filePath: entryName,
+      );
+    }
+    if (count > totalBudget.remaining) {
+      throw FileAccessFailure(message: '更新包解压总大小超过上限', filePath: zipPath);
+    }
+  }
+
+  void _consume(int count) {
+    if (count <= 0) return;
+    _ensureAvailable(count);
+    _entryWritten += count;
+    totalBudget.consume(count);
   }
 }

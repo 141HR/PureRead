@@ -347,12 +347,17 @@ void main() {
       return outPath;
     }
 
-    test('WindowsUpdateInstaller rejects symlink entries and excessive entry count', () async {
+    test('WindowsUpdateInstaller rejects symlink, traversal, and excessive entry count with zero staging writes', () async {
       final tempDir = await Directory.systemTemp.createTemp(
         'pureread_upd_sec_',
       );
-      addTearDown(() => tempDir.delete(recursive: true));
+      addTearDown(() async {
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
 
+      final stageSymlink = p.join(tempDir.path, 'stage_symlink');
       final symlinkZip = await writeZip(tempDir, 'symlink.zip', <ArchiveFile>[
         ArchiveFile.string('pureread.exe', 'MZ'),
         ArchiveFile.symlink('data/link.txt', '../../secret.txt'),
@@ -360,11 +365,31 @@ void main() {
       await expectLater(
         () => WindowsUpdateInstaller.extractZipSafely(
           zipPath: symlinkZip,
-          stagingDirPath: p.join(tempDir.path, 'stage_symlink'),
+          stagingDirPath: stageSymlink,
         ),
         throwsA(isA<FileAccessFailure>()),
       );
+      expect(Directory(stageSymlink).existsSync(), isFalse);
 
+      final stageTraversal = p.join(tempDir.path, 'stage_traversal');
+      final traversalZip = await writeZip(
+        tempDir,
+        'traversal.zip',
+        <ArchiveFile>[
+          ArchiveFile.string('pureread.exe', 'MZ'),
+          ArchiveFile.string('../evil.exe', 'MZ'),
+        ],
+      );
+      await expectLater(
+        () => WindowsUpdateInstaller.extractZipSafely(
+          zipPath: traversalZip,
+          stagingDirPath: stageTraversal,
+        ),
+        throwsA(isA<FileAccessFailure>()),
+      );
+      expect(Directory(stageTraversal).existsSync(), isFalse);
+
+      final stageMany = p.join(tempDir.path, 'stage_many');
       final manyFiles = List<ArchiveFile>.generate(
         20001,
         (i) => ArchiveFile.string('d/$i', ''),
@@ -373,10 +398,57 @@ void main() {
       await expectLater(
         () => WindowsUpdateInstaller.extractZipSafely(
           zipPath: tooManyZip,
-          stagingDirPath: p.join(tempDir.path, 'stage_many'),
+          stagingDirPath: stageMany,
         ),
         throwsA(isA<FileAccessFailure>()),
       );
+      expect(Directory(stageMany).existsSync(), isFalse);
+    });
+
+    test('WindowsUpdateInstaller rejects oversized declared entry with zero staging writes', () async {
+      final tempDir = await Directory.systemTemp.createTemp(
+        'pureread_upd_size_',
+      );
+      addTearDown(() async {
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      final archive = Archive()
+        ..addFile(ArchiveFile.string('pureread.exe', 'MZ'));
+      final bytes = Uint8List.fromList(ZipEncoder().encode(archive));
+      final view = ByteData.sublistView(bytes);
+      const oversized = 256 * 1024 * 1024 + 1;
+      var patchedLocal = false;
+      var patchedCentral = false;
+      for (var i = 0; i + 28 <= bytes.length; i++) {
+        if (bytes[i] == 0x50 && bytes[i + 1] == 0x4b) {
+          if (bytes[i + 2] == 0x03 && bytes[i + 3] == 0x04 && !patchedLocal) {
+            view.setUint32(i + 22, oversized, Endian.little);
+            patchedLocal = true;
+          } else if (bytes[i + 2] == 0x01 &&
+              bytes[i + 3] == 0x02 &&
+              !patchedCentral) {
+            view.setUint32(i + 24, oversized, Endian.little);
+            patchedCentral = true;
+          }
+        }
+      }
+      expect(patchedLocal && patchedCentral, isTrue);
+
+      final oversizedZip = p.join(tempDir.path, 'oversized.zip');
+      await File(oversizedZip).writeAsBytes(bytes, flush: true);
+      final stageOversized = p.join(tempDir.path, 'stage_oversized');
+
+      await expectLater(
+        () => WindowsUpdateInstaller.extractZipSafely(
+          zipPath: oversizedZip,
+          stagingDirPath: stageOversized,
+        ),
+        throwsA(isA<FileAccessFailure>()),
+      );
+      expect(Directory(stageOversized).existsSync(), isFalse);
     });
 
     test(
