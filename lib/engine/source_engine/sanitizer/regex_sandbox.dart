@@ -135,6 +135,8 @@ class RegexSandbox {
   StreamSubscription<Object?>? _exitSub;
   ReceivePort? _exitPort;
   Future<void>? _starting;
+  Timer? _startupTimer;
+  Completer<void>? _startupCancel;
   final Map<int, _SandboxJob> _jobs = <int, _SandboxJob>{};
   int _nextRequestId = 1;
   bool _spawnFailed = false;
@@ -159,6 +161,7 @@ class RegexSandbox {
 
   /// Starts the worker in the background, ignoring failures.
   void warmUp() {
+    if (_disposed || _spawnFailed || _commands != null) return;
     unawaited(
       ensureStarted().then<void>((_) {}, onError: (Object _) {}),
     );
@@ -199,22 +202,103 @@ class RegexSandbox {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _startupTimer?.cancel();
+    _startupTimer = null;
+    final startupCancel = _startupCancel;
+    _startupCancel = null;
+    if (startupCancel != null && !startupCancel.isCompleted) {
+      startupCancel.complete();
+    }
     _abandon('disposed');
   }
 
   Future<void> _start() async {
+    if (_disposed) {
+      throw StateError('RegexSandbox worker isolate is unavailable');
+    }
+
     final port = ReceivePort();
     final exitPort = ReceivePort();
     final ready = Completer<SendPort>();
+    final aborted = Completer<void>();
+    _startupCancel = aborted;
+
     Isolate? spawned;
     StreamSubscription<Object?>? portSub;
+    var timedOut = false;
+
+    void cancelStartupTimer() {
+      _startupTimer?.cancel();
+      _startupTimer = null;
+    }
+
+    _startupTimer?.cancel();
+    _startupTimer = Timer(spawnTimeout, () {
+      timedOut = true;
+      if (!aborted.isCompleted) {
+        aborted.complete();
+      }
+    });
+
+    Future<T> awaitOrAbort<T>(Future<T> future) {
+      final completer = Completer<T>();
+      unawaited(
+        future.then<void>(
+          (value) {
+            if (!completer.isCompleted) {
+              completer.complete(value);
+            }
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (!completer.isCompleted) {
+              completer.completeError(error, stackTrace);
+            }
+          },
+        ),
+      );
+      unawaited(
+        aborted.future.then<void>((_) {
+          if (!completer.isCompleted) {
+            completer.completeError(
+              timedOut
+                  ? TimeoutException(
+                      'RegexSandbox startup timed out',
+                      spawnTimeout,
+                    )
+                  : StateError('RegexSandbox aborted: disposed'),
+            );
+          }
+        }),
+      );
+      return completer.future;
+    }
+
     try {
-      spawned = await Isolate.spawn(
+      final spawnFuture = Isolate.spawn(
         regexSandboxWorkerMain,
         port.sendPort,
         debugName: 'pureread.content-sanitizer',
         onExit: exitPort.sendPort,
-      ).timeout(spawnTimeout);
+      );
+      unawaited(
+        spawnFuture.then(
+          (isolate) {
+            if (_disposed || timedOut) {
+              isolate.kill(priority: Isolate.immediate);
+            }
+          },
+          onError: (Object _) {},
+        ),
+      );
+
+      final isolate = await awaitOrAbort(spawnFuture);
+      spawned = isolate;
+      if (_disposed || timedOut) {
+        throw timedOut
+            ? TimeoutException('RegexSandbox startup timed out', spawnTimeout)
+            : StateError('RegexSandbox aborted: disposed');
+      }
+
       portSub = port.listen(
         (Object? message) {
           if (!ready.isCompleted) {
@@ -232,8 +316,14 @@ class RegexSandbox {
           );
         },
       );
-      final isolate = spawned;
-      final commands = await ready.future.timeout(spawnTimeout);
+      final commands = await awaitOrAbort(ready.future);
+      if (_disposed || timedOut) {
+        throw timedOut
+            ? TimeoutException('RegexSandbox startup timed out', spawnTimeout)
+            : StateError('RegexSandbox aborted: disposed');
+      }
+
+      cancelStartupTimer();
       _isolate = isolate;
       _commands = commands;
       _port = port;
@@ -241,19 +331,27 @@ class RegexSandbox {
       _exitPort = exitPort;
       _exitSub = exitPort.listen((_) => _onWorkerExit(isolate));
     } catch (error, stackTrace) {
-      _spawnFailed = true;
-      await portSub?.cancel();
+      cancelStartupTimer();
+      if (!_disposed) {
+        _spawnFailed = true;
+        developer.log(
+          'Failed to start the regex sandbox isolate; user regexes will be '
+          'screened and run inline instead',
+          name: 'PureRead.ContentSanitizer',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+      unawaited(portSub?.cancel());
       port.close();
       exitPort.close();
       spawned?.kill(priority: Isolate.immediate);
-      developer.log(
-        'Failed to start the regex sandbox isolate; user regexes will be '
-        'screened and run inline instead',
-        name: 'PureRead.ContentSanitizer',
-        error: error,
-        stackTrace: stackTrace,
-      );
       rethrow;
+    } finally {
+      cancelStartupTimer();
+      if (identical(_startupCancel, aborted)) {
+        _startupCancel = null;
+      }
     }
   }
 

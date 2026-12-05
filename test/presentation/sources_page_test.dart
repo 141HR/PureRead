@@ -307,9 +307,13 @@ void main() {
         overrides: [
           sourceRepositoryProvider.overrideWithValue(sourceRepo),
           bookRepositoryProvider.overrideWithValue(bookRepo),
-          contentSanitizerProvider.overrideWithValue(
-            ContentSanitizerImpl(sourceRepository: sourceRepo),
-          ),
+          contentSanitizerProvider.overrideWith((ref) {
+            final sanitizer = ContentSanitizerImpl(
+              sourceRepository: sourceRepo,
+            );
+            ref.onDispose(sanitizer.dispose);
+            return sanitizer;
+          }),
           bookProviderFactoryProvider.overrideWithValue(
             _SourcesPageFactoryGateway(now),
           ),
