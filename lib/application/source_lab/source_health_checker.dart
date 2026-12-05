@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:developer' as developer;
 import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -223,9 +224,16 @@ class SourceHealthChecker {
       if (!force && pendingPersist.length < batchLimit) return;
       final batch = List<BookSource>.unmodifiable(pendingPersist);
       pendingPersist.clear();
-      persistChain = persistChain.then(
-        (_) => sourceRepository.saveSources(batch),
-      );
+      persistChain = persistChain
+          .then((_) => sourceRepository.saveSources(batch))
+          .catchError((Object error, StackTrace stackTrace) {
+            developer.log(
+              'Batch source health persistence failed (${batch.length} sources)',
+              name: 'source_health_checker',
+              error: error,
+              stackTrace: stackTrace,
+            );
+          });
     }
 
     Future<void> worker() async {

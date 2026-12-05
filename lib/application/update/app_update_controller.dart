@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -24,6 +25,7 @@ final appUpdateControllerProvider =
 /// SHA-256 verification, and Android/Windows native update installation.
 class AppUpdateController extends Notifier<AppUpdateState> {
   bool _disposed = false;
+  bool _isTransferInFlight = false;
   Completer<void>? _initCompleter;
   CancellationToken? _activeCancelToken;
   DateTime? _lastProgressUiEmit;
@@ -34,6 +36,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   @override
   AppUpdateState build() {
     _disposed = false;
+    _isTransferInFlight = false;
     final initCompleter = Completer<void>();
     _initCompleter = initCompleter;
     ref.onDispose(() {
@@ -155,302 +158,331 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   /// Checks for a newer stable release. When [silent] is true, network errors
   /// and skipped tags do not surface disruptive error banners or dialogs.
   Future<AppUpdateCheckResult?> checkForUpdates({bool silent = false}) async {
-    await ensureInitialized();
-    if (!_isAlive || state.isBusy) return null;
-
-    final repo = ref.read(appUpdateRepositoryProvider);
-    final bridge = ref.read(appUpdatePlatformBridgeProvider);
-    final resolveUpdatesDir = ref.read(updatesCacheDirProvider);
-
-    AppRuntimeInfo runtimeInfo = state.runtimeInfo;
+    if (!_isAlive || _isTransferInFlight || state.isBusy) return null;
+    _isTransferInFlight = true;
     try {
-      runtimeInfo = await bridge.getRuntimeInfo();
-    } catch (_) {}
-    if (!_isAlive) return null;
+      await ensureInitialized();
+      if (!_isAlive || state.isBusy) return null;
 
-    final cancelToken = CancellationToken();
-    _activeCancelToken = cancelToken;
+      final repo = ref.read(appUpdateRepositoryProvider);
+      final bridge = ref.read(appUpdatePlatformBridgeProvider);
+      final resolveUpdatesDir = ref.read(updatesCacheDirProvider);
 
-    state = state.copyWith(
-      runtimeInfo: runtimeInfo,
-      phase: silent ? state.phase : AppUpdatePhase.checking,
-      clearError: true,
-      clearStatus: !silent,
-    );
+      final cancelToken = CancellationToken();
+      _activeCancelToken = cancelToken;
 
-    try {
-      final release = await repo.fetchLatestRelease(
-        mirrorSettings: state.mirrorSettings,
-        cancelToken: cancelToken,
-      );
-      if (!_isAlive) return null;
-
-      final matchedAsset = selectMatchingUpdateAsset(release, runtimeInfo);
-      String? expectedSha256 = matchedAsset?.sha256;
-      if (matchedAsset != null &&
-          !isValidSha256Hex(expectedSha256) &&
-          release.checksumAsset != null) {
+      try {
+        AppRuntimeInfo runtimeInfo = state.runtimeInfo;
         try {
-          final sums = await repo.fetchSha256Checksums(
-            release.checksumAsset!,
-            mirrorSettings: state.mirrorSettings,
-            downloadProxies: release.downloadProxies,
-            cancelToken: cancelToken,
-          );
-          expectedSha256 =
-              sums[matchedAsset.name] ?? sums[matchedAsset.name.toLowerCase()];
-        } catch (_) {
-          // Handled as missing SHA-256 at download time (fail-closed).
+          runtimeInfo = await bridge.getRuntimeInfo();
+        } catch (_) {}
+        if (!_isAlive || cancelToken.isCancelled) {
+          if (_isAlive && !silent && cancelToken.isCancelled) {
+            state = state.copyWith(phase: AppUpdatePhase.idle, clearError: true);
+          }
+          return null;
         }
-      }
-      if (!_isAlive) return null;
 
-      final hasUpdate = release.version.isNewerThan(runtimeInfo.version);
-      final now = DateTime.now().toUtc();
-      final checkResult = AppUpdateCheckResult(
-        currentVersion: runtimeInfo.version,
-        latestRelease: release,
-        matchedAsset: matchedAsset,
-        expectedSha256: expectedSha256,
-        hasUpdate: hasUpdate,
-        checkedAt: now,
-      );
-
-      if (!hasUpdate) {
         state = state.copyWith(
-          phase: silent ? AppUpdatePhase.idle : AppUpdatePhase.upToDate,
+          runtimeInfo: runtimeInfo,
+          phase: silent ? state.phase : AppUpdatePhase.checking,
+          clearError: true,
+          clearStatus: !silent,
+        );
+
+        final release = await repo.fetchLatestRelease(
+          mirrorSettings: state.mirrorSettings,
+          cancelToken: cancelToken,
+        );
+        if (!_isAlive || cancelToken.isCancelled) return null;
+
+        final matchedAsset = selectMatchingUpdateAsset(release, runtimeInfo);
+        String? expectedSha256 = matchedAsset?.sha256;
+        if (matchedAsset != null &&
+            !isValidSha256Hex(expectedSha256) &&
+            release.checksumAsset != null) {
+          try {
+            final sums = await repo.fetchSha256Checksums(
+              release.checksumAsset!,
+              mirrorSettings: state.mirrorSettings,
+              downloadProxies: release.downloadProxies,
+              cancelToken: cancelToken,
+            );
+            expectedSha256 =
+                sums[matchedAsset.name] ??
+                sums[matchedAsset.name.toLowerCase()];
+          } on CancelledFailure {
+            rethrow;
+          } catch (_) {
+            // Handled as missing SHA-256 at download time (fail-closed).
+          }
+        }
+        if (!_isAlive || cancelToken.isCancelled) return null;
+
+        final hasUpdate = release.version.isNewerThan(runtimeInfo.version);
+        final now = DateTime.now().toUtc();
+        final checkResult = AppUpdateCheckResult(
+          currentVersion: runtimeInfo.version,
+          latestRelease: release,
+          matchedAsset: matchedAsset,
+          expectedSha256: expectedSha256,
+          hasUpdate: hasUpdate,
+          checkedAt: now,
+        );
+
+        if (!hasUpdate) {
+          state = state.copyWith(
+            phase: silent ? AppUpdatePhase.idle : AppUpdatePhase.upToDate,
+            release: release,
+            clearMatchedAsset: true,
+            clearExpectedSha256: true,
+            clearVerifiedSha256: true,
+            clearDownloadedFilePath: true,
+            clearActiveDownloadSourceLabel: true,
+            lastCheckedAt: now,
+            hasUnhandledPrompt: false,
+            statusMessage: silent
+                ? null
+                : '当前已是最新版本 (${runtimeInfo.version.displayTag})',
+            clearStatus: silent,
+          );
+          return checkResult;
+        }
+
+        // Check if an already-downloaded file on disk passes SHA-256 check.
+        String? cachedFilePath;
+        String? cachedSourceLabel;
+        if (matchedAsset != null && isValidSha256Hex(expectedSha256)) {
+          try {
+            final updatesDir = await resolveUpdatesDir();
+            final candidatePath = _buildTargetFilePath(
+              updatesDir: updatesDir,
+              tagName: release.tagName,
+              assetName: matchedAsset.name,
+            );
+            final candidateFile = File(candidatePath);
+            if (candidateFile.existsSync()) {
+              final actual = (await computeFileSha256Hex(
+                candidatePath,
+              )).toLowerCase();
+              if (actual == expectedSha256!.trim().toLowerCase()) {
+                cachedFilePath = candidatePath;
+                cachedSourceLabel = '本地已校验缓存';
+              } else {
+                candidateFile.deleteSync();
+              }
+            }
+          } catch (_) {}
+        }
+        if (!_isAlive || cancelToken.isCancelled) return null;
+
+        final isSkippedBySilent = silent && state.skippedTag == release.tagName;
+        final nextPhase = cachedFilePath != null
+            ? AppUpdatePhase.readyToInstall
+            : AppUpdatePhase.available;
+
+        state = state.copyWith(
+          phase: nextPhase,
           release: release,
-          clearMatchedAsset: true,
-          clearExpectedSha256: true,
-          clearVerifiedSha256: true,
-          clearDownloadedFilePath: true,
-          clearActiveDownloadSourceLabel: true,
+          matchedAsset: matchedAsset,
+          clearMatchedAsset: matchedAsset == null,
+          expectedSha256: expectedSha256,
+          clearExpectedSha256: expectedSha256 == null,
+          verifiedSha256: cachedFilePath != null
+              ? expectedSha256?.toLowerCase()
+              : null,
+          clearVerifiedSha256: cachedFilePath == null,
+          downloadedFilePath: cachedFilePath,
+          clearDownloadedFilePath: cachedFilePath == null,
+          activeDownloadSourceLabel: cachedSourceLabel,
+          clearActiveDownloadSourceLabel: cachedSourceLabel == null,
+          receivedBytes: 0,
+          totalBytes: matchedAsset?.sizeBytes ?? 0,
           lastCheckedAt: now,
-          hasUnhandledPrompt: false,
-          statusMessage: silent
+          hasUnhandledPrompt: !isSkippedBySilent,
+          statusMessage: isSkippedBySilent
               ? null
-              : '当前已是最新版本 (${runtimeInfo.version.displayTag})',
-          clearStatus: silent,
+              : '发现新版本 ${release.version.displayTag}（来自 ${release.manifestSourceLabel}）',
+          clearStatus: isSkippedBySilent,
+          clearError: true,
         );
         return checkResult;
-      }
-
-      // Check if an already-downloaded file on disk passes SHA-256 check.
-      String? cachedFilePath;
-      String? cachedSourceLabel;
-      if (matchedAsset != null && isValidSha256Hex(expectedSha256)) {
-        try {
-          final updatesDir = await resolveUpdatesDir();
-          final candidatePath = _buildTargetFilePath(
-            updatesDir: updatesDir,
-            tagName: release.tagName,
-            assetName: matchedAsset.name,
-          );
-          final candidateFile = File(candidatePath);
-          if (candidateFile.existsSync()) {
-            final actual = (await computeFileSha256Hex(
-              candidatePath,
-            )).toLowerCase();
-            if (actual == expectedSha256!.trim().toLowerCase()) {
-              cachedFilePath = candidatePath;
-              cachedSourceLabel = '本地已校验缓存';
-            } else {
-              candidateFile.deleteSync();
-            }
-          }
-        } catch (_) {}
-      }
-      if (!_isAlive) return null;
-
-      final isSkippedBySilent = silent && state.skippedTag == release.tagName;
-      final nextPhase = cachedFilePath != null
-          ? AppUpdatePhase.readyToInstall
-          : AppUpdatePhase.available;
-
-      state = state.copyWith(
-        phase: nextPhase,
-        release: release,
-        matchedAsset: matchedAsset,
-        clearMatchedAsset: matchedAsset == null,
-        expectedSha256: expectedSha256,
-        clearExpectedSha256: expectedSha256 == null,
-        verifiedSha256: cachedFilePath != null
-            ? expectedSha256?.toLowerCase()
-            : null,
-        clearVerifiedSha256: cachedFilePath == null,
-        downloadedFilePath: cachedFilePath,
-        clearDownloadedFilePath: cachedFilePath == null,
-        activeDownloadSourceLabel: cachedSourceLabel,
-        clearActiveDownloadSourceLabel: cachedSourceLabel == null,
-        receivedBytes: 0,
-        totalBytes: matchedAsset?.sizeBytes ?? 0,
-        lastCheckedAt: now,
-        hasUnhandledPrompt: !isSkippedBySilent,
-        statusMessage: isSkippedBySilent
-            ? null
-            : '发现新版本 ${release.version.displayTag}（来自 ${release.manifestSourceLabel}）',
-        clearStatus: isSkippedBySilent,
-        clearError: true,
-      );
-      return checkResult;
-    } on CancelledFailure {
-      if (!_isAlive) return null;
-      state = state.copyWith(phase: AppUpdatePhase.idle, clearError: true);
-      return null;
-    } catch (error) {
-      if (!_isAlive) return null;
-      if (silent) {
+      } on CancelledFailure {
+        if (!_isAlive) return null;
+        if (!silent) {
+          state = state.copyWith(phase: AppUpdatePhase.idle, clearError: true);
+        }
         return null;
+      } catch (error) {
+        if (!_isAlive) return null;
+        if (silent) {
+          return null;
+        }
+        state = state.copyWith(
+          phase: AppUpdatePhase.error,
+          errorMessage: _formatError(error),
+          clearStatus: true,
+        );
+        return null;
+      } finally {
+        cancelToken.dispose();
+        if (identical(_activeCancelToken, cancelToken)) {
+          _activeCancelToken = null;
+        }
       }
-      state = state.copyWith(
-        phase: AppUpdatePhase.error,
-        errorMessage: _formatError(error),
-        clearStatus: true,
-      );
-      return null;
     } finally {
-      cancelToken.dispose();
-      if (identical(_activeCancelToken, cancelToken)) {
-        _activeCancelToken = null;
-      }
+      _isTransferInFlight = false;
     }
   }
 
   /// Downloads and SHA-256 verifies the matched asset for the active release.
   Future<bool> downloadUpdate() async {
-    await ensureInitialized();
-    final release = state.release;
-    final asset = state.matchedAsset;
-    if (!_isAlive || state.isBusy || release == null || asset == null) {
-      return false;
-    }
-
-    var expectedSha256 = state.expectedSha256;
-    if (!isValidSha256Hex(expectedSha256) && release.checksumAsset != null) {
-      try {
-        final sums = await ref
-            .read(appUpdateRepositoryProvider)
-            .fetchSha256Checksums(
-              release.checksumAsset!,
-              mirrorSettings: state.mirrorSettings,
-              downloadProxies: release.downloadProxies,
-            );
-        expectedSha256 = sums[asset.name] ?? sums[asset.name.toLowerCase()];
-      } catch (_) {}
-      if (!_isAlive) return false;
-    }
-
-    if (!isValidSha256Hex(expectedSha256)) {
-      state = state.copyWith(
-        phase: AppUpdatePhase.error,
-        errorMessage: '该版本缺少有效 SHA-256 校验摘要，为保障安全已禁止应用内下载，请前往 Release 页面手动核验下载。',
-        clearStatus: true,
-      );
-      return false;
-    }
-
-    final resolveUpdatesDir = ref.read(updatesCacheDirProvider);
-    final repo = ref.read(appUpdateRepositoryProvider);
-    final updatesDir = await resolveUpdatesDir();
-    if (!_isAlive) return false;
-
-    final targetPath = _buildTargetFilePath(
-      updatesDir: updatesDir,
-      tagName: release.tagName,
-      assetName: asset.name,
-    );
-
-    final cancelToken = CancellationToken();
-    _activeCancelToken = cancelToken;
-    _lastProgressUiEmit = null;
-    _lastProgressPercent = -1;
-
-    state = state.copyWith(
-      phase: AppUpdatePhase.downloading,
-      expectedSha256: expectedSha256!.toLowerCase(),
-      clearVerifiedSha256: true,
-      clearDownloadedFilePath: true,
-      receivedBytes: 0,
-      totalBytes: asset.sizeBytes,
-      clearError: true,
-      statusMessage: '正在准备下载 ${asset.name}...',
-    );
-
+    if (!_isAlive || _isTransferInFlight || state.isBusy) return false;
+    _isTransferInFlight = true;
     try {
-      final result = await repo.downloadAndVerifyAsset(
-        asset: asset,
-        targetFilePath: targetPath,
-        expectedSha256: expectedSha256,
-        mirrorSettings: state.mirrorSettings,
-        downloadProxies: release.downloadProxies,
-        cancelToken: cancelToken,
-        onProgress: (progress) {
-          if (!_isAlive || cancelToken.isCancelled) return;
-          final now = DateTime.now();
-          final total = progress.totalBytes > 0
-              ? progress.totalBytes
-              : asset.sizeBytes;
-          final pct = total > 0
-              ? ((progress.receivedBytes * 100) ~/ total).clamp(0, 100)
-              : -1;
-          final elapsedOk =
-              _lastProgressUiEmit == null ||
-              now.difference(_lastProgressUiEmit!).inMilliseconds >= 80;
-          final isComplete = total > 0 && progress.receivedBytes >= total;
-          if (!elapsedOk && !isComplete && pct == _lastProgressPercent) {
-            return;
-          }
-          _lastProgressUiEmit = now;
-          _lastProgressPercent = pct;
-          state = state.copyWith(
-            phase: isComplete
-                ? AppUpdatePhase.verifying
-                : AppUpdatePhase.downloading,
-            receivedBytes: progress.receivedBytes,
-            totalBytes: total,
-            activeDownloadSourceLabel: progress.sourceLabel,
-            statusMessage: isComplete
-                ? '下载完成，正在验证 SHA-256 完整性...'
-                : '正从 ${progress.sourceLabel} 下载...',
-          );
-        },
-      );
-      if (!_isAlive) return false;
-
-      state = state.copyWith(
-        phase: AppUpdatePhase.readyToInstall,
-        downloadedFilePath: result.filePath,
-        verifiedSha256: result.verifiedSha256,
-        activeDownloadSourceLabel: result.sourceLabel,
-        receivedBytes: asset.sizeBytes > 0 ? asset.sizeBytes : state.totalBytes,
-        statusMessage: '已通过 ${result.sourceLabel} 下载并完成 SHA-256 安全校验',
-        clearError: true,
-      );
-      return true;
-    } on CancelledFailure {
-      if (!_isAlive) return false;
-      state = state.copyWith(
-        phase: AppUpdatePhase.available,
-        receivedBytes: 0,
-        clearError: true,
-        statusMessage: '已取消下载',
-      );
-      return false;
-    } catch (error) {
-      if (!_isAlive) return false;
-      state = state.copyWith(
-        phase: AppUpdatePhase.error,
-        clearDownloadedFilePath: true,
-        clearVerifiedSha256: true,
-        errorMessage: _formatError(error),
-        clearStatus: true,
-      );
-      return false;
-    } finally {
-      cancelToken.dispose();
-      if (identical(_activeCancelToken, cancelToken)) {
-        _activeCancelToken = null;
+      await ensureInitialized();
+      final release = state.release;
+      final asset = state.matchedAsset;
+      if (!_isAlive || state.isBusy || release == null || asset == null) {
+        return false;
       }
+
+      final cancelToken = CancellationToken();
+      _activeCancelToken = cancelToken;
+      _lastProgressUiEmit = null;
+      _lastProgressPercent = -1;
+
+      try {
+        var expectedSha256 = state.expectedSha256;
+        if (!isValidSha256Hex(expectedSha256) &&
+            release.checksumAsset != null) {
+          try {
+            final sums = await ref
+                .read(appUpdateRepositoryProvider)
+                .fetchSha256Checksums(
+                  release.checksumAsset!,
+                  mirrorSettings: state.mirrorSettings,
+                  downloadProxies: release.downloadProxies,
+                  cancelToken: cancelToken,
+                );
+            expectedSha256 = sums[asset.name] ?? sums[asset.name.toLowerCase()];
+          } on CancelledFailure {
+            rethrow;
+          } catch (_) {}
+          if (!_isAlive || cancelToken.isCancelled) return false;
+        }
+
+        if (!isValidSha256Hex(expectedSha256)) {
+          state = state.copyWith(
+            phase: AppUpdatePhase.error,
+            errorMessage:
+                '该版本缺少有效 SHA-256 校验摘要，为保障安全已禁止应用内下载，请前往 Release 页面手动核验下载。',
+            clearStatus: true,
+          );
+          return false;
+        }
+
+        final resolveUpdatesDir = ref.read(updatesCacheDirProvider);
+        final repo = ref.read(appUpdateRepositoryProvider);
+        final updatesDir = await resolveUpdatesDir();
+        if (!_isAlive || cancelToken.isCancelled) return false;
+
+        final targetPath = _buildTargetFilePath(
+          updatesDir: updatesDir,
+          tagName: release.tagName,
+          assetName: asset.name,
+        );
+
+        state = state.copyWith(
+          phase: AppUpdatePhase.downloading,
+          expectedSha256: expectedSha256!.toLowerCase(),
+          clearVerifiedSha256: true,
+          clearDownloadedFilePath: true,
+          receivedBytes: 0,
+          totalBytes: asset.sizeBytes,
+          clearError: true,
+          statusMessage: '正在准备下载 ${asset.name}...',
+        );
+
+        final result = await repo.downloadAndVerifyAsset(
+          asset: asset,
+          targetFilePath: targetPath,
+          expectedSha256: expectedSha256,
+          mirrorSettings: state.mirrorSettings,
+          downloadProxies: release.downloadProxies,
+          cancelToken: cancelToken,
+          onProgress: (progress) {
+            if (!_isAlive || cancelToken.isCancelled) return;
+            final now = DateTime.now();
+            final total = progress.totalBytes > 0
+                ? progress.totalBytes
+                : asset.sizeBytes;
+            final pct = total > 0
+                ? ((progress.receivedBytes * 100) ~/ total).clamp(0, 100)
+                : -1;
+            final elapsedOk =
+                _lastProgressUiEmit == null ||
+                now.difference(_lastProgressUiEmit!).inMilliseconds >= 80;
+            final isComplete = total > 0 && progress.receivedBytes >= total;
+            if (!elapsedOk && !isComplete && pct == _lastProgressPercent) {
+              return;
+            }
+            _lastProgressUiEmit = now;
+            _lastProgressPercent = pct;
+            state = state.copyWith(
+              phase: isComplete
+                  ? AppUpdatePhase.verifying
+                  : AppUpdatePhase.downloading,
+              receivedBytes: progress.receivedBytes,
+              totalBytes: total,
+              activeDownloadSourceLabel: progress.sourceLabel,
+              statusMessage: isComplete
+                  ? '下载完成，正在验证 SHA-256 完整性...'
+                  : '正从 ${progress.sourceLabel} 下载...',
+            );
+          },
+        );
+        if (!_isAlive || cancelToken.isCancelled) return false;
+
+        state = state.copyWith(
+          phase: AppUpdatePhase.readyToInstall,
+          downloadedFilePath: result.filePath,
+          verifiedSha256: result.verifiedSha256,
+          activeDownloadSourceLabel: result.sourceLabel,
+          receivedBytes: asset.sizeBytes > 0
+              ? asset.sizeBytes
+              : state.totalBytes,
+          statusMessage: '已通过 ${result.sourceLabel} 下载并完成 SHA-256 安全校验',
+          clearError: true,
+        );
+        return true;
+      } on CancelledFailure {
+        if (!_isAlive) return false;
+        state = state.copyWith(
+          phase: AppUpdatePhase.available,
+          receivedBytes: 0,
+          clearError: true,
+          statusMessage: '已取消下载',
+        );
+        return false;
+      } catch (error) {
+        if (!_isAlive) return false;
+        state = state.copyWith(
+          phase: AppUpdatePhase.error,
+          clearDownloadedFilePath: true,
+          clearVerifiedSha256: true,
+          errorMessage: _formatError(error),
+          clearStatus: true,
+        );
+        return false;
+      } finally {
+        cancelToken.dispose();
+        if (identical(_activeCancelToken, cancelToken)) {
+          _activeCancelToken = null;
+        }
+      }
+    } finally {
+      _isTransferInFlight = false;
     }
   }
 
@@ -644,15 +676,10 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   Future<void> setAutoCheckOnLaunch(bool enabled) async {
     await ensureInitialized();
     if (!_isAlive) return;
-    await ref
-        .read(themeRepositoryProvider)
-        .saveSetting(
-          AppSetting(
-            key: kUpdateAutoCheckSettingKey,
-            value: enabled ? 'true' : 'false',
-            updatedAt: DateTime.now().toUtc(),
-          ),
-        );
+    await _saveSettingSafely(
+      kUpdateAutoCheckSettingKey,
+      enabled ? 'true' : 'false',
+    );
     if (!_isAlive) return;
     state = state.copyWith(autoCheckOnLaunch: enabled);
   }
@@ -661,15 +688,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   Future<void> setMirrorMode(UpdateMirrorMode mode) async {
     await ensureInitialized();
     if (!_isAlive) return;
-    await ref
-        .read(themeRepositoryProvider)
-        .saveSetting(
-          AppSetting(
-            key: kUpdateMirrorModeSettingKey,
-            value: mode.wireValue,
-            updatedAt: DateTime.now().toUtc(),
-          ),
-        );
+    await _saveSettingSafely(kUpdateMirrorModeSettingKey, mode.wireValue);
     if (!_isAlive) return;
     state = state.copyWith(
       mirrorSettings: state.mirrorSettings.copyWith(mode: mode),
@@ -688,15 +707,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
       if (normalized == null) {
         return '请输入有效的 https:// 加速代理前缀或 latest.json 清单地址';
       }
-      await ref
-          .read(themeRepositoryProvider)
-          .saveSetting(
-            AppSetting(
-              key: kUpdateCustomMirrorUrlSettingKey,
-              value: normalized,
-              updatedAt: DateTime.now().toUtc(),
-            ),
-          );
+      await _saveSettingSafely(kUpdateCustomMirrorUrlSettingKey, normalized);
       if (!_isAlive) return null;
       state = state.copyWith(
         mirrorSettings: state.mirrorSettings.copyWith(
@@ -708,15 +719,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
       return null;
     }
 
-    await ref
-        .read(themeRepositoryProvider)
-        .saveSetting(
-          AppSetting(
-            key: kUpdateCustomMirrorUrlSettingKey,
-            value: '',
-            updatedAt: DateTime.now().toUtc(),
-          ),
-        );
+    await _saveSettingSafely(kUpdateCustomMirrorUrlSettingKey, '');
     if (!_isAlive) return null;
     state = state.copyWith(
       mirrorSettings: state.mirrorSettings.copyWith(customMirrorUrl: ''),
@@ -731,15 +734,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
     await ensureInitialized();
     final release = state.release;
     if (!_isAlive || release == null) return;
-    await ref
-        .read(themeRepositoryProvider)
-        .saveSetting(
-          AppSetting(
-            key: kUpdateSkippedTagSettingKey,
-            value: release.tagName,
-            updatedAt: DateTime.now().toUtc(),
-          ),
-        );
+    await _saveSettingSafely(kUpdateSkippedTagSettingKey, release.tagName);
     if (!_isAlive) return;
     state = state.copyWith(
       skippedTag: release.tagName,
@@ -747,6 +742,27 @@ class AppUpdateController extends Notifier<AppUpdateState> {
       statusMessage: '已忽略版本 ${release.version.displayTag}',
       clearError: true,
     );
+  }
+
+  Future<void> _saveSettingSafely(String key, String value) async {
+    try {
+      await ref
+          .read(themeRepositoryProvider)
+          .saveSetting(
+            AppSetting(
+              key: key,
+              value: value,
+              updatedAt: DateTime.now().toUtc(),
+            ),
+          );
+    } catch (error, stackTrace) {
+      developer.log(
+        'Failed to persist update setting "$key"',
+        name: 'app_update',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
   }
 
   void dismissUnhandledPrompt() {
