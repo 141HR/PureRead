@@ -467,6 +467,10 @@ try {
   }
 }
 
+const int _maxEntryCount = 20000;
+const int _maxEntryBytes = 256 * 1024 * 1024;
+const int _maxTotalBytes = 1024 * 1024 * 1024;
+
 Future<void> _extractZipSafelySync({
   required String zipPath,
   required String stagingDirPath,
@@ -488,7 +492,31 @@ Future<void> _extractZipSafelySync({
       throwOnError: true,
     );
 
+    var entryCount = 0;
+    var totalDeclaredBytes = 0;
     for (final entry in archive) {
+      if (++entryCount > _maxEntryCount) {
+        throw FileAccessFailure(
+          message: '更新包条目数超过上限 $_maxEntryCount',
+          filePath: zipPath,
+        );
+      }
+      if (!entry.isDirectory) {
+        if (entry.size > _maxEntryBytes) {
+          throw FileAccessFailure(
+            message: '更新包内单个文件超过上限：${entry.name}',
+            filePath: entry.name,
+          );
+        }
+        totalDeclaredBytes += entry.size;
+        if (totalDeclaredBytes > _maxTotalBytes) {
+          throw FileAccessFailure(
+            message: '更新包解压总大小超过上限',
+            filePath: zipPath,
+          );
+        }
+      }
+
       if (entry.isSymbolicLink || entry.isHardLink) {
         throw FileAccessFailure(
           message: '更新包禁止包含符号链接或硬链接条目：${entry.name}',

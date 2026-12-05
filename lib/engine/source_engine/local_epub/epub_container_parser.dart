@@ -15,6 +15,10 @@ import 'epub_models.dart';
 import 'epub_path_utils.dart';
 import 'epub_xhtml_extractor.dart';
 
+/// Hard limits guarding against decompression bombs and pathological archives.
+const int _kMaxArchiveEntries = 20000;
+const int _kMaxEntryBytes = 128 * 1024 * 1024;
+
 /// Pure-Dart, `Isolate.run`-safe EPUB 2/3 ZIP container & package parser.
 ///
 /// Parses `META-INF/container.xml` with `.opf` scan fallback, OPF `<metadata>`,
@@ -1490,6 +1494,14 @@ class EpubContainerParser {
   }
 
   static Uint8List _readEntryBytes(_IndexedArchiveEntry entry) {
+    if (entry.file.size > _kMaxEntryBytes) {
+      throw SourceParseFailure(
+        message: 'EPUB entry exceeds the decompression limit: '
+            '${entry.normalizedPath}',
+        step: 'content',
+        rule: entry.normalizedPath,
+      );
+    }
     try {
       final bytes = entry.file.readBytes();
       if (bytes == null) {
@@ -1522,6 +1534,9 @@ class EpubContainerParser {
   }
 
   static Uint8List? _readEntryBytesSafe(_IndexedArchiveEntry entry) {
+    if (entry.file.size > _kMaxEntryBytes) {
+      return null;
+    }
     try {
       return entry.file.readBytes();
     } catch (_) {
@@ -1550,6 +1565,12 @@ class _ArchiveIndex {
 
     for (final file in archive.files) {
       if (!file.isFile) continue;
+      if (entries.length >= _kMaxArchiveEntries) {
+        throw const SourceParseFailure(
+          message: 'EPUB archive exceeds the $_kMaxArchiveEntries entry limit',
+          step: 'detail',
+        );
+      }
       final normalized = EpubPathUtils.normalizeArchivePath(file.name);
       if (normalized.isEmpty) continue;
       if (normalized.startsWith('__MACOSX/') || normalized == '__MACOSX') {

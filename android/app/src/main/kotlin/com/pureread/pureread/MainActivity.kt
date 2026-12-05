@@ -41,6 +41,8 @@ class MainActivity : FlutterActivity() {
     private var preImmersiveSystemUiVisibility: Int? = null
     private var ttsChannelHandler: TtsChannelHandler? = null
     private var appUpdateChannelHandler: AppUpdateChannelHandler? = null
+    private var platformChannel: MethodChannel? = null
+    private var volumeEventChannel: EventChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -56,29 +58,35 @@ class MainActivity : FlutterActivity() {
             flutterEngine.dartExecutor.binaryMessenger,
         )
 
-        MethodChannel(
+        platformChannel?.setMethodCallHandler(null)
+        platformChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             PLATFORM_CHANNEL,
-        ).setMethodCallHandler { call, result ->
-            handleMethodCall(call, result)
+        ).apply {
+            setMethodCallHandler { call, result ->
+                handleMethodCall(call, result)
+            }
         }
 
-        EventChannel(
+        volumeEventChannel?.setStreamHandler(null)
+        volumeEventChannel = EventChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             VOLUME_EVENT_CHANNEL,
-        ).setStreamHandler(
-            object : EventChannel.StreamHandler {
-                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                    volumeKeySink = events
-                }
+        ).apply {
+            setStreamHandler(
+                object : EventChannel.StreamHandler {
+                    override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                        volumeKeySink = events
+                    }
 
-                override fun onCancel(arguments: Any?) {
-                    volumeKeySink = null
-                    volumeKeyPagingEnabled = false
-                    restoreVolumeKeyPagingOnResume = false
-                }
-            },
-        )
+                    override fun onCancel(arguments: Any?) {
+                        volumeKeySink = null
+                        volumeKeyPagingEnabled = false
+                        restoreVolumeKeyPagingOnResume = false
+                    }
+                },
+            )
+        }
     }
 
     override fun onResume() {
@@ -282,8 +290,12 @@ class MainActivity : FlutterActivity() {
             } else {
                 ""
             }
-            if (allowedExtensions.isNotEmpty() && ext.isNotEmpty() && !allowedExtensions.contains(ext)) {
-                return@forEachIndexed
+            if (allowedExtensions.isNotEmpty()) {
+                if (ext.isEmpty()) {
+                    if (allowedExtensions.size != 1) return@forEachIndexed
+                } else if (!allowedExtensions.contains(ext)) {
+                    return@forEachIndexed
+                }
             }
 
             val finalName = if (ext.isEmpty() && allowedExtensions.size == 1) {
@@ -440,6 +452,10 @@ class MainActivity : FlutterActivity() {
         ttsChannelHandler = null
         appUpdateChannelHandler?.dispose()
         appUpdateChannelHandler = null
+        platformChannel?.setMethodCallHandler(null)
+        platformChannel = null
+        volumeEventChannel?.setStreamHandler(null)
+        volumeEventChannel = null
         ioExecutor.shutdownNow()
         super.onDestroy()
     }

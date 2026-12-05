@@ -65,6 +65,15 @@ abstract interface class ChapterCacheGateway {
   Future<void> clearAllCache();
 }
 
+/// Gateway removing app-managed local book files (`imports/`) and cover
+/// images (`covers/`) that are no longer referenced after book deletion.
+abstract interface class BookFileStorageGateway {
+  Future<void> cleanupDeletedBookFiles({
+    required List<Book> deletedBooks,
+    required Set<String> referencedPaths,
+  });
+}
+
 final bookProviderFactoryProvider = Provider<BookProviderFactoryGateway>(
   (ref) => const _StubBookProviderFactoryGateway(),
 );
@@ -76,6 +85,20 @@ final sourceImportExportGatewayProvider = Provider<SourceImportExportGateway>(
 final chapterCacheGatewayProvider = Provider<ChapterCacheGateway>(
   (ref) => _InMemoryChapterCacheGateway(),
 );
+
+final bookFileStorageGatewayProvider = Provider<BookFileStorageGateway>(
+  (ref) => const _NoopBookFileStorageGateway(),
+);
+
+class _NoopBookFileStorageGateway implements BookFileStorageGateway {
+  const _NoopBookFileStorageGateway();
+
+  @override
+  Future<void> cleanupDeletedBookFiles({
+    required List<Book> deletedBooks,
+    required Set<String> referencedPaths,
+  }) async {}
+}
 
 final chapterPreloadSchedulerProvider = Provider<ChapterPreloadScheduler>((
   ref,

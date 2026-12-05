@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:developer' as developer;
+import 'dart:io';
 
 import 'package:drift/drift.dart' show Value;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -52,7 +54,8 @@ class PureReadRuntime {
     SourceImportExportService? sourceImportExportService,
     DriftBackupRepository? backupRepository,
   }) {
-    final resolvedHttpClient = sourceHttpClient ?? SourceHttpClient();
+    final resolvedHttpClient =
+        sourceHttpClient ?? SourceHttpClient(blockPrivateHosts: true);
     return PureReadRuntime._(
       pathResolver: pathResolver,
       database: database,
@@ -133,7 +136,7 @@ Future<PureReadRuntime> bootstrapPureReadRuntime({
   final txtProvider = LocalTxtProvider(worker: txtWorker);
   final epubProvider = LocalEpubProvider();
   final fontStorage = FontStorageService(resolver);
-  final sourceHttpClient = SourceHttpClient();
+  final sourceHttpClient = SourceHttpClient(blockPrivateHosts: true);
   final chapterCacheStore = ChapterCacheStore(resolver);
   final bookProviderFactory = BookProviderFactory(httpClient: sourceHttpClient);
   const sourceImportExportService = SourceImportExportService();
@@ -269,6 +272,65 @@ class _ChapterCacheGatewayAdapter implements ChapterCacheGateway {
   }
 }
 
+class _BookFileStorageGatewayAdapter implements BookFileStorageGateway {
+  const _BookFileStorageGatewayAdapter(this._pathResolver);
+
+  final AppPathResolver _pathResolver;
+
+  @override
+  Future<void> cleanupDeletedBookFiles({
+    required List<Book> deletedBooks,
+    required Set<String> referencedPaths,
+  }) async {
+    final importsRoot = p.canonicalize(_pathResolver.importsDir.path);
+    final coversRoot = p.canonicalize(_pathResolver.coversDir.path);
+    final referenced = referencedPaths.map(p.canonicalize).toSet();
+
+    final candidates = <String>{};
+    for (final book in deletedBooks) {
+      final localPath = book.localFilePath?.trim();
+      if (localPath != null && localPath.isNotEmpty) {
+        candidates.add(localPath);
+      }
+      final coverPath = book.coverPath?.trim();
+      if (coverPath != null && coverPath.isNotEmpty) {
+        candidates.add(coverPath);
+      }
+    }
+
+    for (final rawPath in candidates) {
+      final canonical = p.canonicalize(rawPath);
+      if (referenced.contains(canonical)) continue;
+      final inImports = p.isWithin(importsRoot, canonical);
+      final inCovers = p.isWithin(coversRoot, canonical);
+      // Never touch files outside app-managed storage (e.g. the user's
+      // original document picked on desktop).
+      if (!inImports && !inCovers) continue;
+      try {
+        final file = File(canonical);
+        if (await file.exists()) {
+          await file.delete();
+        }
+        if (inImports) {
+          final parent = file.parent;
+          if (p.equals(p.dirname(parent.path), importsRoot) &&
+              await parent.exists() &&
+              await parent.list().isEmpty) {
+            await parent.delete();
+          }
+        }
+      } catch (error, stackTrace) {
+        developer.log(
+          'Failed to clean up deleted book file: $rawPath',
+          name: 'bookshelf',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
+  }
+}
+
 /// Builds production Riverpod [Override]s connecting the presentation and
 /// application layers to Drift repositories, [IncrementalTextPaginator],
 /// [ContentSanitizerImpl], [LocalTxtProvider], [LocalEpubProvider],
@@ -307,11 +369,13 @@ List<Override> buildPureReadOverrides({
     themeRepositoryProvider.overrideWithValue(DriftThemeRepository(database)),
     sourceRepositoryProvider.overrideWithValue(DriftSourceRepository(database)),
     readerPaginatorProvider.overrideWith((ref) => IncrementalTextPaginator()),
-    contentSanitizerProvider.overrideWith(
-      (ref) => ContentSanitizerImpl(
+    contentSanitizerProvider.overrideWith((ref) {
+      final sanitizer = ContentSanitizerImpl(
         sourceRepository: ref.watch(sourceRepositoryProvider),
-      ),
-    ),
+      );
+      ref.onDispose(sanitizer.dispose);
+      return sanitizer;
+    }),
     txtBookImporterProvider.overrideWith((ref) {
       if (ownsTxtProvider) {
         ref.onDispose(() {
@@ -388,14 +452,19 @@ List<Override> buildPureReadOverrides({
     }),
     fontLoaderGatewayProvider.overrideWithValue(fontGateway),
     bookProviderFactoryProvider.overrideWith((ref) {
-      final ownsHttpClient =
-          sourceHttpClient == null && bookProviderFactory == null;
-      final client = sourceHttpClient ?? SourceHttpClient();
-      if (ownsHttpClient) {
-        ref.onDispose(client.close);
+      // Only build (and own) an HTTP client when the factory actually needs
+      // one, so no spare client is created and left unclosed.
+      final BookProviderFactory factory;
+      if (bookProviderFactory != null) {
+        factory = bookProviderFactory;
+      } else {
+        final client =
+            sourceHttpClient ?? SourceHttpClient(blockPrivateHosts: true);
+        if (sourceHttpClient == null) {
+          ref.onDispose(client.close);
+        }
+        factory = BookProviderFactory(httpClient: client);
       }
-      final factory =
-          bookProviderFactory ?? BookProviderFactory(httpClient: client);
       return _BookProviderFactoryGatewayAdapter(factory);
     }),
     sourceImportExportGatewayProvider.overrideWithValue(
@@ -403,6 +472,9 @@ List<Override> buildPureReadOverrides({
     ),
     chapterCacheGatewayProvider.overrideWithValue(
       _ChapterCacheGatewayAdapter(cacheStore, pathResolver),
+    ),
+    bookFileStorageGatewayProvider.overrideWithValue(
+      _BookFileStorageGatewayAdapter(pathResolver),
     ),
     backupRepositoryProvider.overrideWithValue(backupRepo),
     cacheManagementGatewayProvider.overrideWithValue(

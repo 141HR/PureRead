@@ -231,6 +231,10 @@ final class _JsStage extends _RuleStage {
 /// Evaluates Legado v3 URL expressions, selectors, regex replacements, mustache
 /// templates, and embedded `<js>` / `@js:` scripts inside [QjsSandboxRuntime].
 class LegadoRuleEvaluator {
+  /// Upper bound for `java.ajaxAll` batches so a book source cannot fan out an
+  /// unbounded number of concurrent requests.
+  static const int maxAjaxAllBatchSize = 50;
+
   final String sourceId;
   final LegadoBookSource? source;
   final SourceHttpClient? httpClient;
@@ -2557,7 +2561,7 @@ class LegadoRuleEvaluator {
           charsetOverride: bookSource?.charset,
           rateLimitMs: bookSource?.rateLimitMs ?? 0,
           timeout: timeoutMs != null && timeoutMs > 0
-              ? Duration(milliseconds: timeoutMs)
+              ? Duration(milliseconds: timeoutMs.clamp(1000, 15000))
               : null,
           followRedirects: followRedirects,
           ignoreHttpErrors: ignoreHttpErrors,
@@ -2669,6 +2673,15 @@ class LegadoRuleEvaluator {
             ? args[0] as List
             : const <Object?>[];
         if (rawList.isEmpty) return const <Map<String, Object?>>[];
+        if (rawList.length > maxAjaxAllBatchSize) {
+          throw UnsupportedLegadoRuleFailure(
+            message:
+                'Legado java.ajaxAll batch size ${rawList.length} exceeds the '
+                'limit of $maxAjaxAllBatchSize',
+            feature: 'ajaxAll',
+            sourceId: sourceId,
+          );
+        }
         if (client == null) {
           return List<Map<String, Object?>>.generate(
             rawList.length,

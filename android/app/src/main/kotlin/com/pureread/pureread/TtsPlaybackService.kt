@@ -340,6 +340,7 @@ class TtsPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         unregisterNoisyReceiver()
         releaseWakeLock()
         mediaSession?.runCatching {

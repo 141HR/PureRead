@@ -8,3 +8,10 @@ import '../value_objects/sanitize_context.dart';
 abstract interface class ContentSanitizer {
   Future<String> sanitize(String rawContent, SanitizeContext context);
 }
+
+/// Optional capability of sanitizers that memoize loaded replacement rules.
+abstract interface class ContentSanitizerRuleCache {
+  /// Drops every memoized rule set so the next [ContentSanitizer.sanitize]
+  /// reloads them from the repository.
+  void invalidateRules();
+}

@@ -2,8 +2,11 @@
 
 #include <flutter/standard_method_codec.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <winver.h>
 
 #include <cwchar>
+#include <cwctype>
 #include <vector>
 
 #include "utils.h"
@@ -11,6 +14,8 @@
 namespace {
 
 constexpr char kUpdateChannelName[] = "com.pureread.app/update";
+constexpr wchar_t kApplyScriptFileName[] = L"apply_update.ps1";
+constexpr wchar_t kUpdatePlanFileName[] = L"update_plan.json";
 
 std::wstring Utf16FromUtf8Strict(const std::string& utf8) {
   if (utf8.empty()) {
@@ -32,15 +37,6 @@ std::wstring Utf16FromUtf8Strict(const std::string& utf8) {
   return out;
 }
 
-bool HasCaseInsensitiveSuffix(const std::wstring& value,
-                              const std::wstring& suffix) {
-  if (value.size() < suffix.size()) {
-    return false;
-  }
-  const size_t offset = value.size() - suffix.size();
-  return ::_wcsicmp(value.c_str() + offset, suffix.c_str()) == 0;
-}
-
 bool IsExistingRegularFile(const std::wstring& path) {
   if (path.empty()) {
     return false;
@@ -58,6 +54,206 @@ std::wstring ParentDirectory(const std::wstring& path) {
   return path.substr(0, pos);
 }
 
+std::wstring BaseName(const std::wstring& path) {
+  const size_t pos = path.find_last_of(L'\\');
+  return pos == std::wstring::npos ? path : path.substr(pos + 1);
+}
+
+bool EqualsIgnoreCase(const std::wstring& a, const std::wstring& b) {
+  return ::_wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
+bool HasForbiddenPathChars(const std::wstring& path) {
+  for (const wchar_t ch : path) {
+    if (ch == L'/' || ch < 0x20) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::wstring NormalizeFullPath(const std::wstring& path) {
+  std::vector<wchar_t> buffer(32768, L'\0');
+  const DWORD len = ::GetFullPathNameW(
+      path.c_str(), static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
+  if (len == 0 || len >= buffer.size()) {
+    return std::wstring();
+  }
+  return std::wstring(buffer.data(), len);
+}
+
+// Resolves symlinks/junctions via the file handle; empty result means the path
+// could not be opened or resolved to a local normalized path.
+std::wstring ResolveFinalPath(const std::wstring& path) {
+  const HANDLE handle = ::CreateFileW(
+      path.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return std::wstring();
+  }
+  std::vector<wchar_t> buffer(32768, L'\0');
+  const DWORD len = ::GetFinalPathNameByHandleW(
+      handle, buffer.data(), static_cast<DWORD>(buffer.size()),
+      FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  ::CloseHandle(handle);
+  if (len == 0 || len >= buffer.size()) {
+    return std::wstring();
+  }
+  std::wstring final_path(buffer.data(), len);
+  if (final_path.compare(0, 8, L"\\\\?\\UNC\\") == 0) {
+    return std::wstring();
+  }
+  if (final_path.compare(0, 4, L"\\\\?\\") == 0) {
+    final_path.erase(0, 4);
+  }
+  return final_path;
+}
+
+std::wstring ReadExeVersionString(const std::wstring& exe_path,
+                                  const wchar_t* key) {
+  DWORD unused = 0;
+  const DWORD size = ::GetFileVersionInfoSizeW(exe_path.c_str(), &unused);
+  if (size == 0) {
+    return std::wstring();
+  }
+  std::vector<BYTE> data(size);
+  if (!::GetFileVersionInfoW(exe_path.c_str(), 0, size, data.data())) {
+    return std::wstring();
+  }
+  const std::wstring query =
+      L"\\StringFileInfo\\040904e4\\" + std::wstring(key);
+  wchar_t* value = nullptr;
+  UINT value_len = 0;
+  if (!::VerQueryValueW(data.data(), query.c_str(),
+                        reinterpret_cast<LPVOID*>(&value), &value_len) ||
+      value == nullptr) {
+    return std::wstring();
+  }
+  return std::wstring(value);
+}
+
+// Mirrors path_provider_windows' _sanitizedDirectoryName so the native
+// whitelist matches the Dart-side application cache directory exactly.
+std::wstring SanitizeDirectoryComponent(const std::wstring& raw) {
+  std::wstring out;
+  out.reserve(raw.size());
+  for (const wchar_t ch : raw) {
+    switch (ch) {
+      case L'<':
+      case L'>':
+      case L':':
+      case L'"':
+      case L'/':
+      case L'\\':
+      case L'|':
+      case L'?':
+      case L'*':
+        out.push_back(L'_');
+        break;
+      default:
+        out.push_back(ch);
+    }
+  }
+  while (!out.empty() && ::iswspace(out.back())) {
+    out.pop_back();
+  }
+  while (!out.empty() && out.back() == L'.') {
+    out.pop_back();
+  }
+  if (out.size() > 255) {
+    out.resize(255);
+  }
+  return out;
+}
+
+// Allowed staging roots: Windows portable mode next to the executable, and the
+// standard per-user cache dir (%LOCALAPPDATA%\<Company>\<Product>\cache\updates).
+std::vector<std::wstring> AllowedUpdateRoots() {
+  std::vector<std::wstring> roots;
+  std::vector<wchar_t> exe_buf(32768, L'\0');
+  const DWORD exe_len = ::GetModuleFileNameW(
+      nullptr, exe_buf.data(), static_cast<DWORD>(exe_buf.size()));
+  if (exe_len == 0 || exe_len >= exe_buf.size()) {
+    return roots;
+  }
+  const std::wstring exe_path(exe_buf.data(), exe_len);
+  const std::wstring exe_dir = ParentDirectory(exe_path);
+  if (!exe_dir.empty()) {
+    roots.push_back(exe_dir + L"\\portable\\data\\cache\\updates");
+  }
+
+  PWSTR local_app_data = nullptr;
+  if (FAILED(::SHGetKnownFolderPath(
+          FOLDERID_LocalAppData, 0, nullptr, &local_app_data)) ||
+      local_app_data == nullptr) {
+    return roots;
+  }
+  std::wstring base(local_app_data);
+  ::CoTaskMemFree(local_app_data);
+
+  const std::wstring company = SanitizeDirectoryComponent(
+      ReadExeVersionString(exe_path, L"CompanyName"));
+  std::wstring product = SanitizeDirectoryComponent(
+      ReadExeVersionString(exe_path, L"ProductName"));
+  if (product.empty()) {
+    const std::wstring exe_name = BaseName(exe_path);
+    const size_t dot = exe_name.find_last_of(L'.');
+    product = dot == std::wstring::npos ? exe_name : exe_name.substr(0, dot);
+  }
+  if (!product.empty()) {
+    if (!company.empty()) {
+      base += L"\\" + company;
+    }
+    base += L"\\" + product + L"\\cache\\updates";
+    roots.push_back(base);
+  }
+  return roots;
+}
+
+bool IsWithinAllowedRoot(const std::wstring& final_path,
+                         const std::vector<std::wstring>& roots) {
+  for (const std::wstring& root : roots) {
+    if (final_path.size() <= root.size()) {
+      continue;
+    }
+    if (::_wcsnicmp(final_path.c_str(), root.c_str(), root.size()) != 0) {
+      continue;
+    }
+    if (final_path[root.size()] == L'\\') {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ValidateUpdaterFile(const std::wstring& path,
+                         const wchar_t* expected_name,
+                         const std::vector<std::wstring>& roots) {
+  if (path.empty() || HasForbiddenPathChars(path)) {
+    return false;
+  }
+  if (!EqualsIgnoreCase(BaseName(path), expected_name)) {
+    return false;
+  }
+  const DWORD attrs = ::GetFileAttributesW(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES ||
+      (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+    return false;
+  }
+  const std::wstring final_path = ResolveFinalPath(path);
+  if (final_path.empty()) {
+    return false;
+  }
+  // Any reparse point along the path (file symlink, junction, mount point)
+  // makes the resolved path diverge from the normalized input path.
+  const std::wstring normalized = NormalizeFullPath(path);
+  if (normalized.empty() || !EqualsIgnoreCase(final_path, normalized)) {
+    return false;
+  }
+  return IsWithinAllowedRoot(final_path, roots);
+}
+
 std::wstring ResolveSystemPowerShellPath() {
   std::vector<wchar_t> win_dir(MAX_PATH, L'\0');
   const UINT len = ::GetSystemWindowsDirectoryW(
@@ -70,6 +266,21 @@ std::wstring ResolveSystemPowerShellPath() {
     path.push_back(L'\\');
   }
   path.append(L"System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  return IsExistingRegularFile(path) ? path : std::wstring();
+}
+
+std::wstring ResolveSystemExplorerPath() {
+  std::vector<wchar_t> win_dir(MAX_PATH, L'\0');
+  const UINT len = ::GetSystemWindowsDirectoryW(
+      win_dir.data(), static_cast<UINT>(win_dir.size()));
+  if (len == 0 || len >= win_dir.size()) {
+    return std::wstring();
+  }
+  std::wstring path(win_dir.data(), len);
+  if (!path.empty() && path.back() != L'\\' && path.back() != L'/') {
+    path.push_back(L'\\');
+  }
+  path.append(L"explorer.exe");
   return IsExistingRegularFile(path) ? path : std::wstring();
 }
 
@@ -249,13 +460,19 @@ bool AppUpdateChannelHandler::OpenExternalUrl(
 bool AppUpdateChannelHandler::RevealFileInExplorer(
     const std::string& raw_path) const {
   const std::wstring wide_path = Utf16FromUtf8Strict(raw_path);
-  if (wide_path.empty() ||
+  if (wide_path.empty() || HasForbiddenPathChars(wide_path) ||
+      wide_path.find(L'"') != std::wstring::npos ||
       ::GetFileAttributesW(wide_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    return false;
+  }
+  const std::wstring explorer_path = ResolveSystemExplorerPath();
+  if (explorer_path.empty()) {
     return false;
   }
   const std::wstring params = L"/select,\"" + wide_path + L"\"";
   const HINSTANCE handle = ::ShellExecuteW(
-      hwnd_, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+      hwnd_, L"open", explorer_path.c_str(), params.c_str(), nullptr,
+      SW_SHOWNORMAL);
   return reinterpret_cast<INT_PTR>(handle) > 32;
 }
 
@@ -265,17 +482,22 @@ flutter::EncodableMap AppUpdateChannelHandler::LaunchWindowsUpdater(
     bool elevate) const {
   const std::wstring wide_script = Utf16FromUtf8Strict(script_path);
   const std::wstring wide_config = Utf16FromUtf8Strict(config_path);
-  if (!HasCaseInsensitiveSuffix(wide_script, L".ps1") ||
-      !HasCaseInsensitiveSuffix(wide_config, L".json") ||
-      !IsExistingRegularFile(wide_script) ||
-      !IsExistingRegularFile(wide_config)) {
-    return MakeOutcome("failed", "Updater script or config file does not exist.");
+  if (wide_script.empty() || wide_config.empty()) {
+    return MakeOutcome("failed", "Updater script or config path is empty or invalid.");
+  }
+
+  const std::vector<std::wstring> roots = AllowedUpdateRoots();
+  if (!ValidateUpdaterFile(wide_script, kApplyScriptFileName, roots) ||
+      !ValidateUpdaterFile(wide_config, kUpdatePlanFileName, roots)) {
+    return MakeOutcome(
+        "failed",
+        "Updater files must be apply_update.ps1 and update_plan.json inside "
+        "the app update staging directory.");
   }
 
   const std::wstring script_dir = ParentDirectory(wide_script);
   const std::wstring config_dir = ParentDirectory(wide_config);
-  if (script_dir.empty() ||
-      ::_wcsicmp(script_dir.c_str(), config_dir.c_str()) != 0) {
+  if (script_dir.empty() || !EqualsIgnoreCase(script_dir, config_dir)) {
     return MakeOutcome("failed", "Updater script and config must share the same directory.");
   }
 
@@ -313,19 +535,25 @@ flutter::EncodableMap AppUpdateChannelHandler::LaunchWindowsUpdater(
     return MakeOutcome("launched", "Launched elevated updater process.");
   }
 
-  std::wstring cmd_line = L"\"" + ps_path + L"\" " + args;
+  const std::wstring cmd_line = L"\"" + ps_path + L"\" " + args;
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
 
+  // CreateProcessW may mutate the command-line buffer in place, so each
+  // attempt gets a fresh mutable copy.
+  std::vector<wchar_t> cmd_buffer(cmd_line.begin(), cmd_line.end());
+  cmd_buffer.push_back(L'\0');
   BOOL started = ::CreateProcessW(
-      ps_path.c_str(), cmd_line.data(), nullptr, nullptr, FALSE,
+      ps_path.c_str(), cmd_buffer.data(), nullptr, nullptr, FALSE,
       DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, nullptr,
       script_dir.c_str(), &si, &pi);
   if (!started) {
     // Retry without CREATE_BREAKAWAY_FROM_JOB if restricted by job object.
+    std::vector<wchar_t> retry_buffer(cmd_line.begin(), cmd_line.end());
+    retry_buffer.push_back(L'\0');
     started = ::CreateProcessW(
-        ps_path.c_str(), cmd_line.data(), nullptr, nullptr, FALSE,
+        ps_path.c_str(), retry_buffer.data(), nullptr, nullptr, FALSE,
         DETACHED_PROCESS | CREATE_NO_WINDOW, nullptr, script_dir.c_str(), &si,
         &pi);
   }

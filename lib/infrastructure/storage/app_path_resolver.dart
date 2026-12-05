@@ -169,15 +169,30 @@ class AppPathResolver {
   /// outside [dataRootDir].
   File resolveDataRelativeFile(String relativePath) {
     final normalized = relativePath.replaceAll('\\', '/');
-    if (normalized.isEmpty || p.isAbsolute(normalized)) {
+    if (normalized.isEmpty ||
+        normalized.contains('\u0000') ||
+        p.isAbsolute(normalized)) {
       throw FileAccessFailure(
         message: 'Relative storage path must be non-empty and relative',
         filePath: relativePath,
       );
     }
+    final segments = normalized.split('/');
+    for (final segment in segments) {
+      // Reject drive-letter (`C:`) and NTFS alternate-data-stream (`file:stream`)
+      // segments, plus NUL bytes that would truncate the path at the OS layer.
+      if (segment.contains('\u0000') ||
+          segment.contains(':') ||
+          segment.isEmpty) {
+        throw FileAccessFailure(
+          message: 'Path segment is not allowed: $relativePath',
+          filePath: relativePath,
+        );
+      }
+    }
     final rootCanonical = p.normalize(p.absolute(dataRootDir.path));
     final targetCanonical = p.normalize(
-      p.absolute(p.joinAll([rootCanonical, ...normalized.split('/')])),
+      p.absolute(p.joinAll([rootCanonical, ...segments])),
     );
     if (!p.isWithin(rootCanonical, targetCanonical)) {
       throw FileAccessFailure(

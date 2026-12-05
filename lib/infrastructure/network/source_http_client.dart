@@ -186,10 +186,19 @@ class SourceHttpClient {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
+  /// Hard upper bound for a single response body; larger downloads are aborted
+  /// mid-stream instead of being buffered into memory.
+  static const int defaultMaxResponseBytes = 16 * 1024 * 1024;
+
+  /// Maximum number of redirects followed by [request].
+  static const int maxRedirectHops = 5;
+
   final Dio _dio;
   final HostIsolatedCookieJar cookieJar;
   final int defaultRateLimitMs;
   final Map<String, String> defaultHeaders;
+  final int maxResponseBytes;
+  final bool blockPrivateHosts;
   final _HostRateLimiter _rateLimiter = _HostRateLimiter();
 
   SourceHttpClient({
@@ -199,6 +208,8 @@ class SourceHttpClient {
     Map<String, String>? defaultHeaders,
     Duration connectTimeout = const Duration(seconds: 10),
     Duration receiveTimeout = const Duration(seconds: 15),
+    this.maxResponseBytes = defaultMaxResponseBytes,
+    this.blockPrivateHosts = false,
   }) : cookieJar = cookieJar ?? HostIsolatedCookieJar(),
        defaultHeaders = Map<String, String>.unmodifiable(
          defaultHeaders ?? const <String, String>{},
@@ -286,8 +297,104 @@ class SourceHttpClient {
     }
   }
 
+  static const Set<String> _localHostNames = <String>{
+    'localhost',
+    'localhost.localdomain',
+    'ip6-localhost',
+    'ip6-loopback',
+    'metadata',
+    'metadata.google.internal',
+  };
+
+  /// Returns `true` when [host] denotes a loopback, link-local (including cloud
+  /// metadata) or unspecified endpoint that book-source scripts must not reach.
+  ///
+  /// RFC1918 private LAN addresses stay allowed so self-hosted sources keep
+  /// working; only genuinely local endpoints are rejected.
+  static bool isPrivateHost(String host) {
+    var name = host.trim().toLowerCase();
+    if (name.isEmpty) return true;
+    if (name.startsWith('[') && name.endsWith(']')) {
+      name = name.substring(1, name.length - 1);
+    }
+    if (_localHostNames.contains(name) || name.endsWith('.localhost')) {
+      return true;
+    }
+
+    // Decimal-encoded IPv4 (e.g. `http://2130706433/`) never parses as an
+    // address literal, so decode it explicitly.
+    final asInt = int.tryParse(name);
+    if (asInt != null) {
+      if (asInt < 0 || asInt > 0xFFFFFFFF) return false;
+      return _isPrivateIPv4(<int>[
+        (asInt >> 24) & 0xFF,
+        (asInt >> 16) & 0xFF,
+        (asInt >> 8) & 0xFF,
+        asInt & 0xFF,
+      ]);
+    }
+
+    final address = InternetAddress.tryParse(name);
+    if (address == null) return false;
+    if (address.type == InternetAddressType.IPv4) {
+      return _isPrivateIPv4(address.rawAddress);
+    }
+
+    final raw = address.rawAddress;
+    if (raw.length != 16) return false;
+    if (address.isLoopback) return true;
+    // fe80::/10 link-local.
+    if (raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80) return true;
+    // IPv4-mapped (::ffff:127.0.0.1) and IPv4-compatible (::127.0.0.1) forms.
+    var leadingZeros = true;
+    for (var i = 0; i < 10; i++) {
+      if (raw[i] != 0) {
+        leadingZeros = false;
+        break;
+      }
+    }
+    if (leadingZeros && (raw[10] == 0xFF && raw[11] == 0xFF)) {
+      return _isPrivateIPv4(raw.sublist(12));
+    }
+    var allZero = true;
+    for (final byte in raw) {
+      if (byte != 0) {
+        allZero = false;
+        break;
+      }
+    }
+    return allZero;
+  }
+
+  static bool _isPrivateIPv4(List<int> bytes) {
+    if (bytes.length < 4) return false;
+    final b0 = bytes[0];
+    final b1 = bytes[1];
+    // 0.0.0.0/8 (unspecified) and 127.0.0.0/8 (loopback).
+    if (b0 == 0 || b0 == 127) return true;
+    // 169.254.0.0/16 (link-local, incl. cloud metadata endpoints).
+    if (b0 == 169 && b1 == 254) return true;
+    return false;
+  }
+
+  void _assertHostAllowed(Uri uri) {
+    if (!blockPrivateHosts || !isPrivateHost(uri.host)) return;
+    throw NetworkFailure(
+      message: 'Blocked request to local or reserved host: ${uri.host}',
+      url: uri.toString(),
+    );
+  }
+
+  static bool _isRedirectStatus(int status) =>
+      status == HttpStatus.movedPermanently ||
+      status == HttpStatus.found ||
+      status == HttpStatus.seeOther ||
+      status == HttpStatus.temporaryRedirect ||
+      status == HttpStatus.permanentRedirect;
+
   /// Sends an HTTP request with per-host rate limiting, per-host cookies,
-  /// cooperative cancellation, and deterministic charset decoding.
+  /// cooperative cancellation, deterministic charset decoding, a hard response
+  /// body cap, and manual redirect following so every hop is validated.
   Future<HttpFetchResult> request(
     String url, {
     String method = 'GET',
@@ -310,13 +417,9 @@ class SourceHttpClient {
         url: url,
       );
     }
+    _assertHostAllowed(normalizedUri);
 
     final effectiveRateLimit = rateLimitMs ?? defaultRateLimitMs;
-    await _rateLimiter.acquire(
-      HostIsolatedCookieJar.hostKeyForUri(normalizedUri),
-      effectiveRateLimit,
-      cancelToken: cancelToken,
-    );
 
     final dioCancel = CancelToken();
     void onCancel() {
@@ -327,54 +430,137 @@ class SourceHttpClient {
 
     cancelToken?.addListener(onCancel);
 
+    var exceededLimit = false;
     try {
-      final upperMethod = method.trim().isEmpty
+      var currentUri = normalizedUri;
+      var currentMethod = method.trim().isEmpty
           ? 'GET'
           : method.trim().toUpperCase();
-      final mergedHeaders = _mergeHeaders(
-        defaultHeaders: defaultHeaders,
-        requestHeaders: headers,
-        method: upperMethod,
-        data: data,
-      );
+      Object? currentData = data;
+      Map<String, String>? currentHeaders = headers;
+      var hops = 0;
+      late Response<List<int>> response;
 
-      final response = await _dio.requestUri<List<int>>(
-        normalizedUri,
-        data: upperMethod == 'HEAD' ? null : data,
-        cancelToken: dioCancel,
-        options: Options(
-          method: upperMethod,
-          headers: mergedHeaders,
-          responseType: ResponseType.bytes,
-          followRedirects: followRedirects,
-          maxRedirects: followRedirects ? 5 : 0,
-          validateStatus: ignoreHttpErrors
-              ? (status) => status != null
-              : null,
-          sendTimeout: (upperMethod != 'HEAD' && data != null) ? timeout : null,
-          receiveTimeout: timeout,
-          extra: useCookieJar
-              ? null
-              : const <String, Object?>{'useCookieJar': false},
-        ),
-      );
+      while (true) {
+        await _rateLimiter.acquire(
+          HostIsolatedCookieJar.hostKeyForUri(currentUri),
+          effectiveRateLimit,
+          cancelToken: cancelToken,
+        );
 
-      cancelToken?.throwIfCancelled();
+        final mergedHeaders = _mergeHeaders(
+          defaultHeaders: defaultHeaders,
+          requestHeaders: currentHeaders,
+          method: currentMethod,
+          data: currentData,
+        );
+
+        response = await _dio.requestUri<List<int>>(
+          currentUri,
+          data: currentMethod == 'HEAD' ? null : currentData,
+          cancelToken: dioCancel,
+          onReceiveProgress: (received, total) {
+            if (!exceededLimit && received > maxResponseBytes) {
+              exceededLimit = true;
+              if (!dioCancel.isCancelled) {
+                dioCancel.cancel(
+                  'Response body exceeded $maxResponseBytes bytes',
+                );
+              }
+            }
+          },
+          options: Options(
+            method: currentMethod,
+            headers: mergedHeaders,
+            responseType: ResponseType.bytes,
+            followRedirects: false,
+            maxRedirects: 0,
+            validateStatus: ignoreHttpErrors
+                ? (status) => status != null
+                : null,
+            sendTimeout: (currentMethod != 'HEAD' && currentData != null)
+                ? timeout
+                : null,
+            receiveTimeout: timeout,
+            extra: useCookieJar
+                ? null
+                : const <String, Object?>{'useCookieJar': false},
+          ),
+        );
+
+        cancelToken?.throwIfCancelled();
+        if (exceededLimit) {
+          throw NetworkFailure(
+            message:
+                'Response body exceeded $maxResponseBytes bytes: $currentUri',
+            statusCode: response.statusCode,
+            url: currentUri.toString(),
+          );
+        }
+
+        final hopStatus = response.statusCode ?? 0;
+        final location = response.headers.value(HttpHeaders.locationHeader);
+        if (!followRedirects ||
+            location == null ||
+            location.trim().isEmpty ||
+            !_isRedirectStatus(hopStatus)) {
+          break;
+        }
+        if (hops >= maxRedirectHops) {
+          throw NetworkFailure(
+            message: 'Too many redirects while requesting $normalizedUri',
+            statusCode: hopStatus,
+            url: currentUri.toString(),
+          );
+        }
+
+        final nextUri = tryNormalizeHttpUri(
+          resolveUrl(location, currentUri.toString()),
+        );
+        if (nextUri == null) break;
+        _assertHostAllowed(nextUri);
+
+        hops++;
+        if (hopStatus == HttpStatus.seeOther ||
+            ((hopStatus == HttpStatus.movedPermanently ||
+                    hopStatus == HttpStatus.found) &&
+                currentMethod == 'POST')) {
+          currentMethod = 'GET';
+          currentData = null;
+        }
+        if (nextUri.host.toLowerCase() != currentUri.host.toLowerCase() &&
+            currentHeaders != null) {
+          currentHeaders = Map<String, String>.from(currentHeaders)
+            ..removeWhere(
+              (key, _) =>
+                  key.toLowerCase() == HttpHeaders.authorizationHeader ||
+                  key.toLowerCase() == HttpHeaders.cookieHeader,
+            );
+        }
+        currentUri = nextUri;
+      }
 
       final statusCode = response.statusCode ?? 0;
       if (!ignoreHttpErrors && (statusCode >= 400 || statusCode == 0)) {
         throw NetworkFailure(
-          message: 'HTTP $statusCode from $normalizedUri',
+          message: 'HTTP $statusCode from $currentUri',
           statusCode: statusCode == 0 ? null : statusCode,
-          url: normalizedUri.toString(),
+          url: currentUri.toString(),
         );
       }
 
-      final rawBytes = upperMethod == 'HEAD'
+      final rawBytes = currentMethod == 'HEAD'
           ? Uint8List(0)
           : Uint8List.fromList(response.data ?? const <int>[]);
+      if (rawBytes.length > maxResponseBytes) {
+        throw NetworkFailure(
+          message: 'Response body exceeded $maxResponseBytes bytes: $currentUri',
+          statusCode: statusCode,
+          url: currentUri.toString(),
+        );
+      }
       final contentType = response.headers.value(Headers.contentTypeHeader);
-      final decoded = upperMethod == 'HEAD'
+      final decoded = currentMethod == 'HEAD'
           ? (text: '', charsetName: 'utf-8')
           : decodeResponseBytes(
               rawBytes,
@@ -396,11 +582,11 @@ class SourceHttpClient {
               : null);
       final rawFinalUri = response.realUri.toString();
       final finalUri = rawFinalUri.isEmpty
-          ? normalizedUri.toString()
-          : resolveUrl(rawFinalUri, normalizedUri.toString());
+          ? currentUri.toString()
+          : resolveUrl(rawFinalUri, currentUri.toString());
 
       final cookiesMap = <String, String>{};
-      final cookieLookupUri = tryNormalizeHttpUri(finalUri) ?? normalizedUri;
+      final cookieLookupUri = tryNormalizeHttpUri(finalUri) ?? currentUri;
       final jarCookies = useCookieJar
           ? await cookieJar.loadForRequest(cookieLookupUri)
           : const <Cookie>[];
@@ -437,6 +623,15 @@ class SourceHttpClient {
     } on AppFailure {
       rethrow;
     } on DioException catch (e, st) {
+      if (exceededLimit) {
+        throw NetworkFailure(
+          message:
+              'Response body exceeded $maxResponseBytes bytes: $normalizedUri',
+          url: normalizedUri.toString(),
+          cause: e,
+          stackTrace: st,
+        );
+      }
       if (e.type == DioExceptionType.cancel ||
           (cancelToken?.isCancelled ?? false)) {
         throw CancelledFailure(cause: e, stackTrace: st);

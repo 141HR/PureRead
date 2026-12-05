@@ -33,6 +33,11 @@ class QjsSandboxRuntime implements JsRuntime {
   static const int defaultMemoryLimitBytes = 64 * 1024 * 1024;
   static const int defaultMaxStackSizeBytes = 512 * 1024;
 
+  /// Host-side log caps preventing scripts from growing the Dart heap without
+  /// bound through `console.*` / `host.log`.
+  static const int maxLogEntries = 500;
+  static const int maxLogChars = 128 * 1024;
+
   final int memoryLimitBytes;
   final int maxStackSizeBytes;
   final bool enableEval;
@@ -42,6 +47,8 @@ class QjsSandboxRuntime implements JsRuntime {
   final String? sourceId;
 
   qjs.JSRuntime? _rt;
+  qjs.JSFunction? _nativeStringify;
+  Future<void> _evaluateLock = Future<void>.value();
   bool _disposed = false;
 
   QjsSandboxRuntime({
@@ -84,9 +91,34 @@ class QjsSandboxRuntime implements JsRuntime {
   void resetRuntime() {
     final rt = _rt;
     _rt = null;
+    _nativeStringify = null;
     if (rt != null && !rt.isReleased) {
       rt.release();
     }
+  }
+
+  /// Captures the pristine `JSON.stringify` so a script that overwrites
+  /// `globalThis.JSON` cannot break host-side value conversion.
+  void _freezeNativeJson(qjs.JSRuntime rt) {
+    final jsonValue = rt.global['JSON'];
+    if (!jsonValue.isObject) return;
+    final stringify = jsonValue.asObject['stringify'].asFunctionOrNull;
+    if (stringify != null) {
+      _nativeStringify = stringify;
+    }
+  }
+
+  Future<T> _serialize<T>(Future<T> Function() action) {
+    final previous = _evaluateLock;
+    final release = Completer<void>();
+    _evaluateLock = release.future;
+    return previous
+        .then((_) => action())
+        .whenComplete(() {
+          if (!release.isCompleted) {
+            release.complete();
+          }
+        });
   }
 
   @override
@@ -95,11 +127,27 @@ class QjsSandboxRuntime implements JsRuntime {
     Map<String, Object?> bindings = const {},
     Duration timeout = const Duration(seconds: 5),
     CancellationToken? cancelToken,
+  }) {
+    return _serialize(
+      () => _evaluateExclusive(
+        script,
+        bindings: bindings,
+        timeout: timeout,
+        cancelToken: cancelToken,
+      ),
+    );
+  }
+
+  Future<JsExecutionResult> _evaluateExclusive(
+    String script, {
+    Map<String, Object?> bindings = const {},
+    Duration timeout = const Duration(seconds: 5),
+    CancellationToken? cancelToken,
   }) async {
     cancelToken?.throwIfCancelled();
 
     final sw = Stopwatch()..start();
-    final logs = <String>[];
+    final logs = _LogBuffer();
     final qjs.JSRuntime rt;
     try {
       rt = _ensureRuntime();
@@ -116,6 +164,7 @@ class QjsSandboxRuntime implements JsRuntime {
     Timer? asyncDeadlineTimer;
     var timedOutByHost = false;
     var cancelledByToken = false;
+    var shouldResetRuntime = false;
 
     void completeErrorOnce(Object err, [StackTrace? st]) {
       if (!completer.isCompleted) {
@@ -126,12 +175,14 @@ class QjsSandboxRuntime implements JsRuntime {
     final interruptHandle = rt.interruptHandle;
     void onCancel() {
       cancelledByToken = true;
+      shouldResetRuntime = true;
       interruptHandle.requestInterrupt();
       completeErrorOnce(const CancelledFailure());
     }
 
     cancelToken?.addListener(onCancel);
 
+    _freezeNativeJson(rt);
     _installConsole(rt, logs);
     _installCryptoGlobals(rt);
     _installHostNamespace(rt, logs);
@@ -216,6 +267,7 @@ class QjsSandboxRuntime implements JsRuntime {
 
         asyncDeadlineTimer = Timer(timeout, () {
           timedOutByHost = true;
+          shouldResetRuntime = true;
           interruptHandle.requestInterrupt();
           completeErrorOnce(
             JsExecutionFailure(
@@ -231,7 +283,7 @@ class QjsSandboxRuntime implements JsRuntime {
         sw.stop();
         return JsExecutionResult(
           value: asyncValue,
-          logs: List.unmodifiable(logs),
+          logs: List.unmodifiable(logs.entries),
           elapsedMs: sw.elapsedMilliseconds,
         );
       }
@@ -240,21 +292,26 @@ class QjsSandboxRuntime implements JsRuntime {
       sw.stop();
       return JsExecutionResult(
         value: syncValue,
-        logs: List.unmodifiable(logs),
+        logs: List.unmodifiable(logs.entries),
         elapsedMs: sw.elapsedMilliseconds,
       );
     } on AppFailure {
       rethrow;
     } on qjs.JSException catch (e, st) {
       if (cancelledByToken || (cancelToken?.isCancelled ?? false)) {
+        shouldResetRuntime = true;
         throw CancelledFailure(cause: e, stackTrace: st);
       }
-      throw _mapJsObjectError(
+      final failure = _mapJsObjectError(
         e,
         sourceId: sourceId,
         timedOutByHost: timedOutByHost,
         stackTrace: st,
       );
+      if (failure.isTimeout) {
+        shouldResetRuntime = true;
+      }
+      throw failure;
     } on qjs.JSNativeException catch (e, st) {
       throw JsExecutionFailure(
         message: 'QuickJS native error: ${e.message}',
@@ -264,6 +321,7 @@ class QjsSandboxRuntime implements JsRuntime {
       );
     } catch (e, st) {
       if (cancelledByToken || (cancelToken?.isCancelled ?? false)) {
+        shouldResetRuntime = true;
         throw CancelledFailure(cause: e, stackTrace: st);
       }
       throw JsExecutionFailure(
@@ -275,7 +333,11 @@ class QjsSandboxRuntime implements JsRuntime {
     } finally {
       asyncDeadlineTimer?.cancel();
       cancelToken?.removeListener(onCancel);
-      if (_rt != null && !_rt!.isReleased) {
+      if (shouldResetRuntime) {
+        // An interrupted VM can be left mid-execution; rebuild it before the
+        // next script runs.
+        resetRuntime();
+      } else if (_rt != null && !_rt!.isReleased) {
         _rt!.clearDeadline();
         _rt!.onUncaughtError = null;
         _rt!.onUnhandledRejection = null;
@@ -283,7 +345,7 @@ class QjsSandboxRuntime implements JsRuntime {
     }
   }
 
-  void _installConsole(qjs.JSRuntime rt, List<String> logs) {
+  void _installConsole(qjs.JSRuntime rt, _LogBuffer logs) {
     final consoleObj = qjs.JSObject.create(rt);
     for (final level in ['log', 'info', 'warn', 'error', 'debug']) {
       consoleObj[level] = qjs.JSFunction.createFromHostFunction(
@@ -325,7 +387,7 @@ class QjsSandboxRuntime implements JsRuntime {
     ).asValue;
   }
 
-  void _installHostNamespace(qjs.JSRuntime rt, List<String> logs) {
+  void _installHostNamespace(qjs.JSRuntime rt, _LogBuffer logs) {
     final hostObj = qjs.JSObject.create(rt);
 
     hostObj['log'] = qjs.JSFunction.createFromHostFunction(
@@ -655,7 +717,7 @@ class QjsSandboxRuntime implements JsRuntime {
     }
   }
 
-  static String _evaluateDigestHost(
+  String _evaluateDigestHost(
     qjs.JSRuntime rt,
     List<qjs.JSValue> args, {
     required bool outputBase64,
@@ -669,7 +731,7 @@ class QjsSandboxRuntime implements JsRuntime {
         : JsCryptoHelpers.digestHex(dataArg, algorithm);
   }
 
-  static String _evaluateHmacHost(
+  String _evaluateHmacHost(
     qjs.JSRuntime rt,
     List<qjs.JSValue> args, {
     required bool outputBase64,
@@ -687,7 +749,7 @@ class QjsSandboxRuntime implements JsRuntime {
         : JsCryptoHelpers.hmacHex(dataArg, keyArg, algorithm);
   }
 
-  static Object? _evaluateAesHost(
+  Object? _evaluateAesHost(
     qjs.JSRuntime rt,
     List<qjs.JSValue> args, {
     required bool encrypt,
@@ -751,7 +813,7 @@ class QjsSandboxRuntime implements JsRuntime {
     return utf8.decode(plain, allowMalformed: true);
   }
 
-  static Object? _evaluateSymmetricHost(
+  Object? _evaluateSymmetricHost(
     qjs.JSRuntime rt,
     List<qjs.JSValue> args,
   ) {
@@ -837,7 +899,7 @@ class QjsSandboxRuntime implements JsRuntime {
   static bool _isByteContainer(Object? value) =>
       value is List || value is Map || value is Uint8List;
 
-  static String? _jsToOptionalString(qjs.JSRuntime rt, qjs.JSValue value) {
+  String? _jsToOptionalString(qjs.JSRuntime rt, qjs.JSValue value) {
     if (value.isUndefined || value.isNull) return null;
     final text = _jsToString(rt, value).trim();
     return text.isEmpty ? null : text;
@@ -863,7 +925,7 @@ class QjsSandboxRuntime implements JsRuntime {
     return qjs.JSValue.string(rt, value.toString());
   }
 
-  static Object? _jsToDart(qjs.JSRuntime rt, qjs.JSValue value) {
+  Object? _jsToDart(qjs.JSRuntime rt, qjs.JSValue value) {
     if (value.isUndefined || value.isNull) return null;
     if (value.isBoolean) return value.asBoolean;
     if (value.isNumber) {
@@ -882,7 +944,7 @@ class QjsSandboxRuntime implements JsRuntime {
     return _jsToString(rt, value);
   }
 
-  static String _jsToString(qjs.JSRuntime rt, qjs.JSValue value) {
+  String _jsToString(qjs.JSRuntime rt, qjs.JSValue value) {
     if (value.isUndefined) return '';
     if (value.isNull) return 'null';
     if (value.isBoolean) return value.asBoolean.toString();
@@ -900,11 +962,12 @@ class QjsSandboxRuntime implements JsRuntime {
     return value.type.name;
   }
 
-  static String _stringifyObject(qjs.JSRuntime rt, qjs.JSValue value) {
-    final jsonObj = rt.global['JSON'].asObject;
-    final stringify = jsonObj['stringify'].asFunctionUnsafe;
-    final res = stringify([value], jsonObj.asValue);
-    if (res.isString) return res.asDartString;
+  String _stringifyObject(qjs.JSRuntime rt, qjs.JSValue value) {
+    final stringify = _nativeStringify;
+    if (stringify != null) {
+      final res = stringify([value]);
+      if (res.isString) return res.asDartString;
+    }
     return value.asObject.toString();
   }
 
@@ -938,7 +1001,7 @@ class QjsSandboxRuntime implements JsRuntime {
     );
   }
 
-  static JsExecutionFailure _mapJsValueRejection(
+  JsExecutionFailure _mapJsValueRejection(
     qjs.JSRuntime rt,
     qjs.JSValue reason, {
     required String? sourceId,
@@ -979,5 +1042,24 @@ class QjsSandboxRuntime implements JsRuntime {
   Future<void> dispose() async {
     _disposed = true;
     resetRuntime();
+  }
+}
+
+/// Bounded host-side log collector for a single script evaluation.
+class _LogBuffer {
+  final List<String> entries = <String>[];
+  int _chars = 0;
+  bool _truncated = false;
+
+  void add(String text) {
+    if (_truncated) return;
+    if (entries.length >= QjsSandboxRuntime.maxLogEntries ||
+        _chars + text.length > QjsSandboxRuntime.maxLogChars) {
+      _truncated = true;
+      entries.add('… 日志已截断（超出上限）');
+      return;
+    }
+    _chars += text.length;
+    entries.add(text);
   }
 }

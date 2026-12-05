@@ -256,6 +256,7 @@ class TtsChannelHandler(
         eventSink = null
         TtsPlaybackService.setDelegate(null)
         shutdownInternal()
+        mainHandler.removeCallbacksAndMessages(null)
     }
 
     private fun handleInitialize(result: MethodChannel.Result) {
@@ -566,6 +567,8 @@ class TtsChannelHandler(
                 activeUtteranceId = null
             }
             isPlayingAudio = false
+            abandonAudioFocus()
+            TtsPlaybackService.stopPlayback()
             return false
         }
         return true

@@ -58,6 +58,13 @@ class ReplaceRulesController extends Notifier<ReplaceRulesState> {
     final sourceRepo = ref.read(sourceRepositoryProvider);
     final bookRepo = ref.read(bookRepositoryProvider);
 
+    // Rules may have changed on disk; drop memoized rule sets before previews
+    // and chapter loads re-read them.
+    final sanitizer = ref.read(contentSanitizerProvider);
+    if (sanitizer is ContentSanitizerRuleCache) {
+      sanitizer.invalidateRules();
+    }
+
     try {
       final rules = await sourceRepo.listReplaceRules();
       if (!_isAlive) return;

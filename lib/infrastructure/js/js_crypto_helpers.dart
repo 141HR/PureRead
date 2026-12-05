@@ -553,10 +553,24 @@ class JsCryptoHelpers {
     return utf8.decode(bytes, allowMalformed: true);
   }
 
-  /// Decompresses gzip-compressed [data] bytes.
+  /// Decompresses gzip-compressed [data] bytes, capping output at 16 MiB to
+  /// defend against gzip bombs.
   static Uint8List unGzipBytes(List<int> data) {
     if (data.isEmpty) return Uint8List(0);
-    return Uint8List.fromList(gzip.decode(data));
+    const maxOutputBytes = 16 * 1024 * 1024;
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+    final sink = ByteConversionSink.withCallback((List<int> chunk) {
+      total += chunk.length;
+      if (total > maxOutputBytes) {
+        throw const FormatException('Gzip output exceeds 16 MiB limit.');
+      }
+      builder.add(chunk);
+    });
+    final input = gzip.decoder.startChunkedConversion(sink);
+    input.add(data);
+    input.close();
+    return builder.takeBytes();
   }
 
   /// Compresses [data] bytes using gzip.

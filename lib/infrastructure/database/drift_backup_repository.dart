@@ -11,6 +11,12 @@ import 'app_database.dart';
 import 'database_backup_guard.dart';
 import 'drift_mappers.dart';
 
+/// Hard limits guarding backup restore against decompression bombs.
+const int _maxEntryCount = 20000;
+const int _maxEntryBytes = 256 * 1024 * 1024;
+const int _maxTotalBytes = 1024 * 1024 * 1024;
+const int _maxArchiveBytes = 512 * 1024 * 1024;
+
 /// Drift + `package:archive` implementation of [BackupRepository] handling
 /// `.pureread.zip` export, archive/manifest validation, pre-restore database
 /// snapshots via [DatabaseBackupGuard], transactional merge/overwrite restore,
@@ -566,6 +572,13 @@ class DriftBackupRepository implements BackupRepository {
 
     final Uint8List rawBytes;
     try {
+      final length = await file.length();
+      if (length > _maxArchiveBytes) {
+        throw FileAccessFailure(
+          message: '备份文件超过上限（$_maxArchiveBytes 字节）：$archivePath',
+          filePath: archivePath,
+        );
+      }
       rawBytes = await file.readAsBytes();
     } catch (error, stackTrace) {
       throw FileAccessFailure(
@@ -601,9 +614,36 @@ class DriftBackupRepository implements BackupRepository {
 
     try {
       final fileEntries = <String, ArchiveFile>{};
+      var entryCount = 0;
+      var totalDeclaredBytes = 0;
       for (final entry in archive) {
+        if (++entryCount > _maxEntryCount) {
+          throw FileAccessFailure(
+            message: '备份包条目数超过上限 $_maxEntryCount',
+            filePath: archivePath,
+          );
+        }
+        if (entry.isSymbolicLink || entry.isHardLink) {
+          throw FileAccessFailure(
+            message: '备份包禁止包含符号链接或硬链接条目：${entry.name}',
+            filePath: archivePath,
+          );
+        }
         if (!entry.isFile || entry.isDirectory) {
           continue;
+        }
+        if (entry.size > _maxEntryBytes) {
+          throw FileAccessFailure(
+            message: '备份包内单个文件超过上限：${entry.name}',
+            filePath: archivePath,
+          );
+        }
+        totalDeclaredBytes += entry.size;
+        if (totalDeclaredBytes > _maxTotalBytes) {
+          throw FileAccessFailure(
+            message: '备份包解压总大小超过上限',
+            filePath: archivePath,
+          );
         }
         final normalized = _normalizeEntryPath(entry.name);
         if (normalized == null) {

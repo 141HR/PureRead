@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:math' as math;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -423,14 +424,42 @@ class BookshelfController extends Notifier<BookshelfState> {
 
     final bookRepo = ref.read(bookRepositoryProvider);
     final cacheGateway = ref.read(chapterCacheGatewayProvider);
+    final fileGateway = ref.read(bookFileStorageGatewayProvider);
     try {
+      final deletedBooks = <Book>[];
       for (final id in ids) {
+        final book = await bookRepo.getBookById(id);
+        if (!_isAlive) return;
+        if (book != null) deletedBooks.add(book);
         if (deleteCachedChapters) {
           await cacheGateway.deleteBookCache(id);
           if (!_isAlive) return;
         }
         await bookRepo.deleteBook(id);
         if (!_isAlive) return;
+      }
+
+      if (deletedBooks.isNotEmpty) {
+        try {
+          final remaining = await bookRepo.listBooks();
+          final referenced = <String>{
+            for (final book in remaining) ...[
+              if (book.localFilePath != null) book.localFilePath!,
+              if (book.coverPath != null) book.coverPath!,
+            ],
+          };
+          await fileGateway.cleanupDeletedBookFiles(
+            deletedBooks: deletedBooks,
+            referencedPaths: referenced,
+          );
+        } catch (error, stackTrace) {
+          developer.log(
+            'Orphan book file cleanup failed after deletion',
+            name: 'bookshelf',
+            error: error,
+            stackTrace: stackTrace,
+          );
+        }
       }
 
       final remainingSelected = Set<String>.from(state.selectedBookIds)

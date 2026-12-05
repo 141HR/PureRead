@@ -223,6 +223,234 @@ void main() {
       expect(out, equals('正文开始。'));
     });
   });
+
+  group('RegexRiskScreener', () {
+    test('passes structurally linear patterns as safe', () {
+      const safePatterns = <String>[
+        r'^求月票.*$',
+        r'【.*?】',
+        r'广告\d+',
+        r'水印[A-Z]+',
+        r'测试\s*尾注',
+        r'<script[^>]*>',
+        r'(?:abc)+',
+        r'a{3}',
+        r'x[}\]]*y',
+        r'\( paren \)',
+      ];
+      for (final pattern in safePatterns) {
+        expect(
+          RegexRiskScreener.screen(pattern).isRisky,
+          isFalse,
+          reason: pattern,
+        );
+      }
+    });
+
+    test('flags catastrophic backtracking shapes as risky', () {
+      expect(
+        RegexRiskScreener.screen(r'(a+)+b').reasons,
+        contains(RegexRiskReason.nestedQuantifier),
+      );
+      expect(
+        RegexRiskScreener.screen(r'(\w+\s*)+$').reasons,
+        contains(RegexRiskReason.nestedQuantifier),
+      );
+      expect(
+        RegexRiskScreener.screen(r'(a|ab)*c').reasons,
+        contains(RegexRiskReason.nestedQuantifier),
+      );
+      expect(
+        RegexRiskScreener.screen(r'.*\s*X').reasons,
+        contains(RegexRiskReason.adjacentQuantifiers),
+      );
+      expect(
+        RegexRiskScreener.screen(r'\1(a)').reasons,
+        contains(RegexRiskReason.backreference),
+      );
+      expect(
+        RegexRiskScreener.screen(r'(?=.*广告)x').reasons,
+        contains(RegexRiskReason.lookaround),
+      );
+      expect(
+        RegexRiskScreener.screen(r'a*b*c*d*e*f*').reasons,
+        contains(RegexRiskReason.quantifierDensity),
+      );
+      expect(
+        RegexRiskScreener.screen('a' * (RegexRiskScreener.maxInlinePatternLength + 1)).reasons,
+        contains(RegexRiskReason.tooLong),
+      );
+    });
+
+    test('does not flag quantifiers separated by literals or alternation', () {
+      expect(RegexRiskScreener.screen(r'a*bc+').isRisky, isFalse);
+      expect(RegexRiskScreener.screen(r'a+|b+').isRisky, isFalse);
+      expect(RegexRiskScreener.screen(r'\[(\d+)\]').isRisky, isFalse);
+    });
+  });
+
+  group('ContentSanitizerImpl ReDoS protection', () {
+    test('drops a catastrophic regex via sandbox timeout instead of hanging', () async {
+      final sanitizer = ContentSanitizerImpl(
+        ruleLoader: (_) async => <ReplaceRule>[
+          makeRule(id: 'bomb', pattern: r'(a+)+b'),
+          makeRule(id: 'cleanup', pattern: r'(a+)+c'),
+          makeRule(id: 'tidy', pattern: r'Z+', replacement: ''),
+        ],
+        regexTimeout: const Duration(milliseconds: 200),
+        regexBudget: const Duration(seconds: 2),
+      );
+      addTearDown(sanitizer.dispose);
+
+      final bomb = 'a' * 48;
+      final sw = Stopwatch()..start();
+      final out = await sanitizer.sanitize(
+        '${bomb}ZZ',
+        const SanitizeContext(bookId: 'b1', chapterTitle: 'ch1'),
+      );
+      sw.stop();
+
+      // Both bombs are dropped, the trailing safe rule still runs.
+      expect(out, equals(bomb));
+      expect(sw.elapsed, lessThan(const Duration(seconds: 10)));
+      expect(sanitizer.timedOutPatterns, <String>[r'(a+)+b', r'(a+)+c']);
+
+      // A later chapter skips the known-bad patterns without paying again.
+      final again = await sanitizer.sanitize(
+        '${bomb}Z',
+        const SanitizeContext(bookId: 'b1', chapterTitle: 'ch2'),
+      );
+      expect(again, equals(bomb));
+    });
+
+    test('skips patterns longer than the hard length cap', () async {
+      var loads = 0;
+      final sanitizer = ContentSanitizerImpl(
+        ruleLoader: (_) async {
+          loads++;
+          return <ReplaceRule>[
+            makeRule(
+              id: 'huge',
+              pattern: 'x' * (ContentSanitizerImpl.defaultMaxRegexPatternLength + 1),
+              replacement: 'NO',
+            ),
+          ];
+        },
+      );
+      addTearDown(sanitizer.dispose);
+
+      final out = await sanitizer.sanitize(
+        'x',
+        const SanitizeContext(bookId: 'b1', chapterTitle: 'ch1'),
+      );
+      expect(out, equals('x'));
+      expect(loads, 1);
+    });
+
+    test('keeps rule order across regex and literal runs', () async {
+      final rules = <ReplaceRule>[
+        makeRule(id: 'regex-1', pattern: r'AD\d+', replacement: 'TOKEN'),
+        makeRule(id: 'literal', pattern: 'TOKEN', replacement: 'OK', isRegex: false),
+        makeRule(id: 'regex-2', pattern: r'OK', replacement: 'FINAL'),
+      ];
+      final sanitizer = ContentSanitizerImpl(ruleLoader: (_) async => rules);
+      addTearDown(sanitizer.dispose);
+
+      final out = await sanitizer.sanitize(
+        'AD123',
+        const SanitizeContext(bookId: 'b1', chapterTitle: 'ch1'),
+      );
+      expect(out, equals('FINAL'));
+    });
+  });
+
+  group('ContentSanitizerImpl rule cache', () {
+    test('memoizes repository-backed rule sets until invalidated or expired', () async {
+      final repo = _CountingSourceRepository(<ReplaceRule>[
+        makeRule(id: 'r1', pattern: r'【.*?】', replacement: ''),
+      ]);
+      final sanitizer = ContentSanitizerImpl(
+        sourceRepository: repo,
+        ruleCacheTtl: const Duration(seconds: 60),
+      );
+      addTearDown(sanitizer.dispose);
+      const context = SanitizeContext(bookId: 'b1', chapterTitle: 'ch1');
+
+      await sanitizer.sanitize('【甲】正文', context);
+      await sanitizer.sanitize('【乙】正文', context);
+      expect(repo.listCalls, 1);
+
+      // A different scope is a different cache entry.
+      await sanitizer.sanitize(
+        '【丙】正文',
+        const SanitizeContext(bookId: 'b2', chapterTitle: 'ch1'),
+      );
+      expect(repo.listCalls, 2);
+
+      sanitizer.invalidateRules();
+      await sanitizer.sanitize('【丁】正文', context);
+      expect(repo.listCalls, 3);
+    });
+
+    test('never memoizes custom rule loaders', () async {
+      var loads = 0;
+      final sanitizer = ContentSanitizerImpl(
+        ruleLoader: (_) async {
+          loads++;
+          return <ReplaceRule>[];
+        },
+      );
+      addTearDown(sanitizer.dispose);
+      const context = SanitizeContext(bookId: 'b1', chapterTitle: 'ch1');
+
+      await sanitizer.sanitize('正文', context);
+      await sanitizer.sanitize('正文', context);
+      expect(loads, 2);
+    });
+  });
+}
+
+class _CountingSourceRepository implements SourceRepository {
+  _CountingSourceRepository(this._rules);
+
+  final List<ReplaceRule> _rules;
+  int listCalls = 0;
+
+  @override
+  Future<List<ReplaceRule>> listReplaceRules({
+    bool enabledOnly = false,
+    String? sourceId,
+    String? bookId,
+  }) async {
+    listCalls++;
+    return _rules;
+  }
+
+  @override
+  Future<void> deleteReplaceRule(String ruleId) async {}
+
+  @override
+  Future<void> deleteSource(String sourceId) async {}
+
+  @override
+  Future<BookSource?> getSourceById(String sourceId) async => null;
+
+  @override
+  Future<List<BookSource>> listSources({bool enabledOnly = false}) async =>
+      const <BookSource>[];
+
+  @override
+  Future<void> saveReplaceRule(ReplaceRule rule) async {}
+
+  @override
+  Future<void> saveSource(BookSource source) async {}
+
+  @override
+  Future<void> saveSources(List<BookSource> sources) async {}
+
+  @override
+  Stream<List<BookSource>> watchSources() =>
+      const Stream<List<BookSource>>.empty();
 }
 
 class _FakeSourceRepository implements SourceRepository {
