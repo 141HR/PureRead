@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:developer' as developer;
 import 'dart:isolate';
 
@@ -41,7 +40,7 @@ Future<void> regexSandboxWorkerMain(SendPort hostPort) async {
   hostPort.send(commands.sendPort);
 
   const maxCachedRegexes = 256;
-  final cache = LinkedHashMap<String, RegExp?>();
+  final cache = <String, RegExp?>{};
 
   await for (final Object? raw in commands) {
     if (raw is! List || raw.length != 3) continue;
@@ -79,12 +78,14 @@ Future<void> regexSandboxWorkerMain(SendPort hostPort) async {
 }
 
 RegExp? _compileCached(
-  LinkedHashMap<String, RegExp?> cache,
+  Map<String, RegExp?> cache,
   String pattern,
   int maxCachedRegexes,
 ) {
-  final existing = cache.remove(pattern);
-  if (existing != null) {
+  // `null` is a cached verdict too (malformed pattern), so probe by key.
+  if (cache.containsKey(pattern)) {
+    final existing = cache.remove(pattern);
+    // Re-insert so eviction below always drops the least recently used entry.
     cache[pattern] = existing;
     return existing;
   }

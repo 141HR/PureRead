@@ -59,10 +59,11 @@ class ReplaceRulesController extends Notifier<ReplaceRulesState> {
     final bookRepo = ref.read(bookRepositoryProvider);
 
     // Rules may have changed on disk; drop memoized rule sets before previews
-    // and chapter loads re-read them.
+    // and chapter loads re-read them. (An unrelated interface does not promote
+    // via `is`, so bind it with a type pattern instead.)
     final sanitizer = ref.read(contentSanitizerProvider);
-    if (sanitizer is ContentSanitizerRuleCache) {
-      sanitizer.invalidateRules();
+    if (sanitizer case final ContentSanitizerRuleCache ruleCache) {
+      ruleCache.invalidateRules();
     }
 
     try {
