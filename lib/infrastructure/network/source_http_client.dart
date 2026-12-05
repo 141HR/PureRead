@@ -439,14 +439,22 @@ class SourceHttpClient {
       Object? currentData = data;
       Map<String, String>? currentHeaders = headers;
       var hops = 0;
+      String? lastRateLimitedHost;
+      String? firstRedirectLocation;
       late Response<List<int>> response;
 
       while (true) {
-        await _rateLimiter.acquire(
-          HostIsolatedCookieJar.hostKeyForUri(currentUri),
-          effectiveRateLimit,
-          cancelToken: cancelToken,
-        );
+        final currentHostKey = HostIsolatedCookieJar.hostKeyForUri(currentUri);
+        // Same-host redirect hops belong to the same logical request and must
+        // not sleep for a duplicate rate-limit slot.
+        if (lastRateLimitedHost != currentHostKey) {
+          await _rateLimiter.acquire(
+            currentHostKey,
+            effectiveRateLimit,
+            cancelToken: cancelToken,
+          );
+          lastRateLimitedHost = currentHostKey;
+        }
 
         final mergedHeaders = _mergeHeaders(
           defaultHeaders: defaultHeaders,
@@ -514,12 +522,14 @@ class SourceHttpClient {
           );
         }
 
+        final trimmedLocation = location.trim();
         final nextUri = tryNormalizeHttpUri(
-          resolveUrl(location, currentUri.toString()),
+          resolveUrl(trimmedLocation, currentUri.toString()),
         );
         if (nextUri == null) break;
         _assertHostAllowed(nextUri);
 
+        firstRedirectLocation ??= trimmedLocation;
         hops++;
         if (hopStatus == HttpStatus.seeOther ||
             ((hopStatus == HttpStatus.movedPermanently ||
@@ -577,6 +587,7 @@ class SourceHttpClient {
 
       final redirectLocation =
           flatHeaders['location'] ??
+          firstRedirectLocation ??
           (response.redirects.isNotEmpty
               ? response.redirects.first.location.toString()
               : null);

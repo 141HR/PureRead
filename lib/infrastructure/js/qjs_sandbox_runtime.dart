@@ -48,7 +48,7 @@ class QjsSandboxRuntime implements JsRuntime {
 
   qjs.JSRuntime? _rt;
   qjs.JSFunction? _nativeStringify;
-  Future<void> _evaluateLock = Future<void>.value();
+  Future<void>? _evaluateLock;
   bool _disposed = false;
 
   QjsSandboxRuntime({
@@ -109,12 +109,16 @@ class QjsSandboxRuntime implements JsRuntime {
   }
 
   Future<T> _serialize<T>(Future<T> Function() action) {
-    final previous = _evaluateLock;
+    final previous = _evaluateLock ?? Future<void>.value();
     final release = Completer<void>();
-    _evaluateLock = release.future;
+    final lockFuture = release.future;
+    _evaluateLock = lockFuture;
     return previous
         .then((_) => action())
         .whenComplete(() {
+          if (identical(_evaluateLock, lockFuture)) {
+            _evaluateLock = null;
+          }
           if (!release.isCompleted) {
             release.complete();
           }
@@ -1041,6 +1045,7 @@ class QjsSandboxRuntime implements JsRuntime {
   @override
   Future<void> dispose() async {
     _disposed = true;
+    _evaluateLock = null;
     resetRuntime();
   }
 }
