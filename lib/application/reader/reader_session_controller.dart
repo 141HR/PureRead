@@ -40,6 +40,8 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
 
   bool _disposed = false;
   bool _initialized = false;
+  bool _keepScreenOnActivated = false;
+  bool _volumeKeyPagingActivated = false;
   Timer? _saveDebounceTimer;
   Timer? _resizeDebounceTimer;
   StreamSubscription<VolumeKeyDirection>? _volumeSub;
@@ -58,6 +60,9 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
   PaginationConfig? _cachedPagesConfig;
 
   bool get _isAlive => !_disposed && ref.mounted;
+
+  /// Whether this session controller has been disposed.
+  bool get isDisposed => _disposed;
 
   static bool _isOnlineBook(Book book) =>
       book.providerType == ProviderType.jsPlugin ||
@@ -156,6 +161,8 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
   ReaderSessionState build() {
     _disposed = false;
     _initialized = false;
+    _keepScreenOnActivated = false;
+    _volumeKeyPagingActivated = false;
     _sessionEpoch = 0;
     _layoutEpoch = 0;
     _sourceEpoch = 0;
@@ -211,10 +218,12 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
       }
 
       // Restore system defaults when leaving reader (PRD F3.4).
-      if (snap.keepScreenOn) {
+      if (snap.keepScreenOn || _keepScreenOnActivated) {
+        _keepScreenOnActivated = false;
         unawaited(platform.setKeepScreenOn(false));
       }
-      if (snap.volumeKeyPaging) {
+      if (snap.volumeKeyPaging || _volumeKeyPagingActivated) {
+        _volumeKeyPagingActivated = false;
         unawaited(platform.setVolumeKeyPaging(false));
       }
       if (snap.isImmersive) {
@@ -303,11 +312,21 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     });
 
     if (keepScreenOn) {
-      await platform.setKeepScreenOn(true);
+      _keepScreenOnActivated = true;
+      try {
+        await platform.setKeepScreenOn(true);
+      } catch (_) {
+        // Hardware keep-screen-on failure must not block reading.
+      }
       if (!_isAlive) return;
     }
     if (volumeKeyPaging) {
-      await platform.setVolumeKeyPaging(true);
+      _volumeKeyPagingActivated = true;
+      try {
+        await platform.setVolumeKeyPaging(true);
+      } catch (_) {
+        // Hardware volume-key paging failure must not block reading.
+      }
       if (!_isAlive) return;
     }
 
@@ -404,6 +423,9 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
           isLoading: false,
           availableThemes: themes,
           activeTheme: activeTheme,
+          keepScreenOn: keepScreenOn,
+          volumeKeyPaging: volumeKeyPaging,
+          safeAreaEnabled: safeAreaEnabled,
           errorMessage: _formatError(error),
         ),
       );
@@ -425,6 +447,9 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     }
 
     _viewportSize = size;
+    if (state.isPaginating) {
+      _layoutEpoch++;
+    }
     if (previous == null || !debounce || state.paginationConfig == null) {
       _resizeDebounceTimer?.cancel();
       unawaited(_repaginateCurrentChapterPreservingAnchor());
@@ -480,10 +505,9 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
   Future<void> _repaginateCurrentChapterPreservingAnchor() async {
     if (!_isAlive || _viewportSize == null) return;
     if (state.chapters.isEmpty) return;
-    // If initial chapter load is already in flight and has not resolved text yet,
-    // let `_loadChapterAndPaginate` pick up the updated `_viewportSize` on completion
-    // rather than triggering a duplicate concurrent isolate read.
-    if (state.isPaginating && state.currentChapterText.isEmpty) return;
+    // If a chapter load/pagination is already in flight, let `_loadChapterAndPaginate`
+    // pick up the updated `_viewportSize` / `activeTheme` via `_layoutEpoch`.
+    if (state.isPaginating) return;
 
     final resolved = resolveLayoutConfig(_viewportSize!, state.activeTheme);
     final newConfig = resolved.config;
@@ -493,6 +517,8 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
       return;
     }
 
+    final sessionEpoch = _sessionEpoch;
+    final sourceEpoch = _sourceEpoch;
     final layoutEpoch = ++_layoutEpoch;
     if (_cachedPagesConfig != newConfig) {
       _chapterPagesCache.clear();
@@ -502,60 +528,93 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     // Never mutate state.anchorOffset here! Always anchor from state.anchorOffset.
     final anchor = state.anchorOffset;
     final chapterIdx = state.currentChapterIndex;
-    final text = state.currentChapterText.isNotEmpty
-        ? state.currentChapterText
-        : await _getOrLoadChapterText(chapterIdx, schedulePreload: false);
-    if (!_isAlive || layoutEpoch != _layoutEpoch) return;
+    if (chapterIdx < 0 || chapterIdx >= state.chapters.length) return;
 
-    final pages = await _paginateChapterCached(
-      chapterIndex: chapterIdx,
-      sanitizedText: text,
-      config: newConfig,
-      priorityCharOffset: anchor,
-      layoutEpoch: layoutEpoch,
-    );
-    if (!_isAlive || layoutEpoch != _layoutEpoch) return;
+    try {
+      final text = state.currentChapterText.isNotEmpty
+          ? state.currentChapterText
+          : await _getOrLoadChapterText(chapterIdx, schedulePreload: false);
+      if (!_isAlive ||
+          layoutEpoch != _layoutEpoch ||
+          sessionEpoch != _sessionEpoch ||
+          sourceEpoch != _sourceEpoch) {
+        return;
+      }
 
-    final pageIdx = findPageIndexByCharOffset(pages, anchor);
-    final displayIdx = _alignPageIndex(pageIdx, resolved.columnCount);
+      final pages = await _paginateChapterCached(
+        chapterIndex: chapterIdx,
+        sanitizedText: text,
+        config: newConfig,
+        priorityCharOffset: anchor,
+        layoutEpoch: layoutEpoch,
+      );
+      if (!_isAlive ||
+          layoutEpoch != _layoutEpoch ||
+          sessionEpoch != _sessionEpoch ||
+          sourceEpoch != _sourceEpoch) {
+        return;
+      }
 
-    _commit(
-      state.copyWith(
-        currentChapterText: text,
-        currentPages: pages,
-        currentPageIndex: displayIdx,
-        columnCount: resolved.columnCount,
-        paginationConfig: newConfig,
-        isPaginating: false,
-        clearError: true,
-      ),
-    );
+      final pageIdx = findPageIndexByCharOffset(pages, anchor);
+      final displayIdx = _alignPageIndex(pageIdx, resolved.columnCount);
 
-    unawaited(_prewarmAdjacentChapters(chapterIdx, newConfig, layoutEpoch));
+      _commit(
+        state.copyWith(
+          currentChapterText: text,
+          currentPages: pages,
+          currentPageIndex: displayIdx,
+          columnCount: resolved.columnCount,
+          paginationConfig: newConfig,
+          isPaginating: false,
+          clearError: true,
+        ),
+      );
+
+      unawaited(_prewarmAdjacentChapters(chapterIdx, newConfig, layoutEpoch));
+    } catch (error) {
+      if (!_isAlive ||
+          layoutEpoch != _layoutEpoch ||
+          sessionEpoch != _sessionEpoch ||
+          sourceEpoch != _sourceEpoch) {
+        return;
+      }
+      _commit(
+        state.copyWith(
+          isPaginating: false,
+          errorMessage: _formatError(error),
+        ),
+      );
+    }
   }
 
-  Future<void> _loadChapterAndPaginate({
+  Future<bool> _loadChapterAndPaginate({
     required int chapterIndex,
     required int targetCharOffset,
     required bool landAtEnd,
     required bool preserveAnchor,
+    int? sessionEpochOverride,
   }) async {
-    if (!_isAlive || state.chapters.isEmpty) return;
+    if (!_isAlive || state.chapters.isEmpty) return false;
     final clampedChapter = chapterIndex.clamp(0, state.chapters.length - 1);
-    final sessionEpoch = ++_sessionEpoch;
-    final layoutEpoch = _layoutEpoch;
+    final sessionEpoch = sessionEpochOverride ?? ++_sessionEpoch;
+    if (sessionEpoch != _sessionEpoch) return false;
+    final sourceEpoch = _sourceEpoch;
 
     _commit(state.copyWith(isPaginating: true, clearError: true));
 
     try {
       final text = await _getOrLoadChapterText(clampedChapter);
-      if (!_isAlive || sessionEpoch != _sessionEpoch) return;
+      if (!_isAlive ||
+          sessionEpoch != _sessionEpoch ||
+          sourceEpoch != _sourceEpoch) {
+        return false;
+      }
 
       final clampedOffset = text.isEmpty
           ? 0
           : targetCharOffset.clamp(0, text.length - 1);
 
-      final viewport = _viewportSize;
+      var viewport = _viewportSize;
       if (viewport == null) {
         _commit(
           state.copyWith(
@@ -565,24 +624,51 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
             isPaginating: false,
           ),
         );
-        return;
+        return true;
       }
 
-      final resolved = resolveLayoutConfig(viewport, state.activeTheme);
-      final config = resolved.config;
-      if (_cachedPagesConfig != config) {
-        _chapterPagesCache.clear();
-        _cachedPagesConfig = config;
-      }
+      late ({PaginationConfig config, int columnCount}) resolved;
+      late PaginationConfig config;
+      late List<PageSlice> pages;
+      late int layoutEpoch;
 
-      final pages = await _paginateChapterCached(
-        chapterIndex: clampedChapter,
-        sanitizedText: text,
-        config: config,
-        priorityCharOffset: landAtEnd ? null : clampedOffset,
-        layoutEpoch: layoutEpoch,
-      );
-      if (!_isAlive || sessionEpoch != _sessionEpoch) return;
+      while (true) {
+        layoutEpoch = _layoutEpoch;
+        viewport = _viewportSize;
+        if (viewport == null) {
+          _commit(
+            state.copyWith(
+              currentChapterIndex: clampedChapter,
+              currentChapterText: text,
+              anchorOffset: preserveAnchor ? state.anchorOffset : clampedOffset,
+              isPaginating: false,
+            ),
+          );
+          return true;
+        }
+        resolved = resolveLayoutConfig(viewport, state.activeTheme);
+        config = resolved.config;
+        if (_cachedPagesConfig != config) {
+          _chapterPagesCache.clear();
+          _cachedPagesConfig = config;
+        }
+
+        pages = await _paginateChapterCached(
+          chapterIndex: clampedChapter,
+          sanitizedText: text,
+          config: config,
+          priorityCharOffset: landAtEnd ? null : clampedOffset,
+          layoutEpoch: layoutEpoch,
+        );
+        if (!_isAlive ||
+            sessionEpoch != _sessionEpoch ||
+            sourceEpoch != _sourceEpoch) {
+          return false;
+        }
+        if (layoutEpoch == _layoutEpoch) {
+          break;
+        }
+      }
 
       final int rawPageIdx;
       if (landAtEnd) {
@@ -612,14 +698,20 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
       );
 
       unawaited(_prewarmAdjacentChapters(clampedChapter, config, layoutEpoch));
+      return true;
     } catch (error) {
-      if (!_isAlive || sessionEpoch != _sessionEpoch) return;
+      if (!_isAlive ||
+          sessionEpoch != _sessionEpoch ||
+          sourceEpoch != _sourceEpoch) {
+        return false;
+      }
       _commit(
         state.copyWith(
           isPaginating: false,
           errorMessage: _formatError(error),
         ),
       );
+      return false;
     }
   }
 
@@ -907,29 +999,55 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
   Future<void> jumpToProgressRatio(double ratio) async {
     if (!_isAlive || state.chapters.isEmpty) return;
     final clamped = ratio.clamp(0.0, 1.0);
-    _pushJumpUndoAnchor();
+    final sessionEpoch = ++_sessionEpoch;
+    final sourceEpoch = _sourceEpoch;
 
     final scaled = clamped * state.chapters.length;
     final targetChapter = scaled.floor().clamp(0, state.chapters.length - 1);
     final intraRatio = (scaled - targetChapter).clamp(0.0, 0.9999);
 
-    final text = await _getOrLoadChapterText(
-      targetChapter,
-      schedulePreload: false,
-    );
-    if (!_isAlive) return;
-    final targetOffset = text.isEmpty
-        ? 0
-        : (text.length * intraRatio).floor().clamp(0, text.length - 1);
+    try {
+      final text = await _getOrLoadChapterText(
+        targetChapter,
+        schedulePreload: false,
+      );
+      if (!_isAlive ||
+          sessionEpoch != _sessionEpoch ||
+          sourceEpoch != _sourceEpoch) {
+        return;
+      }
+      final targetOffset = text.isEmpty
+          ? 0
+          : (text.length * intraRatio).floor().clamp(0, text.length - 1);
 
-    await _loadChapterAndPaginate(
-      chapterIndex: targetChapter,
-      targetCharOffset: targetOffset,
-      landAtEnd: false,
-      preserveAnchor: false,
-    );
-    if (!_isAlive) return;
-    await flushProgress();
+      _pushJumpUndoAnchor();
+      final loaded = await _loadChapterAndPaginate(
+        chapterIndex: targetChapter,
+        targetCharOffset: targetOffset,
+        landAtEnd: false,
+        preserveAnchor: false,
+        sessionEpochOverride: sessionEpoch,
+      );
+      if (!loaded ||
+          !_isAlive ||
+          sessionEpoch != _sessionEpoch ||
+          sourceEpoch != _sourceEpoch) {
+        return;
+      }
+      await flushProgress();
+    } catch (error) {
+      if (!_isAlive ||
+          sessionEpoch != _sessionEpoch ||
+          sourceEpoch != _sourceEpoch) {
+        return;
+      }
+      _commit(
+        state.copyWith(
+          isPaginating: false,
+          errorMessage: _formatError(error),
+        ),
+      );
+    }
   }
 
   /// Restores the most recent pre-jump position from `jumpUndoStack`.
@@ -1271,7 +1389,11 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     }
 
     if (_isAlive && needsRepaginate && _viewportSize != null) {
-      await _repaginateCurrentChapterPreservingAnchor();
+      if (state.isPaginating) {
+        _layoutEpoch++;
+      } else {
+        await _repaginateCurrentChapterPreservingAnchor();
+      }
     }
   }
 
@@ -1322,6 +1444,7 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     if (!_isAlive) return;
     final platform = ref.read(platformBridgeProvider);
     final next = !state.keepScreenOn;
+    _keepScreenOnActivated = next;
     _commit(state.copyWith(keepScreenOn: next));
     await platform.setKeepScreenOn(next);
     if (!_isAlive) return;
@@ -1332,6 +1455,7 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     if (!_isAlive) return;
     final platform = ref.read(platformBridgeProvider);
     final next = !state.volumeKeyPaging;
+    _volumeKeyPagingActivated = next;
     _commit(state.copyWith(volumeKeyPaging: next));
     await platform.setVolumeKeyPaging(next);
     if (!_isAlive) return;
@@ -1402,6 +1526,7 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
         currentChapterText: '',
         currentPages: const <PageSlice>[],
         currentPageIndex: 0,
+        isPaginating: chapters.isNotEmpty,
         clearError: true,
       ),
     );
