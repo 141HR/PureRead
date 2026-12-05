@@ -12,6 +12,7 @@ import 'package:pureread/application/reader/tts_controller.dart';
 import 'package:pureread/application/reader/tts_state.dart';
 import 'package:pureread/application/search/change_source_state.dart';
 import 'package:pureread/domain/domain.dart';
+import 'package:pureread/engine/source_engine/sanitizer/regex_sandbox.dart';
 import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/infrastructure/tts/tts.dart';
 
@@ -1125,6 +1126,19 @@ void main() {
         expect(engine.setVoiceCalls, contains('zh_tw_1'));
         expect(engine.setRateCalls, contains(1.6));
         expect(engine.setPitchCalls, contains(1.2));
+      },
+    );
+  });
+
+  group('RegexSandbox lifecycle', () {
+    testWidgets(
+      'dispose cancels pending startup timer cleanly under FakeAsync',
+      (tester) async {
+        final sandbox = RegexSandbox(spawnTimeout: const Duration(seconds: 5));
+        sandbox.warmUp();
+        sandbox.dispose();
+        await tester.pump();
+        expect(sandbox.isUnavailable, isTrue);
       },
     );
   });
