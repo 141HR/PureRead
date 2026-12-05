@@ -31,6 +31,7 @@ class SourcesController extends Notifier<SourcesState> {
     _healthCheckEpoch = 0;
     ref.onDispose(() {
       _disposed = true;
+      _healthCheckEpoch++;
       _healthCheckCancelToken?.cancel();
       _healthCheckCancelToken?.dispose();
       _healthCheckCancelToken = null;
@@ -456,12 +457,13 @@ class SourcesController extends Notifier<SourcesState> {
   /// already-checked results.
   void cancelBatchHealthCheck() {
     if (!_isAlive) return;
+    _healthCheckEpoch++;
     _healthCheckCancelToken?.cancel();
     if (state.isCheckingHealth) {
       state = state.copyWith(
         isCheckingHealth: false,
         statusMessage:
-            '正在停止测活（已完成 ${state.healthCheckedCount}/${state.healthTotalCount}，正常 ${state.healthOkCount}，失效 ${state.healthFailedCount}）',
+            '已停止测活（已完成 ${state.healthCheckedCount}/${state.healthTotalCount}，正常 ${state.healthOkCount}，失效 ${state.healthFailedCount}）',
       );
     }
   }

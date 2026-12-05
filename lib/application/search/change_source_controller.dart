@@ -170,9 +170,9 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
         if (!_isAlive || epoch != _searchEpoch || searchToken.isCancelled) {
           return;
         }
-        state = state.copyWith(
+        state = _applyDiscoveredCandidates(
+          found,
           completedSources: completed,
-          candidates: _sortCandidates(found),
         );
       }
     }
@@ -183,10 +183,10 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
     );
 
     if (!_isAlive || epoch != _searchEpoch) return;
-    state = state.copyWith(
-      isSearching: false,
+    state = _applyDiscoveredCandidates(
+      found,
       completedSources: completed,
-      candidates: _sortCandidates(found),
+      isSearching: false,
     );
   }
 
@@ -200,6 +200,9 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
     final tocEpoch = ++_tocEpoch;
 
     final candidate = state.candidates[index];
+    final targetSourceId = candidate.source.id;
+    final targetBookUrl = candidate.searchItem.bookUrl;
+
     final existingChapters = candidate.chapters;
     if (existingChapters != null && existingChapters.isNotEmpty) {
       final match =
@@ -238,11 +241,17 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
     try {
       final provider = await providerFactory.createProvider(candidate.source);
       if (!_isAlive || tocEpoch != _tocEpoch || tocToken.isCancelled) return;
+      final afterCreateIdx = _syncLocatedLoadingCandidate(
+        targetSourceId,
+        targetBookUrl,
+      );
+      if (afterCreateIdx < 0) return;
+      var activeCandidate = state.candidates[afterCreateIdx];
 
       BookDetail? detail;
       try {
         final detailRes = await provider.getBookDetail(
-          candidate.searchItem.bookUrl,
+          activeCandidate.searchItem.bookUrl,
           cancelToken: tocToken,
         );
         if (!_isAlive || tocEpoch != _tocEpoch || tocToken.isCancelled) return;
@@ -252,13 +261,31 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
       } catch (_) {
         // Fallback to search item URL for TOC if detail step fails.
       }
+      if (!_isAlive || tocEpoch != _tocEpoch || tocToken.isCancelled) return;
+
+      final afterDetailIdx = _syncLocatedLoadingCandidate(
+        targetSourceId,
+        targetBookUrl,
+      );
+      if (afterDetailIdx < 0) return;
+      activeCandidate = state.candidates[afterDetailIdx];
 
       final tocUrl = (detail?.tocUrl.trim().isNotEmpty ?? false)
           ? detail!.tocUrl.trim()
-          : candidate.searchItem.bookUrl;
+          : activeCandidate.searchItem.bookUrl;
 
       final tocRes = await provider.getToc(tocUrl, cancelToken: tocToken);
       if (!_isAlive || tocEpoch != _tocEpoch || tocToken.isCancelled) return;
+
+      final afterTocIdx = _findCandidateIndex(
+        state.candidates,
+        targetSourceId,
+        targetBookUrl,
+      );
+      if (afterTocIdx < 0) {
+        _clearDisappearedSelection();
+        return;
+      }
 
       final targetBookId = state.book?.id ?? '';
       final normalizedChapters = tocRes.chapters
@@ -279,36 +306,44 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
       );
 
       final nextCandidates = List<ChangeSourceCandidate>.of(state.candidates);
-      if (index < nextCandidates.length) {
-        nextCandidates[index] = nextCandidates[index].copyWith(
-          detail: detail,
-          chapters: normalizedChapters,
-          matchResult: match,
-          isLoadingToc: false,
-          clearError: true,
-        );
-      }
+      nextCandidates[afterTocIdx] = nextCandidates[afterTocIdx].copyWith(
+        detail: detail,
+        chapters: normalizedChapters,
+        matchResult: match,
+        isLoadingToc: false,
+        clearError: true,
+      );
 
       state = state.copyWith(
         candidates: List<ChangeSourceCandidate>.unmodifiable(nextCandidates),
+        selectedCandidateIndex: afterTocIdx,
         selectedTargetChapterIndex: match.matchedIndex,
         showManualPicker: !match.isConfident,
         errorMessage: normalizedChapters.isEmpty ? '目标书源目录为空' : null,
+        clearError: normalizedChapters.isNotEmpty,
       );
     } on CancelledFailure {
       return;
     } catch (error) {
-      if (!_isAlive || tocEpoch != _tocEpoch) return;
+      if (!_isAlive || tocEpoch != _tocEpoch || tocToken.isCancelled) return;
       final message = error is AppFailure ? error.message : '目录解析失败：$error';
-      final nextCandidates = List<ChangeSourceCandidate>.of(state.candidates);
-      if (index < nextCandidates.length) {
-        nextCandidates[index] = nextCandidates[index].copyWith(
-          isLoadingToc: false,
-          errorMessage: message,
-        );
+      final errorIdx = _findCandidateIndex(
+        state.candidates,
+        targetSourceId,
+        targetBookUrl,
+      );
+      if (errorIdx < 0) {
+        _clearDisappearedSelection(errorMessage: message);
+        return;
       }
+      final nextCandidates = List<ChangeSourceCandidate>.of(state.candidates);
+      nextCandidates[errorIdx] = nextCandidates[errorIdx].copyWith(
+        isLoadingToc: false,
+        errorMessage: message,
+      );
       state = state.copyWith(
         candidates: List<ChangeSourceCandidate>.unmodifiable(nextCandidates),
+        selectedCandidateIndex: errorIdx,
         errorMessage: message,
       );
     }
@@ -452,6 +487,99 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
       );
       return null;
     }
+  }
+
+  static String _candidateKey(String sourceId, String bookUrl) =>
+      '$sourceId\x00$bookUrl';
+
+  static int _findCandidateIndex(
+    List<ChangeSourceCandidate> candidates,
+    String sourceId,
+    String bookUrl,
+  ) {
+    return candidates.indexWhere(
+      (c) => c.source.id == sourceId && c.searchItem.bookUrl == bookUrl,
+    );
+  }
+
+  ChangeSourceState _applyDiscoveredCandidates(
+    List<ChangeSourceCandidate> found, {
+    required int completedSources,
+    bool? isSearching,
+  }) {
+    final existingByKey = <String, ChangeSourceCandidate>{
+      for (final existing in state.candidates)
+        _candidateKey(existing.source.id, existing.searchItem.bookUrl):
+            existing,
+    };
+    final merged = found
+        .map((candidate) {
+          final existing =
+              existingByKey[_candidateKey(
+                candidate.source.id,
+                candidate.searchItem.bookUrl,
+              )];
+          if (existing == null) return candidate;
+          return existing.copyWith(
+            source: candidate.source,
+            searchItem: candidate.searchItem,
+            isCurrentSource: candidate.isCurrentSource,
+          );
+        })
+        .toList(growable: false);
+
+    final sorted = _sortCandidates(merged);
+    final selected = state.selectedCandidate;
+    int? nextSelectedIndex;
+    var clearSelected = false;
+    if (selected != null) {
+      final relocated = _findCandidateIndex(
+        sorted,
+        selected.source.id,
+        selected.searchItem.bookUrl,
+      );
+      if (relocated >= 0) {
+        nextSelectedIndex = relocated;
+      } else {
+        clearSelected = true;
+      }
+    }
+
+    return state.copyWith(
+      isSearching: isSearching,
+      completedSources: completedSources,
+      candidates: sorted,
+      selectedCandidateIndex: nextSelectedIndex,
+      clearSelectedCandidate: clearSelected,
+    );
+  }
+
+  int _syncLocatedLoadingCandidate(String sourceId, String bookUrl) {
+    final idx = _findCandidateIndex(state.candidates, sourceId, bookUrl);
+    if (idx < 0) {
+      _clearDisappearedSelection();
+      return -1;
+    }
+    final current = state.candidates[idx];
+    if (state.selectedCandidateIndex != idx || !current.isLoadingToc) {
+      final synced = List<ChangeSourceCandidate>.of(state.candidates);
+      synced[idx] = current.copyWith(isLoadingToc: true, clearError: true);
+      state = state.copyWith(
+        candidates: List<ChangeSourceCandidate>.unmodifiable(synced),
+        selectedCandidateIndex: idx,
+      );
+    }
+    return idx;
+  }
+
+  void _clearDisappearedSelection({String? errorMessage}) {
+    state = state.copyWith(
+      clearSelectedCandidate: true,
+      clearSelectedTargetChapter: true,
+      showManualPicker: false,
+      errorMessage: errorMessage,
+      clearError: errorMessage == null,
+    );
   }
 
   List<ChangeSourceCandidate> _sortCandidates(
