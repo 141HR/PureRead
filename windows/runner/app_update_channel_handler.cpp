@@ -72,6 +72,13 @@ bool HasForbiddenPathChars(const std::wstring& path) {
   return false;
 }
 
+std::wstring StripTrailingBackslashes(std::wstring path) {
+  while (path.size() > 3 && path.back() == L'\\') {
+    path.pop_back();
+  }
+  return path;
+}
+
 std::wstring NormalizeFullPath(const std::wstring& path) {
   std::vector<wchar_t> buffer(32768, L'\0');
   const DWORD len = ::GetFullPathNameW(
@@ -79,16 +86,25 @@ std::wstring NormalizeFullPath(const std::wstring& path) {
   if (len == 0 || len >= buffer.size()) {
     return std::wstring();
   }
-  return std::wstring(buffer.data(), len);
+  std::wstring full_path(buffer.data(), len);
+  std::vector<wchar_t> long_buffer(32768, L'\0');
+  const DWORD long_len = ::GetLongPathNameW(
+      full_path.c_str(), long_buffer.data(),
+      static_cast<DWORD>(long_buffer.size()));
+  if (long_len > 0 && long_len < long_buffer.size()) {
+    full_path.assign(long_buffer.data(), long_len);
+  }
+  return StripTrailingBackslashes(std::move(full_path));
 }
 
-// Resolves symlinks/junctions via the file handle; empty result means the path
-// could not be opened or resolved to a local normalized path.
+// Resolves symlinks/junctions/subst paths via the file or directory handle;
+// empty result means the path could not be opened or resolved to a local path.
 std::wstring ResolveFinalPath(const std::wstring& path) {
   const HANDLE handle = ::CreateFileW(
       path.c_str(), FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_BACKUP_SEMANTICS,
+      nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
     return std::wstring();
   }
@@ -107,7 +123,7 @@ std::wstring ResolveFinalPath(const std::wstring& path) {
   if (final_path.compare(0, 4, L"\\\\?\\") == 0) {
     final_path.erase(0, 4);
   }
-  return final_path;
+  return StripTrailingBackslashes(std::move(final_path));
 }
 
 std::wstring ReadExeVersionString(const std::wstring& exe_path,
@@ -167,10 +183,36 @@ std::wstring SanitizeDirectoryComponent(const std::wstring& raw) {
   return out;
 }
 
+struct AllowedUpdateRoot {
+  std::wstring raw_root;
+  std::wstring final_root;
+};
+
+void AppendAllowedRootIfValid(const std::wstring& candidate,
+                              std::vector<AllowedUpdateRoot>& out) {
+  const std::wstring raw_root = NormalizeFullPath(candidate);
+  if (raw_root.empty()) {
+    return;
+  }
+  const DWORD attrs = ::GetFileAttributesW(raw_root.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES ||
+      (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return;
+  }
+  const std::wstring final_root = ResolveFinalPath(raw_root);
+  if (final_root.empty()) {
+    return;
+  }
+  out.push_back(AllowedUpdateRoot{raw_root, final_root});
+}
+
 // Allowed staging roots: Windows portable mode next to the executable, and the
 // standard per-user cache dir (%LOCALAPPDATA%\<Company>\<Product>\cache\updates).
-std::vector<std::wstring> AllowedUpdateRoots() {
-  std::vector<std::wstring> roots;
+// Existing root directories are canonicalized with ResolveFinalPath so parent
+// junctions or subst drives work while symlinks inside updates\ are rejected.
+std::vector<AllowedUpdateRoot> AllowedUpdateRoots() {
+  std::vector<AllowedUpdateRoot> roots;
   std::vector<wchar_t> exe_buf(32768, L'\0');
   const DWORD exe_len = ::GetModuleFileNameW(
       nullptr, exe_buf.data(), static_cast<DWORD>(exe_buf.size()));
@@ -180,7 +222,8 @@ std::vector<std::wstring> AllowedUpdateRoots() {
   const std::wstring exe_path(exe_buf.data(), exe_len);
   const std::wstring exe_dir = ParentDirectory(exe_path);
   if (!exe_dir.empty()) {
-    roots.push_back(exe_dir + L"\\portable\\data\\cache\\updates");
+    AppendAllowedRootIfValid(exe_dir + L"\\portable\\data\\cache\\updates",
+                             roots);
   }
 
   PWSTR local_app_data = nullptr;
@@ -206,30 +249,91 @@ std::vector<std::wstring> AllowedUpdateRoots() {
       base += L"\\" + company;
     }
     base += L"\\" + product + L"\\cache\\updates";
-    roots.push_back(base);
+    AppendAllowedRootIfValid(base, roots);
   }
   return roots;
 }
 
-bool IsWithinAllowedRoot(const std::wstring& final_path,
-                         const std::vector<std::wstring>& roots) {
-  for (const std::wstring& root : roots) {
-    if (final_path.size() <= root.size()) {
-      continue;
+std::wstring ExtractRelativeSuffix(const std::wstring& full_path,
+                                   const std::wstring& root) {
+  if (root.empty() || full_path.size() <= root.size() + 1) {
+    return std::wstring();
+  }
+  if (::_wcsnicmp(full_path.c_str(), root.c_str(), root.size()) != 0) {
+    return std::wstring();
+  }
+  if (root.back() == L'\\') {
+    return full_path.substr(root.size());
+  }
+  if (full_path[root.size()] != L'\\') {
+    return std::wstring();
+  }
+  return full_path.substr(root.size() + 1);
+}
+
+bool HasReparsePointInsideRelativePath(const std::wstring& root,
+                                       const std::wstring& relative_path) {
+  std::wstring cursor = root;
+  size_t start = 0;
+  while (start < relative_path.size()) {
+    const size_t sep = relative_path.find(L'\\', start);
+    if (sep == std::wstring::npos) {
+      // The terminal file component was already checked for reparse attributes.
+      break;
     }
-    if (::_wcsnicmp(final_path.c_str(), root.c_str(), root.size()) != 0) {
-      continue;
-    }
-    if (final_path[root.size()] == L'\\') {
+    const std::wstring segment = relative_path.substr(start, sep - start);
+    if (segment.empty() || segment == L"." || segment == L"..") {
       return true;
     }
+    if (!cursor.empty() && cursor.back() != L'\\') {
+      cursor.push_back(L'\\');
+    }
+    cursor.append(segment);
+    const DWORD attrs = ::GetFileAttributesW(cursor.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      return true;
+    }
+    start = sep + 1;
+  }
+  return false;
+}
+
+bool IsWithinAllowedRoot(const std::wstring& final_path,
+                         const std::wstring& normalized_path,
+                         const std::vector<AllowedUpdateRoot>& roots) {
+  for (const AllowedUpdateRoot& root : roots) {
+    const std::wstring final_rel =
+        ExtractRelativeSuffix(final_path, root.final_root);
+    if (final_rel.empty()) {
+      continue;
+    }
+    std::wstring matched_base;
+    std::wstring norm_rel =
+        ExtractRelativeSuffix(normalized_path, root.raw_root);
+    if (!norm_rel.empty()) {
+      matched_base = root.raw_root;
+    } else {
+      norm_rel = ExtractRelativeSuffix(normalized_path, root.final_root);
+      if (!norm_rel.empty()) {
+        matched_base = root.final_root;
+      }
+    }
+    if (norm_rel.empty() || !EqualsIgnoreCase(norm_rel, final_rel)) {
+      continue;
+    }
+    if (HasReparsePointInsideRelativePath(matched_base, norm_rel)) {
+      continue;
+    }
+    return true;
   }
   return false;
 }
 
 bool ValidateUpdaterFile(const std::wstring& path,
                          const wchar_t* expected_name,
-                         const std::vector<std::wstring>& roots) {
+                         const std::vector<AllowedUpdateRoot>& roots) {
   if (path.empty() || HasForbiddenPathChars(path)) {
     return false;
   }
@@ -242,16 +346,11 @@ bool ValidateUpdaterFile(const std::wstring& path,
     return false;
   }
   const std::wstring final_path = ResolveFinalPath(path);
-  if (final_path.empty()) {
-    return false;
-  }
-  // Any reparse point along the path (file symlink, junction, mount point)
-  // makes the resolved path diverge from the normalized input path.
   const std::wstring normalized = NormalizeFullPath(path);
-  if (normalized.empty() || !EqualsIgnoreCase(final_path, normalized)) {
+  if (final_path.empty() || normalized.empty()) {
     return false;
   }
-  return IsWithinAllowedRoot(final_path, roots);
+  return IsWithinAllowedRoot(final_path, normalized, roots);
 }
 
 std::wstring ResolveSystemPowerShellPath() {
@@ -486,7 +585,7 @@ flutter::EncodableMap AppUpdateChannelHandler::LaunchWindowsUpdater(
     return MakeOutcome("failed", "Updater script or config path is empty or invalid.");
   }
 
-  const std::vector<std::wstring> roots = AllowedUpdateRoots();
+  const std::vector<AllowedUpdateRoot> roots = AllowedUpdateRoots();
   if (!ValidateUpdaterFile(wide_script, kApplyScriptFileName, roots) ||
       !ValidateUpdaterFile(wide_config, kUpdatePlanFileName, roots)) {
     return MakeOutcome(

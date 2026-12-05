@@ -19,7 +19,8 @@ abstract final class AppRoutes {
   static const settings = '/settings';
   static const reader = '/reader/:bookId';
 
-  static String readerForBook(String bookId) => '/reader/$bookId';
+  static String readerForBook(String bookId) =>
+      '/reader/${Uri.encodeComponent(bookId)}';
 }
 
 /// Top-level GoRouter configuration with a stateful adaptive shell for primary
@@ -27,7 +28,7 @@ abstract final class AppRoutes {
 final routerProvider = Provider<GoRouter>((ref) {
   final rootNavigatorKey = GlobalKey<NavigatorState>(debugLabel: 'rootNav');
 
-  return GoRouter(
+  final router = GoRouter(
     navigatorKey: rootNavigatorKey,
     initialLocation: AppRoutes.bookshelf,
     routes: [
@@ -88,4 +89,6 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
     ],
   );
+  ref.onDispose(router.dispose);
+  return router;
 });
