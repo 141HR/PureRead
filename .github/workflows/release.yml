@@ -215,7 +215,6 @@ jobs:
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Sync Git & Release artifacts to Gitee mirror (optional)
-        if: ${{ secrets.GITEE_TOKEN != '' }}
         continue-on-error: true
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
@@ -224,6 +223,10 @@ jobs:
           RELEASE_TAG: ${{ steps.resolve_tag.outputs.tag_name }}
         run: |
           set -euo pipefail
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "::notice::GITEE_TOKEN secret is not configured; skipping Gitee mirror sync."
+            exit 0
+          fi
           ASKPASS_SCRIPT="$(mktemp)"
           trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
           chmod 700 "$ASKPASS_SCRIPT"
@@ -445,13 +448,16 @@ jobs:
           cat dist/latest.json
 
       - name: Upload latest.json to Gitee release (optional)
-        if: ${{ secrets.GITEE_TOKEN != '' && !contains(steps.resolve_tag.outputs.tag_name, '-') }}
+        if: ${{ !contains(steps.resolve_tag.outputs.tag_name, '-') }}
         continue-on-error: true
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           GITEE_OWNER: ${{ vars.GITEE_OWNER || 'rui141' }}
           GITEE_REPO: ${{ vars.GITEE_REPO || 'PureRead' }}
         run: |
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            exit 0
+          fi
           if [ -s dist/gitee_release_id.txt ]; then
             RELEASE_ID="$(cat dist/gitee_release_id.txt)"
             ESCAPED_TOKEN="${GITEE_TOKEN//\\/\\\\}"
