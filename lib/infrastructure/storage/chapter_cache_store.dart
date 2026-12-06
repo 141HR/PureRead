@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import '../../domain/failures/app_failure.dart';
 import 'app_path_resolver.dart';
@@ -28,7 +29,7 @@ class ChapterCacheStore {
       if (!await file.parent.exists()) {
         await file.parent.create(recursive: true);
       }
-      await file.writeAsString(rawText, flush: true);
+      await file.writeAsString(rawText);
       return cacheKey;
     } on FileAccessFailure {
       rethrow;
@@ -138,35 +139,38 @@ class ChapterCacheStore {
     }
   }
 
-  /// Computes total bytes occupied by cached chapters under `cache/chapters/`.
+  /// Computes total bytes occupied by cached chapters under `cache/chapters/`
+  /// inside a background [Isolate].
   Future<int> getTotalCacheBytes() async {
-    final root = _pathResolver.chaptersCacheDir;
+    final rootPath = _pathResolver.chaptersCacheDir.path;
     try {
-      if (!await root.exists()) {
-        return 0;
-      }
-      var total = 0;
-      await for (final entity in root.list(
-        recursive: true,
-        followLinks: false,
-      )) {
-        if (entity is File) {
-          try {
-            total += await entity.length();
-          } on FileSystemException {
-            // Skip transiently removed files while computing totals.
-          }
-        }
-      }
-      return total;
+      return await Isolate.run(() => _measureDirectoryBytesSync(rootPath));
     } on FileSystemException catch (e, st) {
       throw FileAccessFailure(
         message: 'Failed to measure chapter cache size: ${e.message}',
-        filePath: root.path,
+        filePath: rootPath,
         cause: e,
         stackTrace: st,
       );
     }
+  }
+
+  static int _measureDirectoryBytesSync(String rootPath) {
+    final root = Directory(rootPath);
+    if (!root.existsSync()) {
+      return 0;
+    }
+    var total = 0;
+    for (final entity in root.listSync(recursive: true, followLinks: false)) {
+      if (entity is File) {
+        try {
+          total += entity.lengthSync();
+        } on FileSystemException {
+          // Skip transiently removed files while computing totals.
+        }
+      }
+    }
+    return total;
   }
 
   /// Clears all cached chapter files under `cache/chapters/` and returns the

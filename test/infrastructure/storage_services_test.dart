@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:pureread/domain/domain.dart';
+import 'package:pureread/infrastructure/storage/chapter_cache_store.dart';
 import 'package:pureread/infrastructure/storage/storage.dart';
 
 class _RecordingFontLoader extends FontLoader {
@@ -284,5 +285,48 @@ void main() {
         throwsA(isA<FileAccessFailure>()),
       );
     });
+  });
+
+  group('ChapterCacheStore', () {
+    test(
+      'writes ephemeral chapters without flush and computes recursive total bytes in Isolate.run',
+      () async {
+        final resolver = await AppPathResolver.resolve(
+          executablePath: p.join(tempDir.path, 'pureread.exe'),
+          isWindowsOverride: false,
+          supportDirProvider: () async =>
+              Directory(p.join(tempDir.path, 'support')),
+          cacheDirProvider: () async =>
+              Directory(p.join(tempDir.path, 'cache')),
+        );
+        final store = ChapterCacheStore(resolver);
+
+        // Handles missing directory cleanly.
+        await resolver.chaptersCacheDir.delete(recursive: true);
+        expect(await store.getTotalCacheBytes(), 0);
+
+        final key0 = await store.writeChapter('book-a', 0, '第一章 正文');
+        final key1 = await store.writeChapter('book-a', 1, '第二章 内容较多一些');
+        final key2 = await store.writeChapter('book-b', 0, '另一本书');
+
+        expect(key0, 'book-a/0.txt');
+        expect(key1, 'book-a/1.txt');
+        expect(key2, 'book-b/0.txt');
+        expect(await store.readChapter('book-a', 0), '第一章 正文');
+        expect(await store.readChapter('book-a', 1), '第二章 内容较多一些');
+        expect(await store.readChapter('book-b', 0), '另一本书');
+
+        final total = await store.getTotalCacheBytes();
+        expect(total, greaterThan(0));
+
+        await store.deleteBookCache('book-a');
+        expect(await store.hasChapter('book-a', 0), isFalse);
+        expect(await store.getTotalCacheBytes(), lessThan(total));
+
+        final freed = await store.clearAllCache();
+        expect(freed, greaterThan(0));
+        expect(await store.getTotalCacheBytes(), 0);
+      },
+    );
   });
 }

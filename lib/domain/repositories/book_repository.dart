@@ -48,3 +48,17 @@ abstract interface class BookRepository {
 
   Future<void> deleteBookmark(String bookmarkId);
 }
+
+/// Optional batch and N+1-elimination capabilities for [BookRepository]
+/// implementations.
+///
+/// Kept separate from [BookRepository] so existing repository doubles and mocks
+/// remain source-compatible while production and in-memory implementations can
+/// opt in to single-query progress loads and transactional batch mutations.
+abstract interface class BookRepositoryExtension {
+  Future<Map<String, ReadingProgress>> listAllProgress();
+
+  Future<void> deleteBooks(List<String> bookIds);
+
+  Future<void> moveBooksToGroup(List<String> bookIds, String? groupId);
+}

@@ -37,39 +37,73 @@ class HttpFetchResult {
 /// Cookie container maintaining strictly isolated [CookieJar] instances per
 /// normalized HTTP host (`uri.host.toLowerCase()`).
 class HostIsolatedCookieJar implements CookieJar {
-  HostIsolatedCookieJar({this.ignoreExpires = false});
+  static const int defaultMaxTrackedHosts = 256;
+
+  HostIsolatedCookieJar({
+    this.ignoreExpires = false,
+    this.maxTrackedHosts = defaultMaxTrackedHosts,
+  }) : assert(maxTrackedHosts > 0);
 
   @override
   final bool ignoreExpires;
 
-  final Map<String, CookieJar> _hostJars = <String, CookieJar>{};
+  final int maxTrackedHosts;
+
+  final LinkedHashMap<String, CookieJar> _hostJars =
+      LinkedHashMap<String, CookieJar>();
 
   static String hostKeyForUri(Uri uri) {
     final host = uri.host.trim().toLowerCase();
     return host.isEmpty ? '_default_' : host;
   }
 
-  /// Returns the isolated [CookieJar] assigned to [host].
-  CookieJar jarForHost(String host) {
+  static String _normalizeHostKey(String host) {
     final normalized = host.trim().toLowerCase();
-    final key = normalized.isEmpty ? '_default_' : normalized;
-    return _hostJars.putIfAbsent(
-      key,
-      () => CookieJar(ignoreExpires: ignoreExpires),
-    );
+    return normalized.isEmpty ? '_default_' : normalized;
   }
 
-  /// Exposed for testing/inspection of active host keys.
+  CookieJar _touchOrCreateJar(String key) {
+    final existing = _hostJars.remove(key);
+    if (existing != null) {
+      _hostJars[key] = existing;
+      return existing;
+    }
+    if (_hostJars.length >= maxTrackedHosts && _hostJars.isNotEmpty) {
+      final oldestKey = _hostJars.keys.first;
+      final evicted = _hostJars.remove(oldestKey);
+      if (evicted != null) {
+        unawaited(evicted.deleteAll());
+      }
+    }
+    final created = CookieJar(ignoreExpires: ignoreExpires);
+    _hostJars[key] = created;
+    return created;
+  }
+
+  /// Returns the isolated [CookieJar] assigned to [host].
+  CookieJar jarForHost(String host) =>
+      _touchOrCreateJar(_normalizeHostKey(host));
+
+  /// Exposed for testing/inspection of active host keys (ordered LRU -> MRU).
   Iterable<String> get trackedHosts => _hostJars.keys;
+
+  /// Current number of hosts holding cookie jars.
+  int get trackedHostCount => _hostJars.length;
 
   @override
   Future<void> saveFromResponse(Uri uri, List<Cookie> cookies) {
-    return jarForHost(hostKeyForUri(uri)).saveFromResponse(uri, cookies);
+    if (cookies.isEmpty) return Future<void>.value();
+    return _touchOrCreateJar(hostKeyForUri(uri)).saveFromResponse(uri, cookies);
   }
 
   @override
   Future<List<Cookie>> loadForRequest(Uri uri) {
-    return jarForHost(hostKeyForUri(uri)).loadForRequest(uri);
+    final key = hostKeyForUri(uri);
+    final jar = _hostJars[key];
+    if (jar == null) return Future<List<Cookie>>.value(const <Cookie>[]);
+    _hostJars.remove(key);
+    _hostJars[key] = jar;
+    return jar.loadForRequest(uri);
   }
 
   @override
@@ -101,9 +135,30 @@ class HostIsolatedCookieJar implements CookieJar {
 /// Per-host rate limiter serializing dispatch slots so concurrent requests to
 /// the same host honor [rateLimitMs] spacing without blocking other hosts.
 class _HostRateLimiter {
+  static const int defaultMaxTrackedHosts = 256;
+
+  final int maxTrackedHosts;
   final Map<String, Future<void>> _tails = <String, Future<void>>{};
-  final Map<String, int> _lastDispatchUs = <String, int>{};
+  final LinkedHashMap<String, int> _lastDispatchUs =
+      LinkedHashMap<String, int>();
   final Stopwatch _clock = Stopwatch()..start();
+
+  _HostRateLimiter({this.maxTrackedHosts = defaultMaxTrackedHosts})
+    : assert(maxTrackedHosts > 0);
+
+  int get trackedHostCount => _lastDispatchUs.length;
+
+  Iterable<String> get trackedHosts => _lastDispatchUs.keys;
+
+  void _recordDispatch(String hostKey, int nowUs) {
+    if (_lastDispatchUs.containsKey(hostKey)) {
+      _lastDispatchUs.remove(hostKey);
+    } else if (_lastDispatchUs.length >= maxTrackedHosts &&
+        _lastDispatchUs.isNotEmpty) {
+      _lastDispatchUs.remove(_lastDispatchUs.keys.first);
+    }
+    _lastDispatchUs[hostKey] = nowUs;
+  }
 
   Future<void> acquire(
     String hostKey,
@@ -135,7 +190,7 @@ class _HostRateLimiter {
       }
 
       cancelToken?.throwIfCancelled();
-      _lastDispatchUs[hostKey] = _clock.elapsedMicroseconds;
+      _recordDispatch(hostKey, _clock.elapsedMicroseconds);
     } finally {
       if (identical(_tails[hostKey], turnCompleter.future)) {
         unawaited(_tails.remove(hostKey));
@@ -193,13 +248,35 @@ class SourceHttpClient {
   /// Maximum number of redirects followed by [request].
   static const int maxRedirectHops = 5;
 
+  static final RegExp _schemelessHttpHostRegex = RegExp(
+    r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(:\d+)?(/.*)?$',
+  );
+  static final RegExp _contentTypeCharsetRegex = RegExp(
+    r'charset\s*=\s*([^\s;,]+)',
+    caseSensitive: false,
+  );
+  static final RegExp _metaCharsetRegex = RegExp(
+    r'''<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)''',
+    caseSensitive: false,
+  );
+  static final RegExp _xmlEncodingRegex = RegExp(
+    r'''<\?xml[^>]+encoding\s*=\s*["']([a-zA-Z0-9_-]+)["']''',
+    caseSensitive: false,
+  );
+
   final Dio _dio;
   final HostIsolatedCookieJar cookieJar;
   final int defaultRateLimitMs;
   final Map<String, String> defaultHeaders;
   final int maxResponseBytes;
   final bool blockPrivateHosts;
-  final _HostRateLimiter _rateLimiter = _HostRateLimiter();
+  final _HostRateLimiter _rateLimiter;
+
+  /// Number of hosts currently tracked in the per-host rate limiter.
+  int get trackedRateLimitHostCount => _rateLimiter.trackedHostCount;
+
+  /// Active rate-limited host keys ordered from oldest to most recent.
+  Iterable<String> get trackedRateLimitHosts => _rateLimiter.trackedHosts;
 
   SourceHttpClient({
     Dio? dio,
@@ -210,7 +287,9 @@ class SourceHttpClient {
     Duration receiveTimeout = const Duration(seconds: 15),
     this.maxResponseBytes = defaultMaxResponseBytes,
     this.blockPrivateHosts = false,
+    int maxRateLimitHosts = _HostRateLimiter.defaultMaxTrackedHosts,
   }) : cookieJar = cookieJar ?? HostIsolatedCookieJar(),
+       _rateLimiter = _HostRateLimiter(maxTrackedHosts: maxRateLimitHosts),
        defaultHeaders = Map<String, String>.unmodifiable(
          defaultHeaders ?? const <String, String>{},
        ),
@@ -247,9 +326,7 @@ class SourceHttpClient {
     var parsed = Uri.tryParse(trimmed);
     if (parsed == null || !parsed.hasScheme) {
       if (!trimmed.contains('://') &&
-          RegExp(
-            r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(:\d+)?(/.*)?$',
-          ).hasMatch(trimmed)) {
+          _schemelessHttpHostRegex.hasMatch(trimmed)) {
         parsed = Uri.tryParse('https://$trimmed');
       }
     }
@@ -559,9 +636,17 @@ class SourceHttpClient {
         );
       }
 
-      final rawBytes = currentMethod == 'HEAD'
-          ? Uint8List(0)
-          : Uint8List.fromList(response.data ?? const <int>[]);
+      final Uint8List rawBytes;
+      if (currentMethod == 'HEAD') {
+        rawBytes = Uint8List(0);
+      } else {
+        final dataBytes = response.data;
+        rawBytes = switch (dataBytes) {
+          final Uint8List typed => typed,
+          final List<int> list => Uint8List.fromList(list),
+          null => Uint8List(0),
+        };
+      }
       if (rawBytes.length > maxResponseBytes) {
         throw NetworkFailure(
           message: 'Response body exceeded $maxResponseBytes bytes: $currentUri',
@@ -1068,27 +1153,18 @@ class SourceHttpClient {
 
   static String? _extractCharsetFromContentType(String? header) {
     if (header == null || header.isEmpty) return null;
-    final match = RegExp(
-      r'charset\s*=\s*([^\s;,]+)',
-      caseSensitive: false,
-    ).firstMatch(header);
+    final match = _contentTypeCharsetRegex.firstMatch(header);
     return _normalizeCharsetName(match?.group(1));
   }
 
   static String? _sniffMetaCharset(Uint8List bytes) {
     final headLen = bytes.length < 4096 ? bytes.length : 4096;
     final asciiHead = latin1.decode(bytes.sublist(0, headLen));
-    final metaCharset = RegExp(
-      r'''<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)''',
-      caseSensitive: false,
-    ).firstMatch(asciiHead);
+    final metaCharset = _metaCharsetRegex.firstMatch(asciiHead);
     if (metaCharset != null) {
       return _normalizeCharsetName(metaCharset.group(1));
     }
-    final xmlEncoding = RegExp(
-      r'''<\?xml[^>]+encoding\s*=\s*["']([a-zA-Z0-9_-]+)["']''',
-      caseSensitive: false,
-    ).firstMatch(asciiHead);
+    final xmlEncoding = _xmlEncodingRegex.firstMatch(asciiHead);
     return _normalizeCharsetName(xmlEncoding?.group(1));
   }
 

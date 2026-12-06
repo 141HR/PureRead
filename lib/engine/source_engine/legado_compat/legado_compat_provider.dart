@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import '../../../domain/domain.dart';
+import '../../../infrastructure/js/qjs_sandbox_runtime.dart';
 import '../../../infrastructure/network/source_http_client.dart';
 import '../parsing/parsing.dart';
+import '../source_registry.dart' show DisposableBookProvider;
 import 'legado_explore_parser.dart';
 import 'legado_rule_evaluator.dart';
 import 'legado_source.dart';
@@ -21,7 +24,8 @@ typedef _BookListRules = ({
 
 /// Progressive Legado v3 JSON book source driver (`ExplorableBookProvider`
 /// implementation).
-class LegadoCompatProvider implements ExplorableBookProvider {
+class LegadoCompatProvider
+    implements ExplorableBookProvider, DisposableBookProvider {
   @override
   final String providerId;
   final LegadoBookSource source;
@@ -43,6 +47,13 @@ class LegadoCompatProvider implements ExplorableBookProvider {
   String _loginHeader = '';
   String _bookVariable = '';
   String _bookCustomVariable = '';
+  int _activeCalls = 0;
+  bool _disposed = false;
+  Completer<void>? _disposeCompleter;
+
+  static final RegExp _atJsRegex = RegExp(r'@js:', caseSensitive: false);
+  static final RegExp _nonDigitRegex = RegExp(r'[^0-9]');
+  static final RegExp _whitespaceRegex = RegExp(r'\s+');
   String _bookName = '';
   String _bookUrl = '';
   String _tocUrl = '';
@@ -160,6 +171,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
     required this.httpClient,
     this.rateLimitMsOverride,
     Duration jsTimeout = const Duration(seconds: 5),
+    int memoryLimitBytes = QjsSandboxRuntime.defaultMemoryLimitBytes,
     this.maxTocPages = 20,
     this.maxContentPages = 25,
   }) : evaluator = LegadoRuleEvaluator(
@@ -167,7 +179,51 @@ class LegadoCompatProvider implements ExplorableBookProvider {
          source: source,
          httpClient: httpClient,
          jsTimeout: jsTimeout,
+         memoryLimitBytes: memoryLimitBytes,
        );
+
+  /// Whether [dispose] has been called on this provider.
+  bool get isDisposed => _disposed;
+
+  /// Whether the scoped [LegadoRuleEvaluator] currently retains an active VM.
+  bool get hasActiveJsRuntime => evaluator.hasActiveJsRuntime;
+
+  /// Generation counter of the scoped QuickJS VM, or `-1` if uninitialized.
+  int get jsRuntimeGeneration => evaluator.jsRuntimeGeneration;
+
+  /// Disposes the retained JS runtime scope, deferring cleanly while any call
+  /// is still in progress.
+  @override
+  Future<void> dispose() async {
+    _disposed = true;
+    if (_activeCalls > 0) {
+      final completer = _disposeCompleter ??= Completer<void>();
+      await completer.future;
+      return;
+    }
+    await _disposeNow();
+  }
+
+  Future<void> _disposeNow() async {
+    await evaluator.dispose();
+    final completer = _disposeCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
+    _disposeCompleter = null;
+  }
+
+  Future<T> _trackCall<T>(Future<T> Function() action) async {
+    _activeCalls++;
+    try {
+      return await action();
+    } finally {
+      _activeCalls--;
+      if (_activeCalls == 0 && _disposed) {
+        await _disposeNow();
+      }
+    }
+  }
 
   void _ensureSupported({bool stepWebView = false, String? stepName}) {
     if (source.bookSourceType != 0) {
@@ -190,6 +246,14 @@ class LegadoCompatProvider implements ExplorableBookProvider {
 
   @override
   Future<({List<BookSearchItem> items, SourceDebugTrace trace})> search(
+    String keyword, {
+    int page = 1,
+    CancellationToken? cancelToken,
+  }) => _trackCall(
+    () => _searchImpl(keyword, page: page, cancelToken: cancelToken),
+  );
+
+  Future<({List<BookSearchItem> items, SourceDebugTrace trace})> _searchImpl(
     String keyword, {
     int page = 1,
     CancellationToken? cancelToken,
@@ -341,7 +405,12 @@ class LegadoCompatProvider implements ExplorableBookProvider {
 
   @override
   Future<({List<ExploreCategory> categories, SourceDebugTrace trace})>
-  getExploreCategories({CancellationToken? cancelToken}) async {
+  getExploreCategories({CancellationToken? cancelToken}) => _trackCall(
+    () => _getExploreCategoriesImpl(cancelToken: cancelToken),
+  );
+
+  Future<({List<ExploreCategory> categories, SourceDebugTrace trace})>
+  _getExploreCategoriesImpl({CancellationToken? cancelToken}) async {
     cancelToken?.throwIfCancelled();
     final sw = Stopwatch()..start();
     if (!source.hasExplore) {
@@ -430,6 +499,14 @@ class LegadoCompatProvider implements ExplorableBookProvider {
 
   @override
   Future<({List<BookSearchItem> items, SourceDebugTrace trace})> explore(
+    ExploreCategory category, {
+    int page = 1,
+    CancellationToken? cancelToken,
+  }) => _trackCall(
+    () => _exploreImpl(category, page: page, cancelToken: cancelToken),
+  );
+
+  Future<({List<BookSearchItem> items, SourceDebugTrace trace})> _exploreImpl(
     ExploreCategory category, {
     int page = 1,
     CancellationToken? cancelToken,
@@ -632,8 +709,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
         .map((m) => (m.start, m.end))
         .toList(growable: false);
 
-    final atJsRegex = RegExp(r'@js:', caseSensitive: false);
-    for (final m in atJsRegex.allMatches(working)) {
+    for (final m in _atJsRegex.allMatches(working)) {
       final insideTag = blockedRanges.any(
         (r) => m.start >= r.$1 && m.start < r.$2,
       );
@@ -715,6 +791,13 @@ class LegadoCompatProvider implements ExplorableBookProvider {
 
   @override
   Future<({BookDetail detail, SourceDebugTrace trace})> getBookDetail(
+    String bookUrl, {
+    CancellationToken? cancelToken,
+  }) => _trackCall(
+    () => _getBookDetailImpl(bookUrl, cancelToken: cancelToken),
+  );
+
+  Future<({BookDetail detail, SourceDebugTrace trace})> _getBookDetailImpl(
     String bookUrl, {
     CancellationToken? cancelToken,
   }) async {
@@ -980,6 +1063,11 @@ class LegadoCompatProvider implements ExplorableBookProvider {
   Future<({List<ChapterMeta> chapters, SourceDebugTrace trace})> getToc(
     String tocUrl, {
     CancellationToken? cancelToken,
+  }) => _trackCall(() => _getTocImpl(tocUrl, cancelToken: cancelToken));
+
+  Future<({List<ChapterMeta> chapters, SourceDebugTrace trace})> _getTocImpl(
+    String tocUrl, {
+    CancellationToken? cancelToken,
   }) async {
     cancelToken?.throwIfCancelled();
     final sw = Stopwatch()..start();
@@ -1235,6 +1323,14 @@ class LegadoCompatProvider implements ExplorableBookProvider {
 
   @override
   Future<({ChapterContent content, SourceDebugTrace trace})> getChapterContent(
+    ChapterMeta chapter, {
+    CancellationToken? cancelToken,
+  }) => _trackCall(
+    () => _getChapterContentImpl(chapter, cancelToken: cancelToken),
+  );
+
+  Future<({ChapterContent content, SourceDebugTrace trace})>
+  _getChapterContentImpl(
     ChapterMeta chapter, {
     CancellationToken? cancelToken,
   }) async {
@@ -1693,7 +1789,7 @@ class LegadoCompatProvider implements ExplorableBookProvider {
   }
 
   static int? _parseWordCount(String raw) {
-    final cleaned = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    final cleaned = raw.replaceAll(_nonDigitRegex, '');
     if (cleaned.isEmpty) return null;
     return int.tryParse(cleaned);
   }
@@ -1769,10 +1865,10 @@ class LegadoCompatProvider implements ExplorableBookProvider {
 
     final Uint8List rawBytes;
     if (isBase64) {
-      var b64 = payload.replaceAll(RegExp(r'\s+'), '');
+      var b64 = payload.replaceAll(_whitespaceRegex, '');
       if (b64.contains('%')) {
         try {
-          b64 = Uri.decodeComponent(b64).replaceAll(RegExp(r'\s+'), '');
+          b64 = Uri.decodeComponent(b64).replaceAll(_whitespaceRegex, '');
         } catch (_) {}
       }
       final rem = b64.length % 4;

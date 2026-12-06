@@ -11,6 +11,7 @@ import '../application/backup/backup_providers.dart';
 import '../application/bookshelf/local_epub_providers.dart';
 import '../application/core_providers.dart';
 import '../application/m2_providers.dart';
+import '../application/reader/in_book_search_service.dart';
 import '../application/reader/local_epub_reader_provider.dart';
 import '../application/reader/tts_controller.dart';
 import '../application/update/update.dart';
@@ -46,6 +47,7 @@ class PureReadRuntime {
     required AppDatabase database,
     required TxtIsolateWorker txtIsolateWorker,
     required LocalTxtProvider localTxtProvider,
+    EpubIsolateWorker? epubIsolateWorker,
     LocalEpubProvider? localEpubProvider,
     required FontStorageService fontStorageService,
     SourceHttpClient? sourceHttpClient,
@@ -56,12 +58,18 @@ class PureReadRuntime {
   }) {
     final resolvedHttpClient =
         sourceHttpClient ?? SourceHttpClient(blockPrivateHosts: true);
+    final resolvedEpubProvider =
+        localEpubProvider ??
+        LocalEpubProvider(worker: epubIsolateWorker ?? EpubIsolateWorker());
+    final resolvedEpubWorker =
+        epubIsolateWorker ?? resolvedEpubProvider.worker;
     return PureReadRuntime._(
       pathResolver: pathResolver,
       database: database,
       txtIsolateWorker: txtIsolateWorker,
       localTxtProvider: localTxtProvider,
-      localEpubProvider: localEpubProvider ?? LocalEpubProvider(),
+      epubIsolateWorker: resolvedEpubWorker,
+      localEpubProvider: resolvedEpubProvider,
       fontStorageService: fontStorageService,
       sourceHttpClient: resolvedHttpClient,
       chapterCacheStore: chapterCacheStore ?? ChapterCacheStore(pathResolver),
@@ -80,6 +88,7 @@ class PureReadRuntime {
     required this.database,
     required this.txtIsolateWorker,
     required this.localTxtProvider,
+    required this.epubIsolateWorker,
     required this.localEpubProvider,
     required this.fontStorageService,
     required this.sourceHttpClient,
@@ -93,6 +102,7 @@ class PureReadRuntime {
   final AppDatabase database;
   final TxtIsolateWorker txtIsolateWorker;
   final LocalTxtProvider localTxtProvider;
+  final EpubIsolateWorker? epubIsolateWorker;
   final LocalEpubProvider localEpubProvider;
   final FontStorageService fontStorageService;
   final SourceHttpClient sourceHttpClient;
@@ -106,8 +116,8 @@ class PureReadRuntime {
   /// Whether [dispose] has already been initiated.
   bool get isDisposed => _disposeFuture != null;
 
-  /// Idempotently closes the HTTP client, releases the TXT provider/isolate
-  /// worker, and closes the SQLite database.
+  /// Idempotently closes the HTTP client, releases the TXT and EPUB
+  /// providers/isolate workers, and closes the SQLite database.
   Future<void> dispose() {
     return _disposeFuture ??= _disposeInternal();
   }
@@ -116,6 +126,8 @@ class PureReadRuntime {
     sourceHttpClient.close();
     await localTxtProvider.dispose();
     await txtIsolateWorker.dispose();
+    await localEpubProvider.dispose();
+    await epubIsolateWorker?.dispose();
     await database.close();
   }
 }
@@ -134,7 +146,8 @@ Future<PureReadRuntime> bootstrapPureReadRuntime({
   );
   final txtWorker = TxtIsolateWorker();
   final txtProvider = LocalTxtProvider(worker: txtWorker);
-  final epubProvider = LocalEpubProvider();
+  final epubWorker = EpubIsolateWorker();
+  final epubProvider = LocalEpubProvider(worker: epubWorker);
   final fontStorage = FontStorageService(resolver);
   final sourceHttpClient = SourceHttpClient(blockPrivateHosts: true);
   final chapterCacheStore = ChapterCacheStore(resolver);
@@ -150,6 +163,8 @@ Future<PureReadRuntime> bootstrapPureReadRuntime({
     sourceHttpClient.close();
     await txtProvider.dispose();
     await txtWorker.dispose();
+    await epubProvider.dispose();
+    await epubWorker.dispose();
     await database.close();
     if (error is AppFailure) rethrow;
     throw DatabaseFailure(
@@ -164,6 +179,7 @@ Future<PureReadRuntime> bootstrapPureReadRuntime({
     database: database,
     txtIsolateWorker: txtWorker,
     localTxtProvider: txtProvider,
+    epubIsolateWorker: epubWorker,
     localEpubProvider: epubProvider,
     fontStorageService: fontStorage,
     sourceHttpClient: sourceHttpClient,
@@ -355,7 +371,11 @@ List<Override> buildPureReadOverrides({
 }) {
   final ownsTxtProvider = localTxtProvider == null;
   final txtProvider = localTxtProvider ?? LocalTxtProvider();
-  final epubProvider = localEpubProvider ?? LocalEpubProvider();
+  final ownsEpubProvider = localEpubProvider == null;
+  final EpubIsolateWorker? ownedEpubWorker =
+      ownsEpubProvider ? EpubIsolateWorker() : null;
+  final epubProvider =
+      localEpubProvider ?? LocalEpubProvider(worker: ownedEpubWorker);
   final fontStorage = fontStorageService ?? FontStorageService(pathResolver);
   final fontGateway = _FontStorageGatewayAdapter(fontStorage);
   final cacheStore = chapterCacheStore ?? ChapterCacheStore(pathResolver);
@@ -410,6 +430,14 @@ List<Override> buildPureReadOverrides({
       };
     }),
     epubBookImporterProvider.overrideWith((ref) {
+      if (ownsEpubProvider) {
+        ref.onDispose(() {
+          unawaited(epubProvider.dispose());
+          if (ownedEpubWorker != null) {
+            unawaited(ownedEpubWorker.dispose());
+          }
+        });
+      }
       return (String filePath) async {
         final imported = await epubProvider.importEpubFile(
           filePath,
@@ -419,6 +447,14 @@ List<Override> buildPureReadOverrides({
       };
     }),
     localEpubChapterReaderProvider.overrideWith((ref) {
+      if (ownsEpubProvider) {
+        ref.onDispose(() {
+          unawaited(epubProvider.dispose());
+          if (ownedEpubWorker != null) {
+            unawaited(ownedEpubWorker.dispose());
+          }
+        });
+      }
       return (
         Book book,
         ChapterMeta chapter, {
@@ -439,6 +475,14 @@ List<Override> buildPureReadOverrides({
       };
     }),
     localEpubImageReaderProvider.overrideWith((ref) {
+      if (ownsEpubProvider) {
+        ref.onDispose(() {
+          unawaited(epubProvider.dispose());
+          if (ownedEpubWorker != null) {
+            unawaited(ownedEpubWorker.dispose());
+          }
+        });
+      }
       return (Book book, String archivePath) async {
         final path = book.localFilePath;
         if (path == null || path.trim().isEmpty) {
@@ -449,6 +493,37 @@ List<Override> buildPureReadOverrides({
           archivePath: archivePath,
         );
       };
+    }),
+    inBookSearchServiceProvider.overrideWith((ref) {
+      if (ownsEpubProvider) {
+        ref.onDispose(() {
+          unawaited(epubProvider.dispose());
+          if (ownedEpubWorker != null) {
+            unawaited(ownedEpubWorker.dispose());
+          }
+        });
+      }
+      return InBookSearchService(
+        cacheGateway: ref.watch(chapterCacheGatewayProvider),
+        localTxtChapterReader: ref.watch(localTxtChapterReaderProvider),
+        localEpubChapterReader: (book, chapter, {chapters}) async {
+          final path = book.localFilePath;
+          if (path == null || path.trim().isEmpty) {
+            throw FileAccessFailure(
+              message: '本地书籍《${book.title}》缺少本地文件路径',
+              filePath: path,
+            );
+          }
+          return epubProvider.readChapterText(
+            filePath: path,
+            chapter: chapter,
+            chapters: chapters,
+            extractImages: false,
+          );
+        },
+        epubWorker: epubProvider.worker,
+        contentSanitizer: ref.watch(contentSanitizerProvider),
+      );
     }),
     fontLoaderGatewayProvider.overrideWithValue(fontGateway),
     bookProviderFactoryProvider.overrideWith((ref) {

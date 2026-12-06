@@ -65,6 +65,7 @@ void main() {
         indexNames,
         containsAll(<String>{
           'idx_books_shelf_sort',
+          'idx_books_pinned_last_read',
           'idx_books_source_url',
           'idx_chapters_book_index',
           'idx_bookmarks_book_pos',
@@ -72,6 +73,8 @@ void main() {
           'idx_replace_rules_active',
         }),
       );
+
+      expect(db.schemaVersion, 1);
 
       final fkRow = await db.customSelect('PRAGMA foreign_keys;').getSingle();
       expect(fkRow.read<int>('foreign_keys'), 1);
@@ -83,6 +86,16 @@ void main() {
 
       final syncRow = await db.customSelect('PRAGMA synchronous;').getSingle();
       expect(syncRow.read<int>('synchronous'), 1);
+
+      final busyTimeoutRow = await db
+          .customSelect('PRAGMA busy_timeout;')
+          .getSingle();
+      expect(busyTimeoutRow.data.values.single, 5000);
+
+      final cacheSizeRow = await db
+          .customSelect('PRAGMA cache_size;')
+          .getSingle();
+      expect(cacheSizeRow.read<int>('cache_size'), -8000);
 
       expect(groups.map((g) => g.id), contains('default'));
       expect(

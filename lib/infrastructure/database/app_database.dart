@@ -145,6 +145,11 @@ class AppDatabase extends _$AppDatabase {
       await customStatement('PRAGMA journal_mode = WAL;');
       await customStatement('PRAGMA synchronous = NORMAL;');
       await customStatement('PRAGMA temp_store = MEMORY;');
+      await customStatement('PRAGMA busy_timeout = 5000;');
+      await customStatement('PRAGMA cache_size = -8000;');
+      await customStatement(
+        'CREATE INDEX IF NOT EXISTS idx_books_pinned_last_read ON books (is_pinned DESC, last_read_at DESC);',
+      );
 
       if (details.wasCreated) {
         await _seedInitialData();

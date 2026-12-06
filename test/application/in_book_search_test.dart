@@ -423,6 +423,7 @@ void main() {
       await epubFile.writeAsBytes(epubBytes, flush: true);
 
       final epubProvider = LocalEpubProvider();
+      addTearDown(epubProvider.dispose);
       final imported = await epubProvider.importEpubFile(
         epubFile.path,
         extractCover: false,
@@ -448,6 +449,66 @@ void main() {
       expect(result.matches, hasLength(2));
       expect(result.matches[0].chapterIndex, 0);
       expect(result.matches[1].chapterIndex, 1);
+    });
+
+    test('scans local EPUB chapters directly via EpubIsolateWorker skipping image decompression', () async {
+      final epubFile = File(p.join(tempDir.path, 'worker_search.epub'));
+      final pngBytes = <int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
+        0, 0, 0, 10, 0, 0, 0, 10,
+      ];
+      final archive = Archive()
+        ..addFile(
+          ArchiveFile.string(
+            'META-INF/container.xml',
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+          ),
+        )
+        ..addFile(
+          ArchiveFile.string(
+            'OEBPS/content.opf',
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>图搜测试</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="i1" href="fig.png" media-type="image/png"/></manifest><spine><itemref idref="c1"/></spine></package>',
+          ),
+        )
+        ..addFile(
+          ArchiveFile.string(
+            'OEBPS/ch1.xhtml',
+            '<html><body><p>插图前的剑意。</p><img src="fig.png" alt="剑意配图"/></body></html>',
+          ),
+        )
+        ..addFile(ArchiveFile.bytes('OEBPS/fig.png', pngBytes));
+      await epubFile.writeAsBytes(ZipEncoder().encode(archive), flush: true);
+
+      final worker = EpubIsolateWorker();
+      addTearDown(worker.dispose);
+      final epubProvider = LocalEpubProvider(worker: worker);
+      addTearDown(epubProvider.dispose);
+
+      final imported = await epubProvider.importEpubFile(
+        epubFile.path,
+        extractCover: false,
+      );
+      final statsBeforeSearch = await worker.debugStats();
+
+      final service = InBookSearchService(epubWorker: worker);
+      final res = await service.searchBook(
+        book: imported.book,
+        chapters: imported.chapters,
+        query: '剑意',
+        scope: InBookSearchScope.wholeBook,
+      );
+
+      expect(res.scannedChapters, 1);
+      // Matches only prose ("插图前的剑意"), not image alt ("剑意配图").
+      expect(res.matches, hasLength(1));
+      final statsAfterSearch = await worker.debugStats();
+      // Only 1 entry (ch1.xhtml) was decompressed; fig.png was never decoded.
+      expect(
+        statsAfterSearch.entryDecompressions -
+            statsBeforeSearch.entryDecompressions,
+        1,
+      );
     });
 
     test('scans online book ChapterCacheStore + active chapter text without network fetches', () async {

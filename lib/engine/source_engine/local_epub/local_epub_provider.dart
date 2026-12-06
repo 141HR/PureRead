@@ -14,26 +14,38 @@ import '../../../domain/value_objects/cancellation_token.dart';
 import '../../../domain/value_objects/provider_capabilities.dart';
 import '../../../domain/value_objects/source_debug_trace.dart';
 import 'epub_container_parser.dart';
+import 'epub_isolate_worker.dart';
 import 'epub_models.dart';
 import 'epub_path_utils.dart';
 
 /// Local EPUB 2/3 implementation of [BookProvider].
 ///
 /// Parses EPUB ZIP containers, metadata, covers, NAV/NCX/spine chapters, and
-/// chapter XHTML content inside background `Isolate.run` workers via
-/// [EpubContainerParser].
+/// chapter XHTML content using a reusable background [EpubIsolateWorker] (or
+/// an injected [EpubContainerParser] for custom test overrides).
 class LocalEpubProvider implements BookProvider {
   LocalEpubProvider({
     this.providerId = 'local_epub',
     EpubContainerParser? parser,
+    EpubIsolateWorker? worker,
     this.maxCachedBookIndices = 8,
-  }) : _parser = parser ?? const EpubContainerParser();
+  })  : _parser = parser,
+        _worker = worker ??
+            (parser == null
+                ? EpubIsolateWorker(retainFileHandles: false)
+                : null),
+        _ownsWorker = worker == null && parser == null;
 
   @override
   final String providerId;
 
-  final EpubContainerParser _parser;
+  final EpubContainerParser? _parser;
+  final EpubIsolateWorker? _worker;
+  final bool _ownsWorker;
   final int maxCachedBookIndices;
+
+  /// Returns the underlying [EpubIsolateWorker] when active.
+  EpubIsolateWorker? get worker => _worker;
 
   final LinkedHashMap<String, _CachedEpubIndex> _indexCache =
       LinkedHashMap<String, _CachedEpubIndex>();
@@ -76,10 +88,9 @@ class LocalEpubProvider implements BookProvider {
     cancelToken?.throwIfCancelled();
     final stat = await _ensureReadableFile(filePath);
 
-    final parsed = await _parser.parseFile(
-      filePath,
-      extractCover: extractCover,
-    );
+    final parsed = _worker != null
+        ? await _worker.parseFile(filePath, extractCover: extractCover)
+        : await _parser!.parseFile(filePath, extractCover: extractCover);
     cancelToken?.throwIfCancelled();
 
     final now = DateTime.now().toUtc();
@@ -164,6 +175,7 @@ class LocalEpubProvider implements BookProvider {
     ChapterMeta? nextChapter,
     List<ChapterMeta>? chapters,
     String? stopFragment,
+    bool extractImages = true,
     CancellationToken? cancelToken,
   }) async {
     cancelToken?.throwIfCancelled();
@@ -188,11 +200,19 @@ class LocalEpubProvider implements BookProvider {
     );
     cancelToken?.throwIfCancelled();
 
-    final text = await _parser.readChapterTextFromFile(
-      filePath: filePath,
-      epubHref: epubHref,
-      stopFragments: stopFragments,
-    );
+    final text = _worker != null
+        ? await _worker.readChapterText(
+            filePath: filePath,
+            epubHref: epubHref,
+            stopFragments: stopFragments,
+            extractImages: extractImages,
+          )
+        : await _parser!.readChapterTextFromFile(
+            filePath: filePath,
+            epubHref: epubHref,
+            stopFragments: stopFragments,
+            extractImages: extractImages,
+          );
     cancelToken?.throwIfCancelled();
     return text;
   }
@@ -215,12 +235,47 @@ class LocalEpubProvider implements BookProvider {
       return null;
     }
 
-    final bytes = await _parser.readEntryBytesFromFile(
-      filePath: filePath,
-      archivePath: normalizedPath,
-    );
+    final bytes = _worker != null
+        ? await _worker.readEntryBytes(
+            filePath: filePath,
+            archivePath: normalizedPath,
+          )
+        : await _parser!.readEntryBytesFromFile(
+            filePath: filePath,
+            archivePath: normalizedPath,
+          );
     cancelToken?.throwIfCancelled();
     return bytes;
+  }
+
+  /// Resolves subsequent `#fragment` stop markers within the same XHTML file
+  /// from [chapters] for [chapter].
+  static List<String> resolveStopFragmentsFromChapters({
+    required List<ChapterMeta> chapters,
+    required ChapterMeta chapter,
+    required String epubHref,
+  }) {
+    final split = EpubPathUtils.splitHref(epubHref);
+    final currentPath = EpubPathUtils.normalizeArchivePath(
+      EpubPathUtils.safeUrlDecode(split.path),
+    );
+    return _collectSubsequentFragmentsFromMeta(
+      chapters: chapters,
+      chapter: chapter,
+      currentHref: epubHref,
+      currentPath: currentPath,
+      currentFrag: split.fragment,
+    );
+  }
+
+  /// Releases cached archive indices and disposes the internal
+  /// [EpubIsolateWorker] if owned by this provider.
+  Future<void> dispose() async {
+    _indexCache.clear();
+    _bookFilePaths.clear();
+    if (_ownsWorker) {
+      await _worker?.dispose();
+    }
   }
 
   @override
@@ -528,7 +583,9 @@ class LocalEpubProvider implements BookProvider {
       return existing;
     }
 
-    final parsed = await _parser.parseFile(filePath, extractCover: false);
+    final parsed = _worker != null
+        ? await _worker.parseFile(filePath, extractCover: false)
+        : await _parser!.parseFile(filePath, extractCover: false);
     final cached = _rememberBookIndex(
       filePath: filePath,
       stat: stat,

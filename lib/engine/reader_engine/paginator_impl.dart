@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/painting.dart';
 
 import '../../domain/services/reader_paginator.dart';
@@ -60,30 +62,45 @@ class IncrementalPaginationResult {
 /// measurements execute on the root/UI isolate and are cached across lines,
 /// pages, and chapters for a given font configuration.
 class TextPainterMetricsCache {
-  TextPainterMetricsCache(this.config)
-      : _baseStyle = TextStyle(
-          fontFamily: resolvePlatformFontFamily(config.fontFamily),
-          fontFamilyFallback: resolvePlatformFontFamilyFallback(),
-          fontSize: config.fontSize,
-          fontWeight: resolveFontWeight(config.fontWeightValue),
-          height: config.lineHeightMultiplier,
-          letterSpacing: 0.0,
-        ),
-        _probePainter = TextPainter(textDirection: TextDirection.ltr) {
+  TextPainterMetricsCache(
+    this.config, {
+    this.maxCachedRunes = 4096,
+    this.maxCachedTokens = 4096,
+  }) : _baseStyle = TextStyle(
+         fontFamily: resolvePlatformFontFamily(config.fontFamily),
+         fontFamilyFallback: resolvePlatformFontFamilyFallback(),
+         fontSize: config.fontSize,
+         fontWeight: resolveFontWeight(config.fontWeightValue),
+         height: config.lineHeightMultiplier,
+         letterSpacing: 0.0,
+       ),
+       _probePainter = TextPainter(textDirection: TextDirection.ltr) {
     _measureLineMetrics();
   }
 
   final PaginationConfig config;
+  final int maxCachedRunes;
+  final int maxCachedTokens;
   final TextStyle _baseStyle;
   final TextPainter _probePainter;
+  bool _disposed = false;
 
-  final Map<int, double> _runeWidths = <int, double>{};
-  final Map<String, List<double>> _tokenAdvances = <String, List<double>>{};
-  final Map<String, double> _tokenWidths = <String, double>{};
+  final LinkedHashMap<int, double> _runeWidths = LinkedHashMap<int, double>();
+  final LinkedHashMap<String, ({List<double> advances, double width})> _tokens =
+      LinkedHashMap<String, ({List<double> advances, double width})>();
 
   late final double lineHeight;
   late final double baseline;
   double? _uniformCjkIdeographWidth;
+
+  /// Whether [dispose] has been called on this cache instance.
+  bool get isDisposed => _disposed;
+
+  @visibleForTesting
+  int get runeCacheLength => _runeWidths.length;
+
+  @visibleForTesting
+  int get tokenCacheLength => _tokens.length;
 
   /// Whether the active font assigns uniform advance width across the 10-char
   /// representative CJK probe (`一国鑫田口日月木水火`).
@@ -161,7 +178,7 @@ class TextPainterMetricsCache {
       }
       if (!_runeWidths.containsKey(cp) && seenInBatch.add(cp)) {
         if (cp == 0x20 || cp == 0x09 || cp == 0x3000) {
-          _runeWidths[cp] = _measureSpace(cp);
+          _cacheRuneWidth(cp, _measureSpace(cp));
         } else {
           unseenBuf ??= StringBuffer();
           unseenRunes.add(cp);
@@ -186,12 +203,24 @@ class TextPainterMetricsCache {
           .dx;
       final advance = dx - prevDx;
       if (advance > 0) {
-        _runeWidths[cp] = advance;
+        _cacheRuneWidth(cp, advance);
       } else {
-        _runeWidths[cp] = _measureSingleRuneFallback(cp);
+        _cacheRuneWidth(cp, _measureSingleRuneFallback(cp));
       }
       prevDx = dx;
     }
+  }
+
+  void _cacheRuneWidth(int codePoint, double width) {
+    final limit = maxCachedRunes;
+    if (limit <= 0) return;
+    final existed = _runeWidths.remove(codePoint) != null;
+    if (!existed) {
+      while (_runeWidths.length >= limit && _runeWidths.isNotEmpty) {
+        _runeWidths.remove(_runeWidths.keys.first);
+      }
+    }
+    _runeWidths[codePoint] = width;
   }
 
   double _measureSingleRuneFallback(int codePoint) {
@@ -221,62 +250,82 @@ class TextPainterMetricsCache {
     if (uniformCjk != null && codePoint >= 0x4E00 && codePoint <= 0x9FFF) {
       return uniformCjk;
     }
-    final cached = _runeWidths[codePoint];
-    if (cached != null) return cached;
+    final cached = _runeWidths.remove(codePoint);
+    if (cached != null) {
+      _runeWidths[codePoint] = cached;
+      return cached;
+    }
 
     if (codePoint == 0x20 || codePoint == 0x09 || codePoint == 0x3000) {
       final w = _measureSpace(codePoint);
-      _runeWidths[codePoint] = w;
+      _cacheRuneWidth(codePoint, w);
       return w;
     }
 
     final w = _measureSingleRuneFallback(codePoint);
-    _runeWidths[codePoint] = w;
+    _cacheRuneWidth(codePoint, w);
     return w;
   }
 
-  /// Measures and caches individual character advances inside a contiguous
-  /// ASCII token so proportional font kerning is preserved in `charXOffsets`.
-  List<double> tokenAdvances(String token) {
-    final cached = _tokenAdvances[token];
-    if (cached != null) return cached;
+  ({List<double> advances, double width}) _lookupOrMeasureToken(String token) {
+    final cached = _tokens.remove(token);
+    if (cached != null) {
+      _tokens[token] = cached;
+      return cached;
+    }
 
+    final ({List<double> advances, double width}) entry;
     if (token.length == 1) {
       final single = List<double>.unmodifiable(<double>[
         runeWidth(token.codeUnitAt(0)),
       ]);
-      _tokenAdvances[token] = single;
-      _tokenWidths[token] = single[0];
-      return single;
+      entry = (advances: single, width: single[0]);
+    } else {
+      _probePainter.text = TextSpan(text: token, style: _baseStyle);
+      _probePainter.layout();
+      final baseWidth = _probePainter.width;
+      final advances = List<double>.filled(token.length, 0.0);
+      var prevDx = 0.0;
+      for (var i = 0; i < token.length; i++) {
+        final rawDx = i + 1 == token.length
+            ? baseWidth
+            : _probePainter
+                .getOffsetForCaret(TextPosition(offset: i + 1), ui.Rect.zero)
+                .dx;
+        final clampedDx = rawDx < prevDx ? prevDx : rawDx;
+        advances[i] = clampedDx - prevDx;
+        prevDx = clampedDx;
+      }
+      entry = (
+        advances: List<double>.unmodifiable(advances),
+        width: baseWidth + (token.length - 1) * config.letterSpacing,
+      );
     }
 
-    _probePainter.text = TextSpan(text: token, style: _baseStyle);
-    _probePainter.layout();
-    final baseWidth = _probePainter.width;
-    final advances = List<double>.filled(token.length, 0.0);
-    var prevDx = 0.0;
-    for (var i = 0; i < token.length; i++) {
-      final rawDx = i + 1 == token.length
-          ? baseWidth
-          : _probePainter
-              .getOffsetForCaret(TextPosition(offset: i + 1), ui.Rect.zero)
-              .dx;
-      final clampedDx = rawDx < prevDx ? prevDx : rawDx;
-      advances[i] = clampedDx - prevDx;
-      prevDx = clampedDx;
+    final limit = maxCachedTokens;
+    if (limit > 0) {
+      while (_tokens.length >= limit && _tokens.isNotEmpty) {
+        _tokens.remove(_tokens.keys.first);
+      }
+      _tokens[token] = entry;
     }
-    final immutable = List<double>.unmodifiable(advances);
-    _tokenAdvances[token] = immutable;
-    _tokenWidths[token] =
-        baseWidth + (token.length - 1) * config.letterSpacing;
-    return immutable;
+    return entry;
   }
 
-  double tokenWidth(String token) {
-    final cached = _tokenWidths[token];
-    if (cached != null) return cached;
-    tokenAdvances(token);
-    return _tokenWidths[token]!;
+  /// Measures and caches individual character advances inside a contiguous
+  /// ASCII token so proportional font kerning is preserved in `charXOffsets`.
+  List<double> tokenAdvances(String token) =>
+      _lookupOrMeasureToken(token).advances;
+
+  double tokenWidth(String token) => _lookupOrMeasureToken(token).width;
+
+  /// Releases the underlying [TextPainter] and clears cached glyph/token tables.
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _probePainter.dispose();
+    _runeWidths.clear();
+    _tokens.clear();
   }
 }
 
@@ -405,27 +454,41 @@ class IncrementalTextPaginator implements ReaderPaginator {
   final bool enableJustification;
   final int maxCachedTypographyProfiles;
 
-  final Map<String, TextPainterMetricsCache> _cacheByConfig =
-      <String, TextPainterMetricsCache>{};
+  final LinkedHashMap<String, TextPainterMetricsCache> _cacheByConfig =
+      LinkedHashMap<String, TextPainterMetricsCache>();
+
+  @visibleForTesting
+  int get debugCachedProfileCount => _cacheByConfig.length;
 
   /// Returns or initializes the [TextPainterMetricsCache] for [config].
   TextPainterMetricsCache metricsFor(PaginationConfig config) {
     final key = TextPainterMetricsCache.typographyKeyFor(config);
-    final existing = _cacheByConfig[key];
-    if (existing != null) {
+    final existing = _cacheByConfig.remove(key);
+    if (existing != null && !existing.isDisposed) {
+      _cacheByConfig[key] = existing;
       return existing;
     }
-    if (_cacheByConfig.length >= maxCachedTypographyProfiles &&
+    final effectiveMax = math.max(1, maxCachedTypographyProfiles);
+    while (_cacheByConfig.length >= effectiveMax &&
         _cacheByConfig.isNotEmpty) {
-      _cacheByConfig.remove(_cacheByConfig.keys.first);
+      final evicted = _cacheByConfig.remove(_cacheByConfig.keys.first);
+      evicted?.dispose();
     }
     final created = TextPainterMetricsCache(config);
     _cacheByConfig[key] = created;
     return created;
   }
 
-  /// Clears cached font metrics (useful for benchmarking cold vs warm runs).
-  void clearMetricsCache() => _cacheByConfig.clear();
+  /// Clears and disposes cached font metrics (useful for benchmarking cold vs warm runs).
+  void clearMetricsCache() {
+    for (final entry in _cacheByConfig.values) {
+      entry.dispose();
+    }
+    _cacheByConfig.clear();
+  }
+
+  /// Disposes all cached typography metric profiles and their [TextPainter]s.
+  void dispose() => clearMetricsCache();
 
   @override
   Future<List<PageSlice>> paginateChapter({

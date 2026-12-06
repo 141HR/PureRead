@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math';
 
@@ -235,6 +236,67 @@ class LegadoRuleEvaluator {
   /// unbounded number of concurrent requests.
   static const int maxAjaxAllBatchSize = 50;
 
+  static const int maxCachedAsyncRewrites = 64;
+
+  static final Expando<_ScopedJsRuntimeState> _runtimeScopes =
+      Expando<_ScopedJsRuntimeState>('legadoRuleEvaluatorRuntime');
+
+  static final _AsyncRewriteLruCache _asyncRewriteCache =
+      _AsyncRewriteLruCache(maxCachedAsyncRewrites);
+
+  static final RegExp _exactGetRegex = RegExp(
+    r'^@get\s*:\s*\{([^}]+)\}(?:##([\s\S]*))?$',
+    caseSensitive: false,
+  );
+  static final RegExp _putBlockStartRegex = RegExp(
+    r'@put\s*:\s*\{',
+    caseSensitive: false,
+  );
+  static final RegExp _getBlockStartRegex = RegExp(
+    r'@get\s*:\s*\{',
+    caseSensitive: false,
+  );
+  static final RegExp _jsTagBlockRegex = RegExp(
+    r'<js>[\s\S]*?</js>',
+    caseSensitive: false,
+  );
+  static final RegExp _jsTagCaptureRegex = RegExp(
+    r'<js>([\s\S]*?)</js>',
+    caseSensitive: false,
+  );
+  static final RegExp _mustacheGetVarRegex = RegExp(
+    r'^@get\s*:\s*\{([^}]+)\}$',
+    caseSensitive: false,
+  );
+  static final RegExp _mustacheJavaGetRegex = RegExp(
+    r'^java\.get\(\s*([\s\S]+?)\s*\)$',
+  );
+  static final RegExp _mustacheCaptureRegex = RegExp(r'^\$\{?(\d+)\}?$');
+  static final RegExp _signedIntRegex = RegExp(r'^[+-]?\d+$');
+  static final RegExp _cryptoJsWordRegex = RegExp(r'\bCryptoJS\b');
+  static final RegExp _javaWebViewCallRegex = RegExp(
+    r'\bjava\.webView\b(?!UA)',
+  );
+  static final RegExp _whitespaceRegex = RegExp(r'\s+');
+  static final RegExp _chineseChapterNumRegex = RegExp(
+    r'第([零一二两三四五六七八九十百千万〇]+)(章|节|回|卷|话|部)',
+  );
+  static final RegExp _inlineSingleBracePlaceholderRegex = RegExp(
+    r'\{(?:\$\.[^}]+|@@[^}]+)\}',
+  );
+  static final RegExp _cssAttrPlaceholderStartRegex = RegExp(
+    r'^(?:[a-zA-Z*][a-zA-Z0-9_-]*\[[^\]]*\]|\[[a-zA-Z_-][a-zA-Z0-9_-]*(?:[~|^$*]?=[^\]]*)?\])',
+  );
+  static final RegExp _cssClassIdPseudoPlaceholderRegex = RegExp(
+    r'^(?:[a-zA-Z*][a-zA-Z0-9_-]*(?:\.[a-zA-Z_-]|#[a-zA-Z_-]|:(?!//)[a-zA-Z-])|(?:[a-zA-Z*#.\[][^\s]*\s*>\s*[a-zA-Z*#.\[:]))',
+  );
+  static final RegExp _brTagRegex = RegExp(r'<br\s*/?>', caseSensitive: false);
+  static final RegExp _blockTagBreakRegex = RegExp(
+    r'</?(?:p|div|li|tr|h[1-6]|blockquote)\b[^>]*>',
+    caseSensitive: false,
+  );
+  static final RegExp _horizontalSpaceRegex = RegExp(r'[ \t]+');
+
   final String sourceId;
   final LegadoBookSource? source;
   final SourceHttpClient? httpClient;
@@ -248,6 +310,26 @@ class LegadoRuleEvaluator {
     this.jsTimeout = const Duration(seconds: 5),
     this.memoryLimitBytes = QjsSandboxRuntime.defaultMemoryLimitBytes,
   });
+
+  /// Whether this evaluator currently retains an active QuickJS VM.
+  bool get hasActiveJsRuntime =>
+      _runtimeScopes[this]?.runtime?.isRuntimeActive ?? false;
+
+  /// Generation counter of the scoped QuickJS VM, or `-1` if uninitialized.
+  int get jsRuntimeGeneration =>
+      _runtimeScopes[this]?.runtime?.runtimeGeneration ?? -1;
+
+  /// Disposes any scoped [QjsSandboxRuntime] held for this evaluator instance.
+  Future<void> dispose() async {
+    final scope = _runtimeScopes[this];
+    if (scope != null) {
+      _runtimeScopes[this] = null;
+      await scope.dispose();
+    }
+  }
+
+  _ScopedJsRuntimeState _obtainRuntimeScope() =>
+      _runtimeScopes[this] ??= _ScopedJsRuntimeState(evaluator: this);
 
   /// Synchronous static URL parser (supports `{{key}}`, `{{page}}`, `<a,b>`,
   /// lenient JS-object options, charset-aware query/form encoding, and `#fragment`
@@ -1071,10 +1153,7 @@ class LegadoRuleEvaluator {
     LegadoEvalSession session,
   ) {
     final trimmed = rule.trim();
-    final match = RegExp(
-      r'^@get\s*:\s*\{([^}]+)\}(?:##([\s\S]*))?$',
-      caseSensitive: false,
-    ).firstMatch(trimmed);
+    final match = _exactGetRegex.firstMatch(trimmed);
     if (match == null) return null;
     final key = _stripQuotes(match.group(1) ?? '');
     final value = session.getVarWithFallback(key);
@@ -1096,7 +1175,7 @@ class LegadoRuleEvaluator {
 
     if (out.toLowerCase().contains('@put:')) {
       final jsRanges = _findJsBlockedRanges(out);
-      final putPattern = RegExp(r'@put\s*:\s*\{', caseSensitive: false);
+      final putPattern = _putBlockStartRegex;
       final removeSpans = <({int start, int end})>[];
       var cursor = 0;
 
@@ -1147,7 +1226,7 @@ class LegadoRuleEvaluator {
       final mustacheRanges = _findMustacheExpressions(out)
           .map((m) => (m.start, m.end))
           .toList(growable: false);
-      final getPattern = RegExp(r'@get\s*:\s*\{', caseSensitive: false);
+      final getPattern = _getBlockStartRegex;
       final buf = StringBuffer();
       var cursor = 0;
 
@@ -1310,8 +1389,7 @@ class LegadoRuleEvaluator {
 
   static List<(int, int)> _findJsBlockedRanges(String rule) {
     final ranges = <(int, int)>[];
-    final tagRegex = RegExp(r'<js>[\s\S]*?</js>', caseSensitive: false);
-    for (final m in tagRegex.allMatches(rule)) {
+    for (final m in _jsTagBlockRegex.allMatches(rule)) {
       ranges.add((m.start, m.end));
     }
     final atJsIdx = _findAtJsIndexOutsideTags(rule);
@@ -1931,22 +2009,17 @@ class LegadoRuleEvaluator {
       return source?.bookSourceUrl ?? baseUrl;
     }
 
-    final getVarMatch = RegExp(
-      r'^@get\s*:\s*\{([^}]+)\}$',
-      caseSensitive: false,
-    ).firstMatch(expr);
+    final getVarMatch = _mustacheGetVarRegex.firstMatch(expr);
     if (getVarMatch != null) {
       return session.getVarWithFallback(_stripQuotes(getVarMatch.group(1)!));
     }
-    final javaGetMatch = RegExp(
-      r'^java\.get\(\s*([\s\S]+?)\s*\)$',
-    ).firstMatch(expr);
+    final javaGetMatch = _mustacheJavaGetRegex.firstMatch(expr);
     if (javaGetMatch != null) {
       return session.getVarWithFallback(_stripQuotes(javaGetMatch.group(1)!));
     }
 
     if (groups != null) {
-      final captureMatch = RegExp(r'^\$\{?(\d+)\}?$').firstMatch(expr);
+      final captureMatch = _mustacheCaptureRegex.firstMatch(expr);
       if (captureMatch != null) {
         final idx = int.tryParse(captureMatch.group(1)!);
         if (idx != null && idx >= 0 && idx < groups.length) {
@@ -2017,1259 +2090,50 @@ class LegadoRuleEvaluator {
   }) async {
     cancelToken?.throwIfCancelled();
     _guardUnsupportedFeatures(jsCode);
-
-    final bookSource = source;
-    final rawSourceKey = bookSource?.bookSourceUrl ?? baseUrl;
-    var activeBaseUrl =
-        SourceHttpClient.tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl;
-    final resolvedGroups =
-        regexGroups ?? LegadoSelectorEngine.decodeRegexMatch(result);
-    final effectiveResult = (resolvedGroups != null && resolvedGroups.isNotEmpty)
-        ? resolvedGroups[0]
-        : result;
-    final effectiveSrc = src ?? effectiveResult;
-    var currentContent = effectiveResult;
-
-    final jsoupBridge = LegadoJsoupBridge();
-    final syncHost = <String, HostSyncCallback>{
-      ...jsoupBridge.buildSyncHostFunctions(),
-      'javaPut': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        session.javaVars[k] = v;
-        return v;
-      },
-      'javaGetVar': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        return session.getVarWithFallback(k);
-      },
-      'chapterPutVar': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        session.chapterVars[k] = v;
-        return v;
-      },
-      'chapterGetVar': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        return session.chapterVars[k] ?? '';
-      },
-      'javaDeviceId': (_) =>
-          JsCryptoHelpers.digestHex('PureRead:$sourceId', 'SHA-256')
-              .substring(0, 16),
-      'javaInitUrl': (args) {
-        if (args.isNotEmpty && args[0] != null) {
-          final nextUrl = args[0].toString().trim();
-          if (nextUrl.isNotEmpty) {
-            final resolved = SourceHttpClient.resolveUrl(nextUrl, activeBaseUrl);
-            activeBaseUrl =
-                SourceHttpClient.tryNormalizeHttpUri(resolved)?.toString() ??
-                resolved;
-          }
-        }
-        return activeBaseUrl;
-      },
-      'javaReGetBook': (_) {
-        session.logs.add('[compat] java.reGetBook()');
-        return null;
-      },
-      'javaRefreshBookUrl': (_) {
-        session.logs.add('[compat] java.refreshBookUrl()');
-        return null;
-      },
-      'javaStartBrowser': (args) {
-        final u = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final t = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        session.logs.add('[browser] ${t.isEmpty ? u : "$t: $u"}');
-        return null;
-      },
-      'javaToast': (args) {
-        final msg = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.logs.add('[toast] $msg');
-        return null;
-      },
-      'javaSetContent': (args) {
-        currentContent = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        if (args.length > 1 && args[1] != null) {
-          final nextBase = args[1].toString().trim();
-          if (nextBase.isNotEmpty) {
-            activeBaseUrl =
-                SourceHttpClient.tryNormalizeHttpUri(nextBase)?.toString() ??
-                nextBase;
-          }
-        }
-        return null;
-      },
-      'javaGetString': (args) {
-        final rule = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final targetArg = args.length > 1 ? args[1] : null;
-        if (targetArg is List) {
-          for (final item in targetArg) {
-            final itemStr = _coerceJsTargetToString(item);
-            final val = LegadoSelectorEngine.selectOne(
-              itemStr,
-              _normalizeRuleForInput(itemStr, rule),
-              preserveRawHtml: true,
-            );
-            if (val.isNotEmpty) return val;
-          }
-          return '';
-        }
-        final target = targetArg != null
-            ? _coerceJsTargetToString(targetArg)
-            : currentContent;
-        return LegadoSelectorEngine.selectOne(
-          target,
-          _normalizeRuleForInput(target, rule),
-          preserveRawHtml: true,
-        );
-      },
-      'javaGetStringList': (args) {
-        final rule = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final targetArg = args.length > 1 ? args[1] : null;
-        if (targetArg is List) {
-          final out = <String>[];
-          for (final item in targetArg) {
-            final itemStr = _coerceJsTargetToString(item);
-            out.addAll(
-              LegadoSelectorEngine.selectValues(
-                itemStr,
-                _normalizeRuleForInput(itemStr, rule),
-                preserveRawHtml: true,
-              ),
-            );
-          }
-          return out;
-        }
-        final target = targetArg != null
-            ? _coerceJsTargetToString(targetArg)
-            : currentContent;
-        return LegadoSelectorEngine.selectValues(
-          target,
-          _normalizeRuleForInput(target, rule),
-          preserveRawHtml: true,
-        );
-      },
-      'javaGetElements': (args) {
-        final rule = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final targetArg = args.length > 1 ? args[1] : null;
-        if (targetArg is List) {
-          final out = <String>[];
-          for (final item in targetArg) {
-            final itemStr = _coerceJsTargetToString(item);
-            out.addAll(
-              LegadoSelectorEngine.selectElements(
-                itemStr,
-                _normalizeRuleForInput(itemStr, rule),
-              ),
-            );
-          }
-          return out;
-        }
-        final target = targetArg != null
-            ? _coerceJsTargetToString(targetArg)
-            : currentContent;
-        return LegadoSelectorEngine.selectElements(
-          target,
-          _normalizeRuleForInput(target, rule),
-        );
-      },
-      'javaGetElement': (args) {
-        final rule = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final targetArg = args.length > 1 ? args[1] : null;
-        final target = targetArg != null
-            ? _coerceJsTargetToString(targetArg)
-            : currentContent;
-        final list = LegadoSelectorEngine.selectElements(
-          target,
-          _normalizeRuleForInput(target, rule),
-        );
-        return list.isEmpty ? const <String>[] : <String>[list.first];
-      },
-      'javaDigestBytes': (args) {
-        final dataArg = args.isNotEmpty ? args[0] : null;
-        final alg = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        return JsCryptoHelpers.digestBytes(
-          JsCryptoHelpers.coerceBytes(dataArg, name: 'data'),
-          alg,
-        );
-      },
-      'javaHmacBytes': (args) {
-        final dataArg = args.isNotEmpty ? args[0] : null;
-        final keyArg = args.length > 1 ? args[1] : null;
-        final alg = args.length > 2 ? (args[2]?.toString() ?? '') : '';
-        return JsCryptoHelpers.hmacBytes(
-          JsCryptoHelpers.coerceBytes(dataArg, name: 'data'),
-          JsCryptoHelpers.coerceBytes(keyArg, name: 'key'),
-          alg,
-        );
-      },
-      'javaRandomUUID': (_) => _generateUuidV4(),
-      'javaToURL': (args) {
-        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final rawBase = args.length > 1 ? args[1]?.toString() : null;
-        final resolved = SourceHttpClient.resolveUrl(
-          rawUrl,
-          (rawBase != null && rawBase.trim().isNotEmpty)
-              ? rawBase
-              : activeBaseUrl,
-        );
-        final uri = Uri.tryParse(resolved);
-        if (uri == null) {
-          return <String, Object?>{
-            'host': '',
-            'protocol': '',
-            'path': '',
-            'file': '',
-            'query': '',
-            'port': -1,
-            'authority': '',
-            'href': resolved,
-          };
-        }
-        return <String, Object?>{
-          'host': uri.host,
-          'protocol': uri.scheme,
-          'path': uri.path,
-          'file': uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path,
-          'query': uri.query,
-          'port': uri.hasPort ? uri.port : -1,
-          'authority': uri.authority,
-          'href': uri.toString(),
-        };
-      },
-      'javaHtmlFormat': (args) {
-        final rawHtml = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        return formatHtmlText(rawHtml);
-      },
-      'javaHexDecodeToString': (args) {
-        final hex = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        return _hexDecodeToUtf8(hex);
-      },
-      'javaEncodeURI': (args) {
-        final str = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final enc = args.length > 1 ? args[1]?.toString() : null;
-        return SourceHttpClient.encodeQueryComponentForCharset(
-          str,
-          charset: enc,
-        );
-      },
-      'javaDecodeURI': (args) {
-        final str = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        try {
-          return Uri.decodeComponent(str);
-        } catch (_) {
-          return str;
-        }
-      },
-      'javaTimeFormat': (args) {
-        final ms = _coerceTimestampMs(args.isNotEmpty ? args[0] : null);
-        return _formatTimestamp(ms, utc: false);
-      },
-      'javaTimeFormatUTC': (args) {
-        final ms = _coerceTimestampMs(args.isNotEmpty ? args[0] : null);
-        var pattern = 'yyyy-MM-dd HH:mm:ss';
-        var offsetRaw = 0;
-        if (args.length == 2) {
-          final second = args[1];
-          final parsedNum = _tryParseInt(second);
-          if (parsedNum != null &&
-              (second is num ||
-                  RegExp(r'^[+-]?\d+$').hasMatch(second.toString().trim()))) {
-            offsetRaw = parsedNum;
-          } else if (second != null && second.toString().trim().isNotEmpty) {
-            pattern = second.toString();
-          }
-        } else if (args.length >= 3) {
-          final second = args[1];
-          if (second != null && second.toString().trim().isNotEmpty) {
-            pattern = second.toString();
-          }
-          offsetRaw = _tryParseInt(args[2]) ?? 0;
-        }
-        final offsetMs = offsetRaw.abs() <= 24
-            ? offsetRaw * 3600 * 1000
-            : offsetRaw;
-        return _formatTimestampWithPattern(
-          ms + offsetMs,
-          pattern: pattern,
-          utc: true,
-        );
-      },
-      'javaToNumChapter': (args) {
-        final s = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        return toNumChapter(s);
-      },
-      'cookieGetCookie': (args) {
-        final u = args.isNotEmpty ? (args[0]?.toString() ?? '') : rawSourceKey;
-        return session.getCookieSync(u);
-      },
-      'cookieGetKey': (args) {
-        final u = args.isNotEmpty ? (args[0]?.toString() ?? '') : rawSourceKey;
-        final k = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        return session.getCookieKeySync(u, k);
-      },
-      'cookieSetCookie': (args) {
-        final u = args.isNotEmpty ? (args[0]?.toString() ?? '') : rawSourceKey;
-        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        session.setCookieSync(u, v);
-        return null;
-      },
-      'cookieRemoveCookie': (args) {
-        final u = args.isNotEmpty ? (args[0]?.toString() ?? '') : rawSourceKey;
-        session.removeCookieSync(u);
-        return null;
-      },
-      'sourceGetVariable': (_) => session.sourceVariable,
-      'sourceSetVariable': (args) {
-        session.sourceVariable = args.isNotEmpty
-            ? (args[0]?.toString() ?? '')
-            : '';
-        return null;
-      },
-      'sourceGetLoginHeader': (_) => session.loginHeader,
-      'sourcePutLoginHeader': (args) {
-        final val = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.loginHeader = val;
-        return val;
-      },
-      'bookGetName': (_) => session.bookName,
-      'bookSetName': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookName = v;
-        return v;
-      },
-      'bookGetBookUrl': (_) => session.bookUrl,
-      'bookSetBookUrl': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookUrl = v;
-        return v;
-      },
-      'bookGetTocUrl': (_) => session.tocUrl,
-      'bookSetTocUrl': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.tocUrl = v;
-        return v;
-      },
-      'bookGetAuthor': (_) => session.bookAuthor,
-      'bookSetAuthor': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookAuthor = v;
-        return v;
-      },
-      'bookGetKind': (_) => session.bookKind,
-      'bookSetKind': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookKind = v;
-        return v;
-      },
-      'bookGetIntro': (_) => session.bookIntro,
-      'bookSetIntro': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookIntro = v;
-        return v;
-      },
-      'bookGetCoverUrl': (_) => session.bookCoverUrl,
-      'bookSetCoverUrl': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookCoverUrl = v;
-        return v;
-      },
-      'bookGetCustomIntro': (_) => session.bookCustomIntro,
-      'bookSetCustomIntro': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookCustomIntro = v;
-        return v;
-      },
-      'bookGetLastChapterName': (_) => session.bookLastChapterName,
-      'bookSetLastChapterName': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookLastChapterName = v;
-        return v;
-      },
-      'bookGetCanUpdate': (_) => session.bookCanUpdate,
-      'bookSetCanUpdate': (args) {
-        session.bookCanUpdate = args.isNotEmpty && args[0] == true;
-        return session.bookCanUpdate;
-      },
-      'bookSetReverseToc': (args) {
-        session.reverseToc = args.isNotEmpty && args[0] == true;
-        return null;
-      },
-      'bookSetUseReplaceRule': (args) {
-        session.useReplaceRule = args.isEmpty || args[0] != false;
-        return null;
-      },
-      'bookGetVar': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.syncBookVarsFromVariable();
-        return session.bookVars[k] ?? '';
-      },
-      'bookPutVar': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        session.syncBookVarsFromVariable();
-        session.bookVars[k] = v;
-        if (session.bookVariable.isEmpty ||
-            session.bookVariable.trimLeft().startsWith('{')) {
-          session.bookVariable = jsonEncode(session.bookVars);
-        }
-        return v;
-      },
-      'bookGetVariableStr': (_) {
-        if (session.bookVariable.isNotEmpty) return session.bookVariable;
-        if (session.bookVars.isNotEmpty) return jsonEncode(session.bookVars);
-        return '';
-      },
-      'bookSetVariableStr': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookVariable = v;
-        if (v.trim().isEmpty) {
-          session.bookVars.clear();
-        } else if (v.trimLeft().startsWith('{')) {
-          try {
-            final decoded = jsonDecode(v);
-            if (decoded is Map) {
-              session.bookVars.clear();
-              for (final e in decoded.entries) {
-                session.bookVars[e.key.toString()] =
-                    e.value?.toString() ?? '';
-              }
-            }
-          } catch (_) {}
-        }
-        return null;
-      },
-      'bookGetCustomVariable': (_) {
-        if (session.bookCustomVariable.isNotEmpty) {
-          return session.bookCustomVariable;
-        }
-        return session.bookVars['custom'] ?? '';
-      },
-      'bookPutCustomVariable': (args) {
-        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.bookCustomVariable = v;
-        return v;
-      },
-      'cacheGet': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final entry = session.cacheEntries[k];
-        if (entry == null) return null;
-        if (entry.isExpired(DateTime.now().millisecondsSinceEpoch)) {
-          session.cacheEntries.remove(k);
-          return null;
-        }
-        return entry.value;
-      },
-      'cachePut': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        final saveSeconds = args.length > 2 ? _tryParseInt(args[2]) : null;
-        final expiresAtMs = (saveSeconds != null && saveSeconds > 0)
-            ? DateTime.now().millisecondsSinceEpoch + saveSeconds * 1000
-            : null;
-        session.cacheEntries[k] = LegadoCacheEntry(v, expiresAtMs);
-        return null;
-      },
-      'cacheDelete': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.cacheEntries.remove(k);
-        return null;
-      },
-      'cacheGetFile': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final expEntry = session.cacheEntries['__file__:$k'];
-        if (expEntry != null &&
-            expEntry.isExpired(DateTime.now().millisecondsSinceEpoch)) {
-          session.cacheEntries.remove('__file__:$k');
-          session.cachedFiles.remove(k);
-          return null;
-        }
-        return session.cachedFiles[k];
-      },
-      'cachePutFile': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        final saveSeconds = args.length > 2 ? _tryParseInt(args[2]) : null;
-        session.cachedFiles[k] = v;
-        if (saveSeconds != null && saveSeconds > 0) {
-          session.cacheEntries['__file__:$k'] = LegadoCacheEntry(
-            v,
-            DateTime.now().millisecondsSinceEpoch + saveSeconds * 1000,
-          );
-        } else {
-          session.cacheEntries.remove('__file__:$k');
-        }
-        return null;
-      },
-      'cacheDeleteFile': (args) {
-        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        session.cachedFiles.remove(k);
-        session.cacheEntries.remove('__file__:$k');
-        return null;
-      },
-    };
-
-    final asyncHost = <String, HostAsyncCallback>{
-      '__safeSleep': (args) async {
-        final rawMs = _tryParseInt(args.isNotEmpty ? args[0] : 0) ?? 0;
-        final clampedMs = rawMs.clamp(0, 2000);
-        if (clampedMs > 0) {
-          await _cancellableSleep(
-            Duration(milliseconds: clampedMs),
-            cancelToken: cancelToken,
-          );
-        } else {
-          cancelToken?.throwIfCancelled();
-        }
-        return null;
-      },
-      '__legadoHttpRequest': (args) async {
-        final client = httpClient;
-        if (client == null) {
-          return <String, Object?>{
-            'body': '',
-            'bodyBytes': const <int>[],
-            'status': 0,
-            'statusCode': 0,
-            'url': '',
-            'headers': const <String, String>{},
-            'cookies': const <String, String>{},
-          };
-        }
-        final spec = args.isNotEmpty && args[0] is Map
-            ? args[0] as Map
-            : const <Object?, Object?>{};
-        final rawUrl = spec['url']?.toString() ?? '';
-        final method = (spec['method']?.toString() ?? 'GET').toUpperCase();
-        final body = spec['body']?.toString();
-        final timeoutMs = _tryParseInt(spec['timeoutMs']);
-        final ignoreHttpErrors = spec['ignoreHttpErrors'] == true;
-        final followRedirects = spec['followRedirects'] != false;
-        final rawHeaders = spec['headers'];
-        final hdrs = <String, String>{...?bookSource?.headers};
-        if (rawHeaders is Map) {
-          for (final e in rawHeaders.entries) {
-            hdrs[e.key.toString()] = e.value.toString();
-          }
-        }
-        final resolved = SourceHttpClient.resolveUrl(rawUrl, activeBaseUrl);
-        final resp = await client.request(
-          resolved,
-          method: method,
-          data: body,
-          headers: hdrs,
-          charsetOverride: bookSource?.charset,
-          rateLimitMs: bookSource?.rateLimitMs ?? 0,
-          timeout: timeoutMs != null && timeoutMs > 0
-              ? Duration(milliseconds: timeoutMs.clamp(1000, 15000))
-              : null,
-          followRedirects: followRedirects,
-          ignoreHttpErrors: ignoreHttpErrors,
-          useCookieJar: bookSource?.enabledCookieJar ?? true,
-          cancelToken: cancelToken,
-        );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
-      },
-      'legadoHttpHead': (args) async {
-        final client = httpClient;
-        if (client == null) {
-          return <String, Object?>{
-            'body': '',
-            'bodyBytes': const <int>[],
-            'status': 0,
-            'statusCode': 0,
-            'url': '',
-            'headers': <String, String>{},
-            'cookies': <String, String>{},
-          };
-        }
-        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final rawHeaders = args.length > 1 ? args[1] : null;
-        final hdrs = <String, String>{...?bookSource?.headers};
-        if (rawHeaders is Map) {
-          for (final e in rawHeaders.entries) {
-            hdrs[e.key.toString()] = e.value.toString();
-          }
-        }
-        final resolved = SourceHttpClient.resolveUrl(rawUrl, activeBaseUrl);
-        final resp = await client.request(
-          resolved,
-          method: 'HEAD',
-          headers: hdrs,
-          charsetOverride: bookSource?.charset,
-          rateLimitMs: bookSource?.rateLimitMs ?? 0,
-          ignoreHttpErrors: true,
-          cancelToken: cancelToken,
-        );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
-      },
-      'legadoHttpGetStrResponse': (args) async {
-        final client = httpClient;
-        if (client == null) {
-          return <String, Object?>{
-            'body': '',
-            'bodyBytes': const <int>[],
-            'status': 0,
-            'statusCode': 0,
-            'url': '',
-            'headers': <String, String>{},
-            'cookies': <String, String>{},
-          };
-        }
-        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final rawHeaders = args.length > 1 ? args[1] : null;
-        final hdrs = <String, String>{...?bookSource?.headers};
-        if (rawHeaders is Map) {
-          for (final e in rawHeaders.entries) {
-            hdrs[e.key.toString()] = e.value.toString();
-          }
-        }
-        final resolved = rawUrl.trim().isEmpty
-            ? activeBaseUrl
-            : SourceHttpClient.resolveUrl(rawUrl, activeBaseUrl);
-        final resp = await client.request(
-          resolved,
-          method: 'GET',
-          headers: hdrs,
-          charsetOverride: bookSource?.charset,
-          rateLimitMs: bookSource?.rateLimitMs ?? 0,
-          useCookieJar: bookSource?.enabledCookieJar ?? true,
-          cancelToken: cancelToken,
-        );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
-      },
-      'legadoAjax': (args) async {
-        final client = httpClient;
-        if (client == null) return '';
-        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final req = parseUrlSpec(
-          rawUrl,
-          baseUrl: activeBaseUrl,
-          defaultHeaders: bookSource?.headers ?? const <String, String>{},
-          defaultCharset: bookSource?.charset,
-        );
-        if (req.webView) {
-          throw UnsupportedLegadoRuleFailure(
-            message: 'Legado java.ajax target requires webView: true',
-            feature: 'webView',
-            sourceId: sourceId,
-          );
-        }
-        final resp = await client.request(
-          req.url,
-          method: req.method,
-          data: req.body,
-          headers: req.headers,
-          charsetOverride: req.charset,
-          rateLimitMs: bookSource?.rateLimitMs ?? 0,
-          useCookieJar: bookSource?.enabledCookieJar ?? true,
-          cancelToken: cancelToken,
-        );
-        return resp.body;
-      },
-      'legadoAjaxAll': (args) async {
-        final client = httpClient;
-        final rawList = args.isNotEmpty && args[0] is List
-            ? args[0] as List
-            : const <Object?>[];
-        if (rawList.isEmpty) return const <Map<String, Object?>>[];
-        if (rawList.length > maxAjaxAllBatchSize) {
-          throw UnsupportedLegadoRuleFailure(
-            message:
-                'Legado java.ajaxAll batch size ${rawList.length} exceeds the '
-                'limit of $maxAjaxAllBatchSize',
-            feature: 'ajaxAll',
-            sourceId: sourceId,
-          );
-        }
-        if (client == null) {
-          return List<Map<String, Object?>>.generate(
-            rawList.length,
-            (_) => <String, Object?>{
-              'body': '',
-              'status': 0,
-              'url': '',
-              'headers': <String, String>{},
-            },
-          );
-        }
-        final results = List<Map<String, Object?>?>.filled(
-          rawList.length,
-          null,
-        );
-        var nextIdx = 0;
-        const maxConcurrency = 4;
-        final workerCount = rawList.length < maxConcurrency
-            ? rawList.length
-            : maxConcurrency;
-
-        Future<void> runWorker() async {
-          while (true) {
-            cancelToken?.throwIfCancelled();
-            final idx = nextIdx++;
-            if (idx >= rawList.length) return;
-            final rawUrl = rawList[idx]?.toString() ?? '';
-            final req = parseUrlSpec(
-              rawUrl,
-              baseUrl: activeBaseUrl,
-              defaultHeaders: bookSource?.headers ?? const <String, String>{},
-              defaultCharset: bookSource?.charset,
-            );
-            if (req.webView) {
-              throw UnsupportedLegadoRuleFailure(
-                message: 'Legado java.ajaxAll target requires webView: true',
-                feature: 'webView',
-                sourceId: sourceId,
-              );
-            }
-            final resp = await client.request(
-              req.url,
-              method: req.method,
-              data: req.body,
-              headers: req.headers,
-              charsetOverride: req.charset,
-              rateLimitMs: bookSource?.rateLimitMs ?? 0,
-              useCookieJar: bookSource?.enabledCookieJar ?? true,
-              cancelToken: cancelToken,
-            );
-            results[idx] = _buildJsHttpResponseMap(resp, requestedUrl: req.url);
-          }
-        }
-
-        await Future.wait(
-          List<Future<void>>.generate(workerCount, (_) => runWorker()),
-        );
-        return results
-            .whereType<Map<String, Object?>>()
-            .toList(growable: false);
-      },
-      'legadoHttpGet': (args) async {
-        final client = httpClient;
-        if (client == null) {
-          return <String, Object?>{
-            'body': '',
-            'status': 0,
-            'url': '',
-            'headers': <String, String>{},
-          };
-        }
-        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final rawHeaders = args.length > 1 ? args[1] : null;
-        final hdrs = <String, String>{...?bookSource?.headers};
-        if (rawHeaders is Map) {
-          for (final e in rawHeaders.entries) {
-            hdrs[e.key.toString()] = e.value.toString();
-          }
-        }
-        final resolved = SourceHttpClient.resolveUrl(rawUrl, activeBaseUrl);
-        final resp = await client.request(
-          resolved,
-          method: 'GET',
-          headers: hdrs,
-          charsetOverride: bookSource?.charset,
-          rateLimitMs: bookSource?.rateLimitMs ?? 0,
-          useCookieJar: bookSource?.enabledCookieJar ?? true,
-          cancelToken: cancelToken,
-        );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
-      },
-      'legadoHttpPost': (args) async {
-        final client = httpClient;
-        if (client == null) {
-          return <String, Object?>{
-            'body': '',
-            'status': 0,
-            'url': '',
-            'headers': <String, String>{},
-          };
-        }
-        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        final body = args.length > 1 ? args[1]?.toString() : null;
-        final rawHeaders = args.length > 2 ? args[2] : null;
-        final hdrs = <String, String>{...?bookSource?.headers};
-        if (rawHeaders is Map) {
-          for (final e in rawHeaders.entries) {
-            hdrs[e.key.toString()] = e.value.toString();
-          }
-        }
-        final resolved = SourceHttpClient.resolveUrl(rawUrl, activeBaseUrl);
-        final resp = await client.request(
-          resolved,
-          method: 'POST',
-          data: body,
-          headers: hdrs,
-          charsetOverride: bookSource?.charset,
-          rateLimitMs: bookSource?.rateLimitMs ?? 0,
-          useCookieJar: bookSource?.enabledCookieJar ?? true,
-          cancelToken: cancelToken,
-        );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
-      },
-    };
-
-    final runtime = QjsSandboxRuntime(
-      sourceId: sourceId,
-      memoryLimitBytes: memoryLimitBytes,
-      syncHostFunctions: syncHost,
-      asyncHostFunctions: asyncHost,
+    final scope = _obtainRuntimeScope();
+    return scope.runSnippet(
+      jsCode,
+      result: result,
+      src: src,
+      elementBlocks: elementBlocks,
+      baseUrl: baseUrl,
+      keyword: keyword,
+      page: page,
+      session: session,
+      regexGroups: regexGroups,
+      cancelToken: cancelToken,
     );
+  }
 
-    final parsedJsLib = LegadoCryptoJsShim.parseJsLib(bookSource?.jsLib);
-    final asyncRewrite = LegadoJsAsyncRewriter.rewrite(
-      body: jsCode,
-      jsLib: parsedJsLib.sanitizedJsLib,
+  static String _formatTimeUTCFromArgs(List<Object?> args) {
+    final ms = _coerceTimestampMs(args.isNotEmpty ? args[0] : null);
+    var pattern = 'yyyy-MM-dd HH:mm:ss';
+    var offsetRaw = 0;
+    if (args.length == 2) {
+      final second = args[1];
+      final parsedNum = _tryParseInt(second);
+      if (parsedNum != null &&
+          (second is num ||
+              _signedIntRegex.hasMatch(second.toString().trim()))) {
+        offsetRaw = parsedNum;
+      } else if (second != null && second.toString().trim().isNotEmpty) {
+        pattern = second.toString();
+      }
+    } else if (args.length >= 3) {
+      final second = args[1];
+      if (second != null && second.toString().trim().isNotEmpty) {
+        pattern = second.toString();
+      }
+      offsetRaw = _tryParseInt(args[2]) ?? 0;
+    }
+    final offsetMs = offsetRaw.abs() <= 24
+        ? offsetRaw * 3600 * 1000
+        : offsetRaw;
+    return _formatTimestampWithPattern(
+      ms + offsetMs,
+      pattern: pattern,
+      utc: true,
     );
-    final prepared = asyncRewrite.body;
-    final jsLibPrefix = asyncRewrite.jsLib.isEmpty
-        ? ''
-        : '${asyncRewrite.jsLib}\n';
-    final hasInlineCryptoJs =
-        LegadoCryptoJsShim.definesInlineCryptoJs(jsCode) ||
-        LegadoCryptoJsShim.definesInlineCryptoJs(asyncRewrite.jsLib);
-    final needsCryptoJs =
-        !hasInlineCryptoJs &&
-        (parsedJsLib.requestsCryptoJs ||
-            RegExp(r'\bCryptoJS\b').hasMatch(jsCode) ||
-            RegExp(r'\bCryptoJS\b').hasMatch(asyncRewrite.jsLib));
-    final needsRhino =
-        LegadoRhinoCompatPrelude.needsPrelude(jsCode) ||
-        LegadoRhinoCompatPrelude.needsPrelude(asyncRewrite.jsLib);
-    final cryptoJsPrelude = needsCryptoJs
-        ? '${LegadoCryptoJsShim.jsPrelude}\n'
-        : '';
-    final rhinoPrelude = needsRhino
-        ? '${LegadoRhinoCompatPrelude.jsPrelude}\n'
-        : '';
-
-    final wrapped = '''
-function __normCryptoArg(v) {
-  if (v == null) return null;
-  if (Array.isArray(v)) return v;
-  if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(v)) {
-    return Array.from(v);
-  }
-  return String(v);
-}
-function __coerceTarget(t) {
-  if (t == null) return null;
-  if (typeof t === "string") return t;
-  if (typeof t.outerHtml === "function") return t.outerHtml();
-  if (Array.isArray(t)) {
-    const out = [];
-    for (let i = 0; i < t.length; i++) {
-      const item = t[i];
-      out.push(item && typeof item.outerHtml === "function" ? item.outerHtml() : String(item));
-    }
-    return out;
-  }
-  return String(t);
-}
-function __buildRespCookies(rawCookies) {
-  const out = {};
-  if (rawCookies && typeof rawCookies === "object") {
-    const ks = Object.keys(rawCookies);
-    for (let i = 0; i < ks.length; i++) {
-      const k = ks[i];
-      out[k] = rawCookies[k] == null ? "" : String(rawCookies[k]);
-    }
-  }
-  Object.defineProperty(out, "get", {
-    value: function(name) {
-      const key = name == null ? "" : String(name);
-      return Object.prototype.hasOwnProperty.call(out, key) ? out[key] : null;
-    },
-    enumerable: false,
-    configurable: true
-  });
-  Object.defineProperty(out, "toString", {
-    value: function() {
-      const pairs = Object.keys(out).map(function(k) { return k + "=" + out[k]; });
-      return "{" + pairs.join(", ") + "}";
-    },
-    enumerable: false,
-    configurable: true
-  });
-  return out;
-}
-function __wrapResp(r) {
-  const hdrs = (r && r.headers) ? r.headers : {};
-  const cks = __buildRespCookies(r && r.cookies);
-  const bodyStr = (r && r.body) ? String(r.body) : "";
-  const respObj = {
-    body: () => bodyStr,
-    bodyAsBytes: () => Array.isArray(r && r.bodyBytes) ? r.bodyBytes.slice() : host.strToBytes(bodyStr),
-    url: () => (r && r.url) ? String(r.url) : "",
-    statusCode: () => (r && r.status) ? r.status : 0,
-    code: () => (r && r.status) ? r.status : 0,
-    header: (k) => {
-      const lk = String(k).toLowerCase();
-      return hdrs[lk] || hdrs[k] || "";
-    },
-    headers: (k) => {
-      if (!k) return hdrs;
-      const lk = String(k).toLowerCase();
-      const v = hdrs[lk] || hdrs[k];
-      return v ? [v] : [];
-    },
-    cookies: () => cks,
-    cookie: (k) => cks.get(k),
-    raw: () => ({ request: () => ({ url: () => (r && r.url) ? String(r.url) : "" }) })
-  };
-  Object.defineProperty(respObj, "toString", {
-    value: function() { return bodyStr; },
-    enumerable: false,
-    configurable: true
-  });
-  Object.defineProperty(respObj, "toJSON", {
-    value: function(key) {
-      if (key === "") return { __pureReadOuterHtml: bodyStr };
-      return bodyStr;
-    },
-    enumerable: false,
-    configurable: true
-  });
-  return respObj;
-}
-${LegadoJsoupBridge.jsPrelude}
-$cryptoJsPrelude
-Object.defineProperty(org.jsoup.nodes.Element.prototype, "toJSON", {
-  value: function(key) {
-    if (key === "") return { __pureReadOuterHtml: this.outerHtml() };
-    return this.outerHtml();
-  },
-  enumerable: false,
-  configurable: true,
-  writable: true
-});
-function __blocksToElements(blocks) {
-  const els = new org.jsoup.select.Elements();
-  if (!Array.isArray(blocks)) return els;
-  for (let i = 0; i < blocks.length; i++) {
-    const raw = String(blocks[i]);
-    const tm = raw.match(/^\\s*<(tr|td|th|tbody|thead|tfoot)\\b/i);
-    if (tm) {
-      const leadTag = tm[1].toLowerCase();
-      const tdoc = org.jsoup.Jsoup.parse("<table>" + raw + "</table>", baseUrl);
-      const picked = tdoc.selectFirst(leadTag);
-      if (picked) { els.push(picked); continue; }
-    }
-    const doc = org.jsoup.Jsoup.parse(raw, baseUrl);
-    const bodyEl = doc.selectFirst("body");
-    const kids = bodyEl ? bodyEl.children() : doc.children();
-    if (kids && kids.length > 0) {
-      for (let j = 0; j < kids.length; j++) {
-        els.push(kids[j]);
-      }
-    } else {
-      els.push(doc);
-    }
-  }
-  return els;
-}
-if (typeof __legadoResultBlocks !== "undefined" && Array.isArray(__legadoResultBlocks)) {
-  result = __blocksToElements(__legadoResultBlocks);
-}
-if (typeof chapter === "object" && chapter !== null) {
-  chapter.putVariable = (k, v) => host.chapterPutVar(k == null ? "" : String(k), v == null ? "" : String(v));
-  chapter.getVariable = (k) => host.chapterGetVar(k == null ? "" : String(k));
-}
-const __deviceIdVal = host.javaDeviceId();
-function __makeDeviceIdFn() {
-  const fn = function() { return __deviceIdVal; };
-  fn.toString = function() { return __deviceIdVal; };
-  fn.valueOf = function() { return __deviceIdVal; };
-  return fn;
-}
-var java = {
-  put: (k, v) => host.javaPut(String(k), v == null ? "" : String(v)),
-  get: (k) => host.javaGetVar(String(k)),
-  ruleUrl: ${jsonEncode(session.ruleUrl.isNotEmpty ? session.ruleUrl : activeBaseUrl)},
-  key: ${jsonEncode(keyword ?? session.searchKeyword)},
-  androidId: __makeDeviceIdFn(),
-  deviceID: __makeDeviceIdFn(),
-  deviceId: __makeDeviceIdFn(),
-  initUrl: (u) => host.javaInitUrl(u == null ? null : String(u)),
-  reGetBook: () => { host.javaReGetBook(); },
-  refreshBookUrl: () => { host.javaRefreshBookUrl(); },
-  startBrowser: (u, t) => { host.javaStartBrowser(u == null ? "" : String(u), t == null ? "" : String(t)); return null; },
-  __asyncAjax: async (u) => await host.legadoAjax(String(u)),
-  __asyncAjaxAll: async (urls) => (await host.legadoAjaxAll(Array.isArray(urls) ? urls.map(u => String(u)) : [])).map(__wrapResp),
-  __asyncHttpGet: async (u, h) => __wrapResp(await host.legadoHttpGet(String(u), h || null)),
-  __asyncHttpPost: async (u, b, h) => __wrapResp(await host.legadoHttpPost(String(u), b == null ? "" : String(b), h || null)),
-  __asyncHttpHead: async (u, h) => __wrapResp(await host.legadoHttpHead(String(u), h || null)),
-  __asyncHttpGetStrResponse: async (u, h) => __wrapResp(await host.legadoHttpGetStrResponse(u == null ? "" : String(u), h || null)),
-  __asyncConnect: async (u, h) => __wrapResp(await host.legadoHttpGet(String(u), h || null)),
-  ajax: (u) => "",
-  ajaxAll: (urls) => [],
-  connect: (u, h) => __wrapResp({}),
-  post: (u, b, h) => __wrapResp({}),
-  head: (u, h) => __wrapResp({}),
-  getStrResponse: (u, h) => __wrapResp({}),
-  setContent: (c, u) => { host.javaSetContent(c == null ? "" : String(c), u == null ? null : String(u)); },
-  getString: (r, tOrBool, isUrlFlag) => {
-    const ruleStr = r == null ? "" : String(r);
-    let target = null;
-    let isUrl = false;
-    if (typeof tOrBool === "boolean") {
-      isUrl = tOrBool;
-    } else {
-      target = __coerceTarget(tOrBool);
-      isUrl = Boolean(isUrlFlag);
-    }
-    const res = host.javaGetString(ruleStr, target);
-    return (isUrl && res) ? java.toURL(res).href : res;
-  },
-  getStringList: (r, tOrBool, isUrlFlag) => {
-    const ruleStr = r == null ? "" : String(r);
-    let target = null;
-    let isUrl = false;
-    if (typeof tOrBool === "boolean") {
-      isUrl = tOrBool;
-    } else {
-      target = __coerceTarget(tOrBool);
-      isUrl = Boolean(isUrlFlag);
-    }
-    let list = host.javaGetStringList(ruleStr, target);
-    if (!Array.isArray(list)) list = [];
-    if (isUrl) {
-      list = list.map((item) => item ? java.toURL(item).href : "").filter((item) => item.length > 0);
-    }
-    return typeof __attachJavaListMethods === "function"
-      ? __attachJavaListMethods(list)
-      : list;
-  },
-  getElements: (r, t) => __blocksToElements(host.javaGetElements(r == null ? "" : String(r), __coerceTarget(t))),
-  getElement: (r, t) => __blocksToElements(host.javaGetElement(r == null ? "" : String(r), __coerceTarget(t))),
-  md5Encode: (s) => host.md5(s == null ? "" : String(s)),
-  md5Encode16: (s) => host.md5Encode16(s == null ? "" : String(s)),
-  base64Encode: (s) => {
-    if (Array.isArray(s) || (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(s))) {
-      return host.bytesToBase64(__normCryptoArg(s));
-    }
-    return host.base64Encode(s == null ? "" : String(s));
-  },
-  base64Decode: (s, flagsOrCharset) => {
-    const str = s == null ? "" : String(s);
-    if (typeof flagsOrCharset === "string" && flagsOrCharset.length > 0) {
-      return host.bytesToUtf8(host.base64DecodeBytes(str), flagsOrCharset);
-    }
-    return host.base64Decode(str);
-  },
-  base64Decoder: (s, flagsOrCharset) => {
-    const str = s == null ? "" : String(s);
-    if (typeof flagsOrCharset === "string" && flagsOrCharset.length > 0) {
-      return host.bytesToUtf8(host.base64DecodeBytes(str), flagsOrCharset);
-    }
-    return host.base64Decode(str);
-  },
-  digestHex: (d, alg) => host.digestHex(__normCryptoArg(d), alg == null ? "SHA-256" : String(alg)),
-  digestBase64: (d, alg) => host.digestBase64(__normCryptoArg(d), alg == null ? "SHA-256" : String(alg)),
-  sha256Encode: (s) => host.digestHex(s == null ? "" : String(s), "SHA-256"),
-  sha1Encode: (s) => host.digestHex(s == null ? "" : String(s), "SHA-1"),
-  sha512Encode: (s) => host.digestHex(s == null ? "" : String(s), "SHA-512"),
-  hexEncodeToString: (s) => host.hexEncode(__normCryptoArg(s)),
-  HMacHex: (d, alg, key) => host.hmacHex(__normCryptoArg(d), __normCryptoArg(key), String(alg)),
-  HMacBase64: (d, alg, key) => host.hmacBase64(__normCryptoArg(d), __normCryptoArg(key), String(alg)),
-  hmacHex: (d, alg, key) => host.hmacHex(__normCryptoArg(d), __normCryptoArg(key), String(alg)),
-  hmacBase64: (d, alg, key) => host.hmacBase64(__normCryptoArg(d), __normCryptoArg(key), String(alg)),
-  createDigest: (alg) => {
-    const _alg = alg == null ? "SHA-256" : String(alg);
-    return {
-      digestHex: (d) => host.digestHex(__normCryptoArg(d), _alg),
-      digestBase64: (d) => host.digestBase64(__normCryptoArg(d), _alg),
-      digest: (d) => host.javaDigestBytes(__normCryptoArg(d), _alg),
-    };
-  },
-  createHMac: (alg, key) => {
-    const _alg = alg == null ? "HmacSHA256" : String(alg);
-    const _k = __normCryptoArg(key);
-    return {
-      digestHex: (d) => host.hmacHex(__normCryptoArg(d), _k, _alg),
-      digestBase64: (d) => host.hmacBase64(__normCryptoArg(d), _k, _alg),
-      digest: (d) => host.javaHmacBytes(__normCryptoArg(d), _k, _alg),
-    };
-  },
-  randomUUID: () => host.javaRandomUUID(),
-  refreshTocUrl: () => {},
-  toURL: (u, b) => {
-    const parsed = host.javaToURL(u == null ? "" : String(u), b == null ? null : String(b));
-    parsed.toString = () => parsed.href;
-    return parsed;
-  },
-  htmlFormat: (h) => host.javaHtmlFormat(h == null ? "" : String(h)),
-  strToBytes: (s) => host.strToBytes(s == null ? "" : String(s)),
-  base64DecodeToByteArray: (s) => host.base64DecodeBytes(s == null ? "" : String(s)),
-  hexDecodeToByteArray: (s) => host.hexDecodeBytes(s == null ? "" : String(s)),
-  aesBase64DecodeToString: (str, key, transformation, iv) => host.aesDecodeBase64(str == null ? "" : String(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
-  aesDecodeToString: (data, key, transformation, iv) => host.symmetricCrypto("decryptStr", transformation == null ? null : String(transformation), __normCryptoArg(key), __normCryptoArg(iv), __normCryptoArg(data)),
-  aesBase64Encode: (str, key, transformation, iv) => host.aesEncodeBase64(__normCryptoArg(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
-  aesEncodeToString: (str, key, transformation, iv) => host.aesEncodeBase64(__normCryptoArg(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
-  aesEncodeToBase64String: (str, key, transformation, iv) => host.aesEncodeBase64(__normCryptoArg(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
-  desEncodeToBase64String: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DES/CBC/PKCS5Padding" : "DES/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DES/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("encryptBase64", _t, __normCryptoArg(key), __normCryptoArg(iv), __normCryptoArg(str)); },
-  desBase64DecodeToString: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DES/CBC/PKCS5Padding" : "DES/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DES/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("decryptBase64Str", _t, __normCryptoArg(key), __normCryptoArg(iv), str == null ? "" : String(str)); },
-  tripleDESEncodeBase64Str: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DESede/CBC/PKCS5Padding" : "DESede/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DESede/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("encryptBase64", _t, __normCryptoArg(key), __normCryptoArg(iv), __normCryptoArg(str)); },
-  tripleDESDecodeBase64Str: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DESede/CBC/PKCS5Padding" : "DESede/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DESede/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("decryptBase64Str", _t, __normCryptoArg(key), __normCryptoArg(iv), str == null ? "" : String(str)); },
-  createSymmetricCrypto: (transformation, key, iv) => {
-    const _t = transformation == null ? "AES/ECB/PKCS5Padding" : String(transformation);
-    const _k = __normCryptoArg(key);
-    const _iv = __normCryptoArg(iv);
-    host.symmetricCrypto("validate", _t, _k, _iv, null);
-    return {
-      decryptStr: (data) => host.symmetricCrypto("decryptStr", _t, _k, _iv, __normCryptoArg(data)),
-      decrypt: (data) => host.symmetricCrypto("decrypt", _t, _k, _iv, __normCryptoArg(data)),
-      decryptBase64Str: (data) => host.symmetricCrypto("decryptBase64Str", _t, _k, _iv, data == null ? "" : String(data)),
-      decryptHexStr: (data) => host.symmetricCrypto("decryptHexStr", _t, _k, _iv, data == null ? "" : String(data)),
-      decryptBase64: (data) => host.symmetricCrypto("decryptBase64", _t, _k, _iv, data == null ? "" : String(data)),
-      decryptHex: (data) => host.symmetricCrypto("decryptHex", _t, _k, _iv, data == null ? "" : String(data)),
-      encryptBase64: (str) => host.symmetricCrypto("encryptBase64", _t, _k, _iv, __normCryptoArg(str)),
-      encryptHex: (str) => host.symmetricCrypto("encryptHex", _t, _k, _iv, __normCryptoArg(str)),
-      encrypt: (str) => host.symmetricCrypto("encrypt", _t, _k, _iv, __normCryptoArg(str)),
-    };
-  },
-  hexDecodeToString: (s) => host.javaHexDecodeToString(s == null ? "" : String(s)),
-  encodeURI: (s, enc) => host.javaEncodeURI(s == null ? "" : String(s), enc == null ? null : String(enc)),
-  decodeURI: (s) => host.javaDecodeURI(s == null ? "" : String(s)),
-  timeFormat: (ts) => host.javaTimeFormat((ts instanceof Date) ? ts.getTime() : (ts || 0)),
-  timeFormatUTC: function(ts, fmtOrOff, off) {
-    const _ts = (ts instanceof Date) ? ts.getTime() : (ts || 0);
-    if (off === undefined) {
-      return host.javaTimeFormatUTC(_ts, fmtOrOff == null ? 0 : fmtOrOff);
-    }
-    return host.javaTimeFormatUTC(_ts, fmtOrOff == null ? "yyyy-MM-dd HH:mm:ss" : String(fmtOrOff), off == null ? 0 : off);
-  },
-  toNumChapter: (s) => host.javaToNumChapter(s == null ? "" : String(s)),
-  t2s: (s) => host.t2s(s == null ? "" : String(s)),
-  s2t: (s) => host.s2t(s == null ? "" : String(s)),
-  getWebViewUA: () => ${jsonEncode(SourceHttpClient.defaultUserAgent)},
-  log: (msg) => { host.log(msg == null ? "" : String(msg)); },
-  toast: (msg) => { host.javaToast(msg == null ? "" : String(msg)); },
-  longToast: (msg) => { host.javaToast(msg == null ? "" : String(msg)); },
-  getCookie: (u, k) => k ? host.cookieGetKey(String(u), String(k)) : host.cookieGetCookie(String(u))
-};
-var cookie = {
-  getCookie: (u) => host.cookieGetCookie(String(u)),
-  getKey: (u, k) => host.cookieGetKey(String(u), String(k)),
-  setCookie: (u, v) => { host.cookieSetCookie(String(u), String(v)); },
-  removeCookie: (u) => { host.cookieRemoveCookie(String(u)); }
-};
-var book = {
-  get name() { return host.bookGetName(); },
-  set name(v) { host.bookSetName(v == null ? "" : String(v)); },
-  get bookUrl() { return host.bookGetBookUrl(); },
-  set bookUrl(v) { host.bookSetBookUrl(v == null ? "" : String(v)); },
-  get tocUrl() { return host.bookGetTocUrl(); },
-  set tocUrl(v) { host.bookSetTocUrl(v == null ? "" : String(v)); },
-  get author() { return host.bookGetAuthor(); },
-  set author(v) { host.bookSetAuthor(v == null ? "" : String(v)); },
-  get kind() { return host.bookGetKind(); },
-  set kind(v) { host.bookSetKind(v == null ? "" : String(v)); },
-  get intro() { return host.bookGetIntro(); },
-  set intro(v) { host.bookSetIntro(v == null ? "" : String(v)); },
-  get coverUrl() { return host.bookGetCoverUrl(); },
-  set coverUrl(v) { host.bookSetCoverUrl(v == null ? "" : String(v)); },
-  get customIntro() { return host.bookGetCustomIntro(); },
-  set customIntro(v) { host.bookSetCustomIntro(v == null ? "" : String(v)); },
-  get lastChapterName() { return host.bookGetLastChapterName(); },
-  set lastChapterName(v) { host.bookSetLastChapterName(v == null ? "" : String(v)); },
-  get canUpdate() { return host.bookGetCanUpdate(); },
-  set canUpdate(v) { host.bookSetCanUpdate(Boolean(v)); },
-  getCanUpdate: () => host.bookGetCanUpdate(),
-  setCanUpdate: (v) => { host.bookSetCanUpdate(Boolean(v)); },
-  origin: ${jsonEncode(rawSourceKey)},
-  type: ${bookSource?.bookSourceType ?? 0},
-  durChapterTitle: ${jsonEncode(session.chapterTitle)},
-  durChapterIndex: ${session.chapterIndex},
-  durChapterUrl: ${jsonEncode(session.chapterUrl)},
-  totalChapterNum: ${session.totalChapterNum},
-  get variable() { return host.bookGetVariableStr(); },
-  set variable(v) { host.bookSetVariableStr(v == null ? "" : String(v)); },
-  getVariable: (k) => host.bookGetVar(k == null ? "" : String(k)),
-  putVariable: (k, v) => host.bookPutVar(k == null ? "" : String(k), v == null ? "" : String(v)),
-  getCustomVariable: () => host.bookGetCustomVariable(),
-  putCustomVariable: (v) => host.bookPutCustomVariable(v == null ? "" : String(v)),
-  setReverseToc: (v) => { host.bookSetReverseToc(Boolean(v)); },
-  setUseReplaceRule: (v) => { host.bookSetUseReplaceRule(Boolean(v)); }
-};
-var cache = {
-  get: (k) => host.cacheGet(k == null ? "" : String(k)),
-  put: (k, v, saveSeconds) => { host.cachePut(k == null ? "" : String(k), v == null ? "" : String(v), saveSeconds == null ? null : Number(saveSeconds)); },
-  delete: (k) => { host.cacheDelete(k == null ? "" : String(k)); },
-  getFromMemory: (k) => host.cacheGet(k == null ? "" : String(k)),
-  putMemory: (k, v) => { host.cachePut(k == null ? "" : String(k), v == null ? "" : String(v), null); },
-  deleteMemory: (k) => { host.cacheDelete(k == null ? "" : String(k)); },
-  getFile: (k) => host.cacheGetFile(k == null ? "" : String(k)),
-  putFile: (k, v, saveSeconds) => { host.cachePutFile(k == null ? "" : String(k), v == null ? "" : String(v), saveSeconds == null ? null : Number(saveSeconds)); },
-  deleteFile: (k) => { host.cacheDeleteFile(k == null ? "" : String(k)); }
-};
-var source = {
-  key: ${jsonEncode(rawSourceKey)},
-  bookSourceUrl: ${jsonEncode(rawSourceKey)},
-  bookSourceName: ${jsonEncode(bookSource?.bookSourceName ?? '')},
-  bookSourceType: ${bookSource?.bookSourceType ?? 0},
-  bookSourceComment: ${jsonEncode(bookSource?.bookSourceComment ?? '')},
-  variableComment: ${jsonEncode(bookSource?.variableComment ?? '')},
-  header: ${jsonEncode(bookSource?.rawHeader ?? '')},
-  loginUrl: ${jsonEncode(bookSource?.loginUrl ?? '')},
-  getKey: () => ${jsonEncode(rawSourceKey)},
-  getVariable: () => host.sourceGetVariable(),
-  setVariable: (v) => { host.sourceSetVariable(v == null ? "" : String(v)); },
-  put: (k, v) => host.javaPut(String(k), v == null ? "" : String(v)),
-  get: (k) => host.javaGetVar(String(k)),
-  getHeaderMap: () => (${jsonEncode(bookSource?.headers ?? const <String, String>{})}),
-  getLoginInfo: () => "",
-  getLoginInfoMap: () => ({}),
-  getLoginHeader: () => host.sourceGetLoginHeader(),
-  putLoginHeader: (v) => host.sourcePutLoginHeader(v == null ? "" : (typeof v === "string" ? v : JSON.stringify(v))),
-  getLoginHeaderMap: () => { try { const h = host.sourceGetLoginHeader(); return h ? JSON.parse(h) : {}; } catch(_) { return {}; } }
-};
-source.getSource = () => source;
-$rhinoPrelude$jsLibPrefix$prepared
-''';
-
-    final bindings = <String, Object?>{
-      'result': effectiveResult,
-      'src': effectiveSrc,
-      'baseUrl': activeBaseUrl,
-      'key': keyword ?? session.searchKeyword,
-      'page': page ?? 1,
-      'title': session.chapterTitle,
-      'chapter': <String, Object?>{
-        'title': session.chapterTitle,
-        'url': session.chapterUrl,
-        'index': session.chapterIndex,
-      },
-    };
-    if (elementBlocks != null) {
-      bindings['__legadoResultBlocks'] = elementBlocks;
-    }
-    if (resolvedGroups != null) {
-      for (var idx = 0; idx < resolvedGroups.length; idx++) {
-        bindings['\$$idx'] = resolvedGroups[idx];
-      }
-    }
-
-    try {
-      final res = await runtime.evaluate(
-        wrapped,
-        bindings: bindings,
-        timeout: jsTimeout,
-        cancelToken: cancelToken,
-      );
-      session.logs.addAll(res.logs);
-      final rawOut = res.value.trim();
-      if (rawOut.startsWith('{"__pureReadOuterHtml":')) {
-        try {
-          final decoded = jsonDecode(rawOut);
-          if (decoded is Map && decoded.containsKey('__pureReadOuterHtml')) {
-            return (decoded['__pureReadOuterHtml']?.toString() ?? '').trim();
-          }
-        } catch (_) {}
-      }
-      return rawOut;
-    } finally {
-      jsoupBridge.dispose();
-      await runtime.dispose();
-    }
   }
 
   static const Set<String> _regexPrefixKeywords = <String>{
@@ -3365,9 +2229,8 @@ $rhinoPrelude$jsLibPrefix$prepared
       working = working.substring(0, atJsIdx).trim();
     }
 
-    final tagRegex = RegExp(r'<js>([\s\S]*?)</js>', caseSensitive: false);
     var cursor = 0;
-    for (final m in tagRegex.allMatches(working)) {
+    for (final m in _jsTagCaptureRegex.allMatches(working)) {
       final before = working.substring(cursor, m.start).trim();
       if (before.isNotEmpty) {
         stages.add(_SelectorStage(before));
@@ -3582,8 +2445,7 @@ $rhinoPrelude$jsLibPrefix$prepared
 
   static int _findAtJsIndexOutsideTags(String rule) {
     var cursor = 0;
-    final tagRegex = RegExp(r'<js>[\s\S]*?</js>', caseSensitive: false);
-    final blockedRanges = tagRegex
+    final blockedRanges = _jsTagBlockRegex
         .allMatches(rule)
         .map((m) => (m.start, m.end))
         .toList(growable: false);
@@ -3611,7 +2473,7 @@ $rhinoPrelude$jsLibPrefix$prepared
 
   void _guardUnsupportedFeatures(String rule) {
     if (rule.contains('startBrowserAwait') ||
-        RegExp(r'\bjava\.webView\b(?!UA)').hasMatch(rule)) {
+        _javaWebViewCallRegex.hasMatch(rule)) {
       throw UnsupportedLegadoRuleFailure(
         message: 'Legado rule requires interactive WebView ($rule)',
         feature: 'webView',
@@ -4031,7 +2893,7 @@ $rhinoPrelude$jsLibPrefix$prepared
   }
 
   static String _hexDecodeToUtf8(String hex) {
-    final cleaned = hex.replaceAll(RegExp(r'\s+'), '');
+    final cleaned = hex.replaceAll(_whitespaceRegex, '');
     if (cleaned.isEmpty || cleaned.length.isOdd) return '';
     final bytes = <int>[];
     for (var i = 0; i < cleaned.length; i += 2) {
@@ -4056,9 +2918,7 @@ $rhinoPrelude$jsLibPrefix$prepared
   /// Converts Chinese numerals inside chapter titles (e.g. `第十二章`) into
   /// Arabic numerals (`第12章`), matching Legado's `java.toNumChapter`.
   static String toNumChapter(String input) {
-    return input.replaceAllMapped(
-      RegExp(r'第([零一二两三四五六七八九十百千万〇]+)(章|节|回|卷|话|部)'),
-      (m) {
+    return input.replaceAllMapped(_chineseChapterNumRegex, (m) {
         final numVal = _chineseToInt(m.group(1)!);
         if (numVal == null) return m.group(0)!;
         return '第$numVal${m.group(2)!}';
@@ -4141,7 +3001,7 @@ $rhinoPrelude$jsLibPrefix$prepared
     buf.write(selectorPart.substring(cursor));
     final stripped = buf
         .toString()
-        .replaceAll(RegExp(r'\{(?:\$\.[^}]+|@@[^}]+)\}'), '')
+        .replaceAll(_inlineSingleBracePlaceholderRegex, '')
         .trim();
     if (stripped.isEmpty) return true;
     if (stripped.contains('@') ||
@@ -4165,29 +3025,17 @@ $rhinoPrelude$jsLibPrefix$prepared
   static bool _looksLikeCssSelectorWithPlaceholders(String stripped) {
     // Handles selectors like `a[href*="{{$.id}}"]`, `[data-id="{{$.id}}"]`,
     // `div.item-{{$.id}}`, `div#ch-{{$.id}}`, `div:eq({{page}})`, `ul > li[data]`.
-    if (RegExp(
-      r'^(?:[a-zA-Z*][a-zA-Z0-9_-]*\[[^\]]*\]|\[[a-zA-Z_-][a-zA-Z0-9_-]*(?:[~|^$*]?=[^\]]*)?\])',
-    ).hasMatch(stripped)) {
+    if (_cssAttrPlaceholderStartRegex.hasMatch(stripped)) {
       return true;
     }
-    if (RegExp(
-      r'^(?:[a-zA-Z*][a-zA-Z0-9_-]*(?:\.[a-zA-Z_-]|#[a-zA-Z_-]|:(?!//)[a-zA-Z-])|(?:[a-zA-Z*#.\[][^\s]*\s*>\s*[a-zA-Z*#.\[:]))',
-    ).hasMatch(stripped)) {
+    if (_cssClassIdPseudoPlaceholderRegex.hasMatch(stripped)) {
       return true;
     }
     return false;
   }
 
-  static bool _isJsonInput(String input) {
-    final trimmed = input.trimLeft();
-    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false;
-    try {
-      final decoded = jsonDecode(trimmed);
-      return decoded is Map || decoded is List;
-    } catch (_) {
-      return false;
-    }
-  }
+  static bool _isJsonInput(String input) =>
+      LegadoSelectorEngine.isJsonContainer(input);
 
   static String _normalizeRuleForInput(String input, String rule) {
     final trimmed = rule.trim();
@@ -4362,11 +3210,8 @@ $rhinoPrelude$jsLibPrefix$prepared
   static String formatHtmlText(String rawHtml) {
     if (rawHtml.trim().isEmpty) return '';
     final normalized = rawHtml
-        .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
-        .replaceAll(
-          RegExp(r'</?(?:p|div|li|tr|h[1-6]|blockquote)\b[^>]*>', caseSensitive: false),
-          '\n',
-        );
+        .replaceAll(_brTagRegex, '\n')
+        .replaceAll(_blockTagBreakRegex, '\n');
     final frag = html_parser.parseFragment(normalized);
     final text = (frag.text ?? '')
         .replaceAll('\u00A0', ' ')
@@ -4374,9 +3219,1653 @@ $rhinoPrelude$jsLibPrefix$prepared
         .replaceAll('\r', '\n');
     final lines = text
         .split('\n')
-        .map((l) => l.replaceAll(RegExp(r'[ \t]+'), ' ').trim())
+        .map((l) => l.replaceAll(_horizontalSpaceRegex, ' ').trim())
         .where((l) => l.isNotEmpty)
         .toList(growable: false);
     return lines.join('\n');
+  }
+}
+
+class _LegadoJsEvalContext {
+  final LegadoEvalSession session;
+  final Map<String, HostSyncCallback> jsoupHandlers;
+  final String rawSourceKey;
+  final CancellationToken? cancelToken;
+  String activeBaseUrl;
+  String currentContent;
+
+  _LegadoJsEvalContext({
+    required this.session,
+    required this.jsoupHandlers,
+    required this.rawSourceKey,
+    required this.activeBaseUrl,
+    required this.currentContent,
+    required this.cancelToken,
+  });
+}
+
+class _AsyncRewriteLruCache {
+  final int capacity;
+  final LinkedHashMap<(String, String), ({String jsLib, String body, bool isAsync})>
+  _map =
+      LinkedHashMap<(String, String), ({String jsLib, String body, bool isAsync})>();
+
+  _AsyncRewriteLruCache(this.capacity);
+
+  ({String jsLib, String body, bool isAsync}) getOrPut(
+    (String, String) key,
+    ({String jsLib, String body, bool isAsync}) Function() compute,
+  ) {
+    if (_map.containsKey(key)) {
+      final existing = _map.remove(key)!;
+      _map[key] = existing;
+      return existing;
+    }
+    final computed = compute();
+    if (_map.length >= capacity && _map.isNotEmpty) {
+      _map.remove(_map.keys.first);
+    }
+    _map[key] = computed;
+    return computed;
+  }
+}
+
+class _ScopedJsRuntimeState {
+  final LegadoRuleEvaluator evaluator;
+  final String _deviceId;
+  final ({String sanitizedJsLib, bool requestsCryptoJs}) _parsedJsLib;
+
+  QjsSandboxRuntime? runtime;
+  Future<void>? _evalLock;
+  _LegadoJsEvalContext? _activeCtx;
+  int _activeCalls = 0;
+  bool _disposed = false;
+  Completer<void>? _disposeCompleter;
+
+  int _staticInstalledGen = -1;
+  int _rhinoInstalledGen = -1;
+  int _cryptoJsInstalledGen = -1;
+  String? _loadedJsLib;
+  int _loadedJsLibGen = -1;
+
+  _ScopedJsRuntimeState({required this.evaluator})
+    : _deviceId = JsCryptoHelpers.digestHex(
+        'PureRead:${evaluator.sourceId}',
+        'SHA-256',
+      ).substring(0, 16),
+      _parsedJsLib = LegadoCryptoJsShim.parseJsLib(evaluator.source?.jsLib);
+
+  static final List<String> _jsoupHostFunctionNames = () {
+    final probe = LegadoJsoupBridge();
+    final names = probe.buildSyncHostFunctions().keys.toList(growable: false);
+    probe.dispose();
+    return names;
+  }();
+
+  static const String _staticPreludeScript = '''
+function __normCryptoArg(v) {
+  if (v == null) return null;
+  if (Array.isArray(v)) return v;
+  if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(v)) {
+    return Array.from(v);
+  }
+  return String(v);
+}
+function __coerceTarget(t) {
+  if (t == null) return null;
+  if (typeof t === "string") return t;
+  if (typeof t.outerHtml === "function") return t.outerHtml();
+  if (Array.isArray(t)) {
+    const out = [];
+    for (let i = 0; i < t.length; i++) {
+      const item = t[i];
+      out.push(item && typeof item.outerHtml === "function" ? item.outerHtml() : String(item));
+    }
+    return out;
+  }
+  return String(t);
+}
+function __buildRespCookies(rawCookies) {
+  const out = {};
+  if (rawCookies && typeof rawCookies === "object") {
+    const ks = Object.keys(rawCookies);
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      out[k] = rawCookies[k] == null ? "" : String(rawCookies[k]);
+    }
+  }
+  Object.defineProperty(out, "get", {
+    value: function(name) {
+      const key = name == null ? "" : String(name);
+      return Object.prototype.hasOwnProperty.call(out, key) ? out[key] : null;
+    },
+    enumerable: false,
+    configurable: true
+  });
+  Object.defineProperty(out, "toString", {
+    value: function() {
+      const pairs = Object.keys(out).map(function(k) { return k + "=" + out[k]; });
+      return "{" + pairs.join(", ") + "}";
+    },
+    enumerable: false,
+    configurable: true
+  });
+  return out;
+}
+function __wrapResp(r) {
+  const hdrs = (r && r.headers) ? r.headers : {};
+  const cks = __buildRespCookies(r && r.cookies);
+  const bodyStr = (r && r.body) ? String(r.body) : "";
+  const respObj = {
+    body: () => bodyStr,
+    bodyAsBytes: () => Array.isArray(r && r.bodyBytes) ? r.bodyBytes.slice() : host.strToBytes(bodyStr),
+    url: () => (r && r.url) ? String(r.url) : "",
+    statusCode: () => (r && r.status) ? r.status : 0,
+    code: () => (r && r.status) ? r.status : 0,
+    header: (k) => {
+      const lk = String(k).toLowerCase();
+      return hdrs[lk] || hdrs[k] || "";
+    },
+    headers: (k) => {
+      if (!k) return hdrs;
+      const lk = String(k).toLowerCase();
+      const v = hdrs[lk] || hdrs[k];
+      return v ? [v] : [];
+    },
+    cookies: () => cks,
+    cookie: (k) => cks.get(k),
+    raw: () => ({ request: () => ({ url: () => (r && r.url) ? String(r.url) : "" }) })
+  };
+  Object.defineProperty(respObj, "toString", {
+    value: function() { return bodyStr; },
+    enumerable: false,
+    configurable: true
+  });
+  Object.defineProperty(respObj, "toJSON", {
+    value: function(key) {
+      if (key === "") return { __pureReadOuterHtml: bodyStr };
+      return bodyStr;
+    },
+    enumerable: false,
+    configurable: true
+  });
+  return respObj;
+}
+${LegadoJsoupBridge.jsPrelude}
+Object.defineProperty(org.jsoup.nodes.Element.prototype, "toJSON", {
+  value: function(key) {
+    if (key === "") return { __pureReadOuterHtml: this.outerHtml() };
+    return this.outerHtml();
+  },
+  enumerable: false,
+  configurable: true,
+  writable: true
+});
+function __blocksToElements(blocks) {
+  const els = new org.jsoup.select.Elements();
+  if (!Array.isArray(blocks)) return els;
+  for (let i = 0; i < blocks.length; i++) {
+    const raw = String(blocks[i]);
+    const tm = raw.match(/^\\s*<(tr|td|th|tbody|thead|tfoot)\\b/i);
+    if (tm) {
+      const leadTag = tm[1].toLowerCase();
+      const tdoc = org.jsoup.Jsoup.parse("<table>" + raw + "</table>", baseUrl);
+      const picked = tdoc.selectFirst(leadTag);
+      if (picked) { els.push(picked); continue; }
+    }
+    const doc = org.jsoup.Jsoup.parse(raw, baseUrl);
+    const bodyEl = doc.selectFirst("body");
+    const kids = bodyEl ? bodyEl.children() : doc.children();
+    if (kids && kids.length > 0) {
+      for (let j = 0; j < kids.length; j++) {
+        els.push(kids[j]);
+      }
+    } else {
+      els.push(doc);
+    }
+  }
+  return els;
+}
+var __deviceIdVal = host.javaDeviceId();
+function __makeDeviceIdFn() {
+  const fn = function() { return __deviceIdVal; };
+  fn.toString = function() { return __deviceIdVal; };
+  fn.valueOf = function() { return __deviceIdVal; };
+  return fn;
+}
+function __pureReadMakeJava(cfg) {
+  const j = {
+    put: (k, v) => host.javaPut(String(k), v == null ? "" : String(v)),
+    get: (k) => host.javaGetVar(String(k)),
+    ruleUrl: cfg.ruleUrl,
+    key: cfg.key,
+    androidId: __makeDeviceIdFn(),
+    deviceID: __makeDeviceIdFn(),
+    deviceId: __makeDeviceIdFn(),
+    initUrl: (u) => host.javaInitUrl(u == null ? null : String(u)),
+    reGetBook: () => { host.javaReGetBook(); },
+    refreshBookUrl: () => { host.javaRefreshBookUrl(); },
+    startBrowser: (u, t) => { host.javaStartBrowser(u == null ? "" : String(u), t == null ? "" : String(t)); return null; },
+    __asyncAjax: async (u) => await host.legadoAjax(String(u)),
+    __asyncAjaxAll: async (urls) => (await host.legadoAjaxAll(Array.isArray(urls) ? urls.map(u => String(u)) : [])).map(__wrapResp),
+    __asyncHttpGet: async (u, h) => __wrapResp(await host.legadoHttpGet(String(u), h || null)),
+    __asyncHttpPost: async (u, b, h) => __wrapResp(await host.legadoHttpPost(String(u), b == null ? "" : String(b), h || null)),
+    __asyncHttpHead: async (u, h) => __wrapResp(await host.legadoHttpHead(String(u), h || null)),
+    __asyncHttpGetStrResponse: async (u, h) => __wrapResp(await host.legadoHttpGetStrResponse(u == null ? "" : String(u), h || null)),
+    __asyncConnect: async (u, h) => __wrapResp(await host.legadoHttpGet(String(u), h || null)),
+    ajax: (u) => "",
+    ajaxAll: (urls) => [],
+    connect: (u, h) => __wrapResp({}),
+    post: (u, b, h) => __wrapResp({}),
+    head: (u, h) => __wrapResp({}),
+    getStrResponse: (u, h) => __wrapResp({}),
+    setContent: (c, u) => { host.javaSetContent(c == null ? "" : String(c), u == null ? null : String(u)); },
+    getString: (r, tOrBool, isUrlFlag) => {
+      const ruleStr = r == null ? "" : String(r);
+      let target = null;
+      let isUrl = false;
+      if (typeof tOrBool === "boolean") {
+        isUrl = tOrBool;
+      } else {
+        target = __coerceTarget(tOrBool);
+        isUrl = Boolean(isUrlFlag);
+      }
+      const res = host.javaGetString(ruleStr, target);
+      return (isUrl && res) ? j.toURL(res).href : res;
+    },
+    getStringList: (r, tOrBool, isUrlFlag) => {
+      const ruleStr = r == null ? "" : String(r);
+      let target = null;
+      let isUrl = false;
+      if (typeof tOrBool === "boolean") {
+        isUrl = tOrBool;
+      } else {
+        target = __coerceTarget(tOrBool);
+        isUrl = Boolean(isUrlFlag);
+      }
+      let list = host.javaGetStringList(ruleStr, target);
+      if (!Array.isArray(list)) list = [];
+      if (isUrl) {
+        list = list.map((item) => item ? j.toURL(item).href : "").filter((item) => item.length > 0);
+      }
+      return typeof __attachJavaListMethods === "function"
+        ? __attachJavaListMethods(list)
+        : list;
+    },
+    getElements: (r, t) => __blocksToElements(host.javaGetElements(r == null ? "" : String(r), __coerceTarget(t))),
+    getElement: (r, t) => __blocksToElements(host.javaGetElement(r == null ? "" : String(r), __coerceTarget(t))),
+    md5Encode: (s) => host.md5(s == null ? "" : String(s)),
+    md5Encode16: (s) => host.md5Encode16(s == null ? "" : String(s)),
+    base64Encode: (s) => {
+      if (Array.isArray(s) || (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView(s))) {
+        return host.bytesToBase64(__normCryptoArg(s));
+      }
+      return host.base64Encode(s == null ? "" : String(s));
+    },
+    base64Decode: (s, flagsOrCharset) => {
+      const str = s == null ? "" : String(s);
+      if (typeof flagsOrCharset === "string" && flagsOrCharset.length > 0) {
+        return host.bytesToUtf8(host.base64DecodeBytes(str), flagsOrCharset);
+      }
+      return host.base64Decode(str);
+    },
+    base64Decoder: (s, flagsOrCharset) => {
+      const str = s == null ? "" : String(s);
+      if (typeof flagsOrCharset === "string" && flagsOrCharset.length > 0) {
+        return host.bytesToUtf8(host.base64DecodeBytes(str), flagsOrCharset);
+      }
+      return host.base64Decode(str);
+    },
+    digestHex: (d, alg) => host.digestHex(__normCryptoArg(d), alg == null ? "SHA-256" : String(alg)),
+    digestBase64: (d, alg) => host.digestBase64(__normCryptoArg(d), alg == null ? "SHA-256" : String(alg)),
+    sha256Encode: (s) => host.digestHex(s == null ? "" : String(s), "SHA-256"),
+    sha1Encode: (s) => host.digestHex(s == null ? "" : String(s), "SHA-1"),
+    sha512Encode: (s) => host.digestHex(s == null ? "" : String(s), "SHA-512"),
+    hexEncodeToString: (s) => host.hexEncode(__normCryptoArg(s)),
+    HMacHex: (d, alg, key) => host.hmacHex(__normCryptoArg(d), __normCryptoArg(key), String(alg)),
+    HMacBase64: (d, alg, key) => host.hmacBase64(__normCryptoArg(d), __normCryptoArg(key), String(alg)),
+    hmacHex: (d, alg, key) => host.hmacHex(__normCryptoArg(d), __normCryptoArg(key), String(alg)),
+    hmacBase64: (d, alg, key) => host.hmacBase64(__normCryptoArg(d), __normCryptoArg(key), String(alg)),
+    createDigest: (alg) => {
+      const _alg = alg == null ? "SHA-256" : String(alg);
+      return {
+        digestHex: (d) => host.digestHex(__normCryptoArg(d), _alg),
+        digestBase64: (d) => host.digestBase64(__normCryptoArg(d), _alg),
+        digest: (d) => host.javaDigestBytes(__normCryptoArg(d), _alg),
+      };
+    },
+    createHMac: (alg, key) => {
+      const _alg = alg == null ? "HmacSHA256" : String(alg);
+      const _k = __normCryptoArg(key);
+      return {
+        digestHex: (d) => host.hmacHex(__normCryptoArg(d), _k, _alg),
+        digestBase64: (d) => host.hmacBase64(__normCryptoArg(d), _k, _alg),
+        digest: (d) => host.javaHmacBytes(__normCryptoArg(d), _k, _alg),
+      };
+    },
+    randomUUID: () => host.javaRandomUUID(),
+    refreshTocUrl: () => {},
+    toURL: (u, b) => {
+      const parsed = host.javaToURL(u == null ? "" : String(u), b == null ? null : String(b));
+      parsed.toString = () => parsed.href;
+      return parsed;
+    },
+    htmlFormat: (h) => host.javaHtmlFormat(h == null ? "" : String(h)),
+    strToBytes: (s) => host.strToBytes(s == null ? "" : String(s)),
+    base64DecodeToByteArray: (s) => host.base64DecodeBytes(s == null ? "" : String(s)),
+    hexDecodeToByteArray: (s) => host.hexDecodeBytes(s == null ? "" : String(s)),
+    aesBase64DecodeToString: (str, key, transformation, iv) => host.aesDecodeBase64(str == null ? "" : String(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
+    aesDecodeToString: (data, key, transformation, iv) => host.symmetricCrypto("decryptStr", transformation == null ? null : String(transformation), __normCryptoArg(key), __normCryptoArg(iv), __normCryptoArg(data)),
+    aesBase64Encode: (str, key, transformation, iv) => host.aesEncodeBase64(__normCryptoArg(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
+    aesEncodeToString: (str, key, transformation, iv) => host.aesEncodeBase64(__normCryptoArg(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
+    aesEncodeToBase64String: (str, key, transformation, iv) => host.aesEncodeBase64(__normCryptoArg(str), __normCryptoArg(key), transformation == null ? null : String(transformation), __normCryptoArg(iv)),
+    desEncodeToBase64String: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DES/CBC/PKCS5Padding" : "DES/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DES/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("encryptBase64", _t, __normCryptoArg(key), __normCryptoArg(iv), __normCryptoArg(str)); },
+    desBase64DecodeToString: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DES/CBC/PKCS5Padding" : "DES/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DES/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("decryptBase64Str", _t, __normCryptoArg(key), __normCryptoArg(iv), str == null ? "" : String(str)); },
+    tripleDESEncodeBase64Str: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DESede/CBC/PKCS5Padding" : "DESede/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DESede/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("encryptBase64", _t, __normCryptoArg(key), __normCryptoArg(iv), __normCryptoArg(str)); },
+    tripleDESDecodeBase64Str: (str, key, transformation, iv) => { const _s = transformation == null ? "" : String(transformation).trim(); const _h = _s.split("/")[0].toUpperCase(); const _t = !_s ? ((iv != null && String(iv).length > 0) ? "DESede/CBC/PKCS5Padding" : "DESede/ECB/PKCS5Padding") : ((_h === "ECB" || _h === "CBC") ? ("DESede/" + _s + (_s.indexOf("/") === -1 ? "/PKCS5Padding" : "")) : _s); return host.symmetricCrypto("decryptBase64Str", _t, __normCryptoArg(key), __normCryptoArg(iv), str == null ? "" : String(str)); },
+    createSymmetricCrypto: (transformation, key, iv) => {
+      const _t = transformation == null ? "AES/ECB/PKCS5Padding" : String(transformation);
+      const _k = __normCryptoArg(key);
+      const _iv = __normCryptoArg(iv);
+      host.symmetricCrypto("validate", _t, _k, _iv, null);
+      return {
+        decryptStr: (data) => host.symmetricCrypto("decryptStr", _t, _k, _iv, __normCryptoArg(data)),
+        decrypt: (data) => host.symmetricCrypto("decrypt", _t, _k, _iv, __normCryptoArg(data)),
+        decryptBase64Str: (data) => host.symmetricCrypto("decryptBase64Str", _t, _k, _iv, data == null ? "" : String(data)),
+        decryptHexStr: (data) => host.symmetricCrypto("decryptHexStr", _t, _k, _iv, data == null ? "" : String(data)),
+        decryptBase64: (data) => host.symmetricCrypto("decryptBase64", _t, _k, _iv, data == null ? "" : String(data)),
+        decryptHex: (data) => host.symmetricCrypto("decryptHex", _t, _k, _iv, data == null ? "" : String(data)),
+        encryptBase64: (str) => host.symmetricCrypto("encryptBase64", _t, _k, _iv, __normCryptoArg(str)),
+        encryptHex: (str) => host.symmetricCrypto("encryptHex", _t, _k, _iv, __normCryptoArg(str)),
+        encrypt: (str) => host.symmetricCrypto("encrypt", _t, _k, _iv, __normCryptoArg(str)),
+      };
+    },
+    hexDecodeToString: (s) => host.javaHexDecodeToString(s == null ? "" : String(s)),
+    encodeURI: (s, enc) => host.javaEncodeURI(s == null ? "" : String(s), enc == null ? null : String(enc)),
+    decodeURI: (s) => host.javaDecodeURI(s == null ? "" : String(s)),
+    timeFormat: (ts) => host.javaTimeFormat((ts instanceof Date) ? ts.getTime() : (ts || 0)),
+    timeFormatUTC: function(ts, fmtOrOff, off) {
+      const _ts = (ts instanceof Date) ? ts.getTime() : (ts || 0);
+      if (off === undefined) {
+        return host.javaTimeFormatUTC(_ts, fmtOrOff == null ? 0 : fmtOrOff);
+      }
+      return host.javaTimeFormatUTC(_ts, fmtOrOff == null ? "yyyy-MM-dd HH:mm:ss" : String(fmtOrOff), off == null ? 0 : off);
+    },
+    toNumChapter: (s) => host.javaToNumChapter(s == null ? "" : String(s)),
+    t2s: (s) => host.t2s(s == null ? "" : String(s)),
+    s2t: (s) => host.s2t(s == null ? "" : String(s)),
+    getWebViewUA: () => cfg.webViewUA,
+    log: (msg) => { host.log(msg == null ? "" : String(msg)); },
+    toast: (msg) => { host.javaToast(msg == null ? "" : String(msg)); },
+    longToast: (msg) => { host.javaToast(msg == null ? "" : String(msg)); },
+    getCookie: (u, k) => k ? host.cookieGetKey(String(u), String(k)) : host.cookieGetCookie(String(u))
+  };
+  if (globalThis.__legadoRhinoInstalled && globalThis.Packages && globalThis.Packages.java) {
+    j.lang = globalThis.Packages.java.lang;
+    j.util = globalThis.Packages.java.util;
+  }
+  return j;
+}
+function __pureReadMakeCookie() {
+  return {
+    getCookie: (u) => host.cookieGetCookie(String(u)),
+    getKey: (u, k) => host.cookieGetKey(String(u), String(k)),
+    setCookie: (u, v) => { host.cookieSetCookie(String(u), String(v)); },
+    removeCookie: (u) => { host.cookieRemoveCookie(String(u)); }
+  };
+}
+function __pureReadMakeBook(cfg) {
+  return {
+    get name() { return host.bookGetName(); },
+    set name(v) { host.bookSetName(v == null ? "" : String(v)); },
+    get bookUrl() { return host.bookGetBookUrl(); },
+    set bookUrl(v) { host.bookSetBookUrl(v == null ? "" : String(v)); },
+    get tocUrl() { return host.bookGetTocUrl(); },
+    set tocUrl(v) { host.bookSetTocUrl(v == null ? "" : String(v)); },
+    get author() { return host.bookGetAuthor(); },
+    set author(v) { host.bookSetAuthor(v == null ? "" : String(v)); },
+    get kind() { return host.bookGetKind(); },
+    set kind(v) { host.bookSetKind(v == null ? "" : String(v)); },
+    get intro() { return host.bookGetIntro(); },
+    set intro(v) { host.bookSetIntro(v == null ? "" : String(v)); },
+    get coverUrl() { return host.bookGetCoverUrl(); },
+    set coverUrl(v) { host.bookSetCoverUrl(v == null ? "" : String(v)); },
+    get customIntro() { return host.bookGetCustomIntro(); },
+    set customIntro(v) { host.bookSetCustomIntro(v == null ? "" : String(v)); },
+    get lastChapterName() { return host.bookGetLastChapterName(); },
+    set lastChapterName(v) { host.bookSetLastChapterName(v == null ? "" : String(v)); },
+    get canUpdate() { return host.bookGetCanUpdate(); },
+    set canUpdate(v) { host.bookSetCanUpdate(Boolean(v)); },
+    getCanUpdate: () => host.bookGetCanUpdate(),
+    setCanUpdate: (v) => { host.bookSetCanUpdate(Boolean(v)); },
+    origin: cfg.rawSourceKey,
+    type: cfg.bookSourceType,
+    durChapterTitle: cfg.chapterTitle,
+    durChapterIndex: cfg.chapterIndex,
+    durChapterUrl: cfg.chapterUrl,
+    totalChapterNum: cfg.totalChapterNum,
+    get variable() { return host.bookGetVariableStr(); },
+    set variable(v) { host.bookSetVariableStr(v == null ? "" : String(v)); },
+    getVariable: (k) => host.bookGetVar(k == null ? "" : String(k)),
+    putVariable: (k, v) => host.bookPutVar(k == null ? "" : String(k), v == null ? "" : String(v)),
+    getCustomVariable: () => host.bookGetCustomVariable(),
+    putCustomVariable: (v) => host.bookPutCustomVariable(v == null ? "" : String(v)),
+    setReverseToc: (v) => { host.bookSetReverseToc(Boolean(v)); },
+    setUseReplaceRule: (v) => { host.bookSetUseReplaceRule(Boolean(v)); }
+  };
+}
+function __pureReadMakeCache() {
+  return {
+    get: (k) => host.cacheGet(k == null ? "" : String(k)),
+    put: (k, v, saveSeconds) => { host.cachePut(k == null ? "" : String(k), v == null ? "" : String(v), saveSeconds == null ? null : Number(saveSeconds)); },
+    delete: (k) => { host.cacheDelete(k == null ? "" : String(k)); },
+    getFromMemory: (k) => host.cacheGet(k == null ? "" : String(k)),
+    putMemory: (k, v) => { host.cachePut(k == null ? "" : String(k), v == null ? "" : String(v), null); },
+    deleteMemory: (k) => { host.cacheDelete(k == null ? "" : String(k)); },
+    getFile: (k) => host.cacheGetFile(k == null ? "" : String(k)),
+    putFile: (k, v, saveSeconds) => { host.cachePutFile(k == null ? "" : String(k), v == null ? "" : String(v), saveSeconds == null ? null : Number(saveSeconds)); },
+    deleteFile: (k) => { host.cacheDeleteFile(k == null ? "" : String(k)); }
+  };
+}
+function __pureReadMakeSource(cfg) {
+  const s = {
+    key: cfg.rawSourceKey,
+    bookSourceUrl: cfg.rawSourceKey,
+    bookSourceName: cfg.bookSourceName,
+    bookSourceType: cfg.bookSourceType,
+    bookSourceComment: cfg.bookSourceComment,
+    variableComment: cfg.variableComment,
+    header: cfg.rawHeader,
+    loginUrl: cfg.loginUrl,
+    getKey: () => cfg.rawSourceKey,
+    getVariable: () => host.sourceGetVariable(),
+    setVariable: (v) => { host.sourceSetVariable(v == null ? "" : String(v)); },
+    put: (k, v) => host.javaPut(String(k), v == null ? "" : String(v)),
+    get: (k) => host.javaGetVar(String(k)),
+    getHeaderMap: () => {
+      const h = cfg.headers || {};
+      const out = {};
+      const ks = Object.keys(h);
+      for (let i = 0; i < ks.length; i++) out[ks[i]] = h[ks[i]];
+      return out;
+    },
+    getLoginInfo: () => "",
+    getLoginInfoMap: () => ({}),
+    getLoginHeader: () => host.sourceGetLoginHeader(),
+    putLoginHeader: (v) => host.sourcePutLoginHeader(v == null ? "" : (typeof v === "string" ? v : JSON.stringify(v))),
+    getLoginHeaderMap: () => { try { const h = host.sourceGetLoginHeader(); return h ? JSON.parse(h) : {}; } catch(_) { return {}; } }
+  };
+  s.getSource = () => s;
+  return s;
+}
+var __pureReadBaselineKeys = Object.create(null);
+function __pureReadCaptureBaseline(transientKeys) {
+  const skip = Object.create(null);
+  if (Array.isArray(transientKeys)) {
+    for (let i = 0; i < transientKeys.length; i++) {
+      skip[transientKeys[i]] = true;
+    }
+  }
+  const names = Object.getOwnPropertyNames(globalThis);
+  for (let i = 0; i < names.length; i++) {
+    const k = names[i];
+    if (!skip[k]) {
+      __pureReadBaselineKeys[k] = true;
+    }
+  }
+}
+function __pureReadPrepareEval(cfg) {
+  if (cfg.clearCryptoJs) {
+    if (Object.prototype.hasOwnProperty.call(globalThis, "CryptoJS")) {
+      globalThis.CryptoJS = undefined;
+    }
+    delete globalThis.__legadoCryptoJsInstalled;
+    delete __pureReadBaselineKeys.CryptoJS;
+    delete __pureReadBaselineKeys.__legadoCryptoJsInstalled;
+  }
+  const keep = Object.create(null);
+  keep.java = true;
+  keep.cookie = true;
+  keep.book = true;
+  keep.cache = true;
+  keep.source = true;
+  if (cfg.clearCryptoJs) {
+    keep.CryptoJS = true;
+  }
+  if (Array.isArray(cfg.keepKeys)) {
+    for (let i = 0; i < cfg.keepKeys.length; i++) {
+      keep[cfg.keepKeys[i]] = true;
+    }
+  }
+  const allNames = Object.getOwnPropertyNames(globalThis);
+  for (let i = 0; i < allNames.length; i++) {
+    const k = allNames[i];
+    if (k === "__pureReadBaselineKeys" || __pureReadBaselineKeys[k] || keep[k]) {
+      continue;
+    }
+    if (!Reflect.deleteProperty(globalThis, k)) {
+      globalThis[k] = undefined;
+    }
+  }
+  if (Array.isArray(globalThis.__legadoResultBlocks)) {
+    globalThis.result = __blocksToElements(globalThis.__legadoResultBlocks);
+  }
+  if (typeof globalThis.chapter === "object" && globalThis.chapter !== null) {
+    globalThis.chapter.putVariable = function(k, v) {
+      return host.chapterPutVar(k == null ? "" : String(k), v == null ? "" : String(v));
+    };
+    globalThis.chapter.getVariable = function(k) {
+      return host.chapterGetVar(k == null ? "" : String(k));
+    };
+  }
+  globalThis.java = __pureReadMakeJava(cfg);
+  globalThis.cookie = __pureReadMakeCookie();
+  globalThis.book = __pureReadMakeBook(cfg);
+  globalThis.cache = __pureReadMakeCache();
+  globalThis.source = __pureReadMakeSource(cfg);
+}
+''';
+
+  QjsSandboxRuntime _obtainRuntime() {
+    final existing = runtime;
+    if (existing != null) return existing;
+
+    final syncHost = <String, HostSyncCallback>{};
+    for (final name in _jsoupHostFunctionNames) {
+      syncHost[name] = (args) {
+        final handler = _activeCtx?.jsoupHandlers[name];
+        if (handler == null) {
+          throw StateError('No active JSoup bridge for $name');
+        }
+        return handler(args);
+      };
+    }
+
+    syncHost.addAll(<String, HostSyncCallback>{
+      'javaPut': (args) {
+        final ctx = _activeCtx!;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        ctx.session.javaVars[k] = v;
+        return v;
+      },
+      'javaGetVar': (args) {
+        final ctx = _activeCtx!;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        return ctx.session.getVarWithFallback(k);
+      },
+      'chapterPutVar': (args) {
+        final ctx = _activeCtx!;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        ctx.session.chapterVars[k] = v;
+        return v;
+      },
+      'chapterGetVar': (args) {
+        final ctx = _activeCtx!;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        return ctx.session.chapterVars[k] ?? '';
+      },
+      'javaDeviceId': (_) => _deviceId,
+      'javaInitUrl': (args) {
+        final ctx = _activeCtx!;
+        if (args.isNotEmpty && args[0] != null) {
+          final nextUrl = args[0].toString().trim();
+          if (nextUrl.isNotEmpty) {
+            final resolved = SourceHttpClient.resolveUrl(
+              nextUrl,
+              ctx.activeBaseUrl,
+            );
+            ctx.activeBaseUrl =
+                SourceHttpClient.tryNormalizeHttpUri(resolved)?.toString() ??
+                resolved;
+          }
+        }
+        return ctx.activeBaseUrl;
+      },
+      'javaReGetBook': (_) {
+        _activeCtx!.session.logs.add('[compat] java.reGetBook()');
+        return null;
+      },
+      'javaRefreshBookUrl': (_) {
+        _activeCtx!.session.logs.add('[compat] java.refreshBookUrl()');
+        return null;
+      },
+      'javaStartBrowser': (args) {
+        final u = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final t = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        _activeCtx!.session.logs.add('[browser] ${t.isEmpty ? u : "$t: $u"}');
+        return null;
+      },
+      'javaToast': (args) {
+        final msg = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.logs.add('[toast] $msg');
+        return null;
+      },
+      'javaSetContent': (args) {
+        final ctx = _activeCtx!;
+        ctx.currentContent = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        if (args.length > 1 && args[1] != null) {
+          final nextBase = args[1].toString().trim();
+          if (nextBase.isNotEmpty) {
+            ctx.activeBaseUrl =
+                SourceHttpClient.tryNormalizeHttpUri(nextBase)?.toString() ??
+                nextBase;
+          }
+        }
+        return null;
+      },
+      'javaGetString': (args) {
+        final ctx = _activeCtx!;
+        final rule = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final targetArg = args.length > 1 ? args[1] : null;
+        if (targetArg is List) {
+          for (final item in targetArg) {
+            final itemStr = LegadoRuleEvaluator._coerceJsTargetToString(item);
+            final val = LegadoSelectorEngine.selectOne(
+              itemStr,
+              LegadoRuleEvaluator._normalizeRuleForInput(itemStr, rule),
+              preserveRawHtml: true,
+            );
+            if (val.isNotEmpty) return val;
+          }
+          return '';
+        }
+        final target = targetArg != null
+            ? LegadoRuleEvaluator._coerceJsTargetToString(targetArg)
+            : ctx.currentContent;
+        return LegadoSelectorEngine.selectOne(
+          target,
+          LegadoRuleEvaluator._normalizeRuleForInput(target, rule),
+          preserveRawHtml: true,
+        );
+      },
+      'javaGetStringList': (args) {
+        final ctx = _activeCtx!;
+        final rule = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final targetArg = args.length > 1 ? args[1] : null;
+        if (targetArg is List) {
+          final out = <String>[];
+          for (final item in targetArg) {
+            final itemStr = LegadoRuleEvaluator._coerceJsTargetToString(item);
+            out.addAll(
+              LegadoSelectorEngine.selectValues(
+                itemStr,
+                LegadoRuleEvaluator._normalizeRuleForInput(itemStr, rule),
+                preserveRawHtml: true,
+              ),
+            );
+          }
+          return out;
+        }
+        final target = targetArg != null
+            ? LegadoRuleEvaluator._coerceJsTargetToString(targetArg)
+            : ctx.currentContent;
+        return LegadoSelectorEngine.selectValues(
+          target,
+          LegadoRuleEvaluator._normalizeRuleForInput(target, rule),
+          preserveRawHtml: true,
+        );
+      },
+      'javaGetElements': (args) {
+        final ctx = _activeCtx!;
+        final rule = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final targetArg = args.length > 1 ? args[1] : null;
+        if (targetArg is List) {
+          final out = <String>[];
+          for (final item in targetArg) {
+            final itemStr = LegadoRuleEvaluator._coerceJsTargetToString(item);
+            out.addAll(
+              LegadoSelectorEngine.selectElements(
+                itemStr,
+                LegadoRuleEvaluator._normalizeRuleForInput(itemStr, rule),
+              ),
+            );
+          }
+          return out;
+        }
+        final target = targetArg != null
+            ? LegadoRuleEvaluator._coerceJsTargetToString(targetArg)
+            : ctx.currentContent;
+        return LegadoSelectorEngine.selectElements(
+          target,
+          LegadoRuleEvaluator._normalizeRuleForInput(target, rule),
+        );
+      },
+      'javaGetElement': (args) {
+        final ctx = _activeCtx!;
+        final rule = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final targetArg = args.length > 1 ? args[1] : null;
+        final target = targetArg != null
+            ? LegadoRuleEvaluator._coerceJsTargetToString(targetArg)
+            : ctx.currentContent;
+        final list = LegadoSelectorEngine.selectElements(
+          target,
+          LegadoRuleEvaluator._normalizeRuleForInput(target, rule),
+        );
+        return list.isEmpty ? const <String>[] : <String>[list.first];
+      },
+      'javaDigestBytes': (args) {
+        final dataArg = args.isNotEmpty ? args[0] : null;
+        final alg = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        return JsCryptoHelpers.digestBytes(
+          JsCryptoHelpers.coerceBytes(dataArg, name: 'data'),
+          alg,
+        );
+      },
+      'javaHmacBytes': (args) {
+        final dataArg = args.isNotEmpty ? args[0] : null;
+        final keyArg = args.length > 1 ? args[1] : null;
+        final alg = args.length > 2 ? (args[2]?.toString() ?? '') : '';
+        return JsCryptoHelpers.hmacBytes(
+          JsCryptoHelpers.coerceBytes(dataArg, name: 'data'),
+          JsCryptoHelpers.coerceBytes(keyArg, name: 'key'),
+          alg,
+        );
+      },
+      'javaRandomUUID': (_) => LegadoRuleEvaluator._generateUuidV4(),
+      'javaToURL': (args) {
+        final ctx = _activeCtx!;
+        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final rawBase = args.length > 1 ? args[1]?.toString() : null;
+        final resolved = SourceHttpClient.resolveUrl(
+          rawUrl,
+          (rawBase != null && rawBase.trim().isNotEmpty)
+              ? rawBase
+              : ctx.activeBaseUrl,
+        );
+        final uri = Uri.tryParse(resolved);
+        if (uri == null) {
+          return <String, Object?>{
+            'host': '',
+            'protocol': '',
+            'path': '',
+            'file': '',
+            'query': '',
+            'port': -1,
+            'authority': '',
+            'href': resolved,
+          };
+        }
+        return <String, Object?>{
+          'host': uri.host,
+          'protocol': uri.scheme,
+          'path': uri.path,
+          'file': uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path,
+          'query': uri.query,
+          'port': uri.hasPort ? uri.port : -1,
+          'authority': uri.authority,
+          'href': uri.toString(),
+        };
+      },
+      'javaHtmlFormat': (args) {
+        final rawHtml = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        return LegadoRuleEvaluator.formatHtmlText(rawHtml);
+      },
+      'javaHexDecodeToString': (args) {
+        final hex = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        return LegadoRuleEvaluator._hexDecodeToUtf8(hex);
+      },
+      'javaEncodeURI': (args) {
+        final str = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final enc = args.length > 1 ? args[1]?.toString() : null;
+        return SourceHttpClient.encodeQueryComponentForCharset(
+          str,
+          charset: enc,
+        );
+      },
+      'javaDecodeURI': (args) {
+        final str = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        try {
+          return Uri.decodeComponent(str);
+        } catch (_) {
+          return str;
+        }
+      },
+      'javaTimeFormat': (args) {
+        final ms = LegadoRuleEvaluator._coerceTimestampMs(
+          args.isNotEmpty ? args[0] : null,
+        );
+        return LegadoRuleEvaluator._formatTimestamp(ms, utc: false);
+      },
+      'javaTimeFormatUTC': LegadoRuleEvaluator._formatTimeUTCFromArgs,
+      'javaToNumChapter': (args) {
+        final s = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        return LegadoRuleEvaluator.toNumChapter(s);
+      },
+      'cookieGetCookie': (args) {
+        final ctx = _activeCtx!;
+        final u = args.isNotEmpty
+            ? (args[0]?.toString() ?? '')
+            : ctx.rawSourceKey;
+        return ctx.session.getCookieSync(u);
+      },
+      'cookieGetKey': (args) {
+        final ctx = _activeCtx!;
+        final u = args.isNotEmpty
+            ? (args[0]?.toString() ?? '')
+            : ctx.rawSourceKey;
+        final k = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        return ctx.session.getCookieKeySync(u, k);
+      },
+      'cookieSetCookie': (args) {
+        final ctx = _activeCtx!;
+        final u = args.isNotEmpty
+            ? (args[0]?.toString() ?? '')
+            : ctx.rawSourceKey;
+        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        ctx.session.setCookieSync(u, v);
+        return null;
+      },
+      'cookieRemoveCookie': (args) {
+        final ctx = _activeCtx!;
+        final u = args.isNotEmpty
+            ? (args[0]?.toString() ?? '')
+            : ctx.rawSourceKey;
+        ctx.session.removeCookieSync(u);
+        return null;
+      },
+      'sourceGetVariable': (_) => _activeCtx!.session.sourceVariable,
+      'sourceSetVariable': (args) {
+        _activeCtx!.session.sourceVariable = args.isNotEmpty
+            ? (args[0]?.toString() ?? '')
+            : '';
+        return null;
+      },
+      'sourceGetLoginHeader': (_) => _activeCtx!.session.loginHeader,
+      'sourcePutLoginHeader': (args) {
+        final val = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.loginHeader = val;
+        return val;
+      },
+      'bookGetName': (_) => _activeCtx!.session.bookName,
+      'bookSetName': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.bookName = v;
+        return v;
+      },
+      'bookGetBookUrl': (_) => _activeCtx!.session.bookUrl,
+      'bookSetBookUrl': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.bookUrl = v;
+        return v;
+      },
+      'bookGetTocUrl': (_) => _activeCtx!.session.tocUrl,
+      'bookSetTocUrl': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.tocUrl = v;
+        return v;
+      },
+      'bookGetAuthor': (_) => _activeCtx!.session.bookAuthor,
+      'bookSetAuthor': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.bookAuthor = v;
+        return v;
+      },
+      'bookGetKind': (_) => _activeCtx!.session.bookKind,
+      'bookSetKind': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.bookKind = v;
+        return v;
+      },
+      'bookGetIntro': (_) => _activeCtx!.session.bookIntro,
+      'bookSetIntro': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.bookIntro = v;
+        return v;
+      },
+      'bookGetCoverUrl': (_) => _activeCtx!.session.bookCoverUrl,
+      'bookSetCoverUrl': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.bookCoverUrl = v;
+        return v;
+      },
+      'bookGetCustomIntro': (_) => _activeCtx!.session.bookCustomIntro,
+      'bookSetCustomIntro': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.bookCustomIntro = v;
+        return v;
+      },
+      'bookGetLastChapterName': (_) => _activeCtx!.session.bookLastChapterName,
+      'bookSetLastChapterName': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.bookLastChapterName = v;
+        return v;
+      },
+      'bookGetCanUpdate': (_) => _activeCtx!.session.bookCanUpdate,
+      'bookSetCanUpdate': (args) {
+        final ctx = _activeCtx!;
+        ctx.session.bookCanUpdate = args.isNotEmpty && args[0] == true;
+        return ctx.session.bookCanUpdate;
+      },
+      'bookSetReverseToc': (args) {
+        _activeCtx!.session.reverseToc = args.isNotEmpty && args[0] == true;
+        return null;
+      },
+      'bookSetUseReplaceRule': (args) {
+        _activeCtx!.session.useReplaceRule = args.isEmpty || args[0] != false;
+        return null;
+      },
+      'bookGetVar': (args) {
+        final ctx = _activeCtx!;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        ctx.session.syncBookVarsFromVariable();
+        return ctx.session.bookVars[k] ?? '';
+      },
+      'bookPutVar': (args) {
+        final ctx = _activeCtx!;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        ctx.session.syncBookVarsFromVariable();
+        ctx.session.bookVars[k] = v;
+        if (ctx.session.bookVariable.isEmpty ||
+            ctx.session.bookVariable.trimLeft().startsWith('{')) {
+          ctx.session.bookVariable = jsonEncode(ctx.session.bookVars);
+        }
+        return v;
+      },
+      'bookGetVariableStr': (_) {
+        final session = _activeCtx!.session;
+        if (session.bookVariable.isNotEmpty) return session.bookVariable;
+        if (session.bookVars.isNotEmpty) return jsonEncode(session.bookVars);
+        return '';
+      },
+      'bookSetVariableStr': (args) {
+        final session = _activeCtx!.session;
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.bookVariable = v;
+        if (v.trim().isEmpty) {
+          session.bookVars.clear();
+        } else if (v.trimLeft().startsWith('{')) {
+          try {
+            final decoded = jsonDecode(v);
+            if (decoded is Map) {
+              session.bookVars.clear();
+              for (final e in decoded.entries) {
+                session.bookVars[e.key.toString()] =
+                    e.value?.toString() ?? '';
+              }
+            }
+          } catch (_) {}
+        }
+        return null;
+      },
+      'bookGetCustomVariable': (_) {
+        final session = _activeCtx!.session;
+        if (session.bookCustomVariable.isNotEmpty) {
+          return session.bookCustomVariable;
+        }
+        return session.bookVars['custom'] ?? '';
+      },
+      'bookPutCustomVariable': (args) {
+        final v = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.bookCustomVariable = v;
+        return v;
+      },
+      'cacheGet': (args) {
+        final session = _activeCtx!.session;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final entry = session.cacheEntries[k];
+        if (entry == null) return null;
+        if (entry.isExpired(DateTime.now().millisecondsSinceEpoch)) {
+          session.cacheEntries.remove(k);
+          return null;
+        }
+        return entry.value;
+      },
+      'cachePut': (args) {
+        final session = _activeCtx!.session;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        final saveSeconds = args.length > 2
+            ? LegadoRuleEvaluator._tryParseInt(args[2])
+            : null;
+        final expiresAtMs = (saveSeconds != null && saveSeconds > 0)
+            ? DateTime.now().millisecondsSinceEpoch + saveSeconds * 1000
+            : null;
+        session.cacheEntries[k] = LegadoCacheEntry(v, expiresAtMs);
+        return null;
+      },
+      'cacheDelete': (args) {
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        _activeCtx!.session.cacheEntries.remove(k);
+        return null;
+      },
+      'cacheGetFile': (args) {
+        final session = _activeCtx!.session;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final expEntry = session.cacheEntries['__file__:$k'];
+        if (expEntry != null &&
+            expEntry.isExpired(DateTime.now().millisecondsSinceEpoch)) {
+          session.cacheEntries.remove('__file__:$k');
+          session.cachedFiles.remove(k);
+          return null;
+        }
+        return session.cachedFiles[k];
+      },
+      'cachePutFile': (args) {
+        final session = _activeCtx!.session;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
+        final saveSeconds = args.length > 2
+            ? LegadoRuleEvaluator._tryParseInt(args[2])
+            : null;
+        session.cachedFiles[k] = v;
+        if (saveSeconds != null && saveSeconds > 0) {
+          session.cacheEntries['__file__:$k'] = LegadoCacheEntry(
+            v,
+            DateTime.now().millisecondsSinceEpoch + saveSeconds * 1000,
+          );
+        } else {
+          session.cacheEntries.remove('__file__:$k');
+        }
+        return null;
+      },
+      'cacheDeleteFile': (args) {
+        final session = _activeCtx!.session;
+        final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        session.cachedFiles.remove(k);
+        session.cacheEntries.remove('__file__:$k');
+        return null;
+      },
+    });
+
+    final bookSource = evaluator.source;
+    final asyncHost = <String, HostAsyncCallback>{
+      '__safeSleep': (args) async {
+        final ctx = _activeCtx!;
+        final rawMs =
+            LegadoRuleEvaluator._tryParseInt(args.isNotEmpty ? args[0] : 0) ??
+            0;
+        final clampedMs = rawMs.clamp(0, 2000);
+        if (clampedMs > 0) {
+          await LegadoRuleEvaluator._cancellableSleep(
+            Duration(milliseconds: clampedMs),
+            cancelToken: ctx.cancelToken,
+          );
+        } else {
+          ctx.cancelToken?.throwIfCancelled();
+        }
+        return null;
+      },
+      '__legadoHttpRequest': (args) async {
+        final ctx = _activeCtx!;
+        final client = evaluator.httpClient;
+        if (client == null) {
+          return <String, Object?>{
+            'body': '',
+            'bodyBytes': const <int>[],
+            'status': 0,
+            'statusCode': 0,
+            'url': '',
+            'headers': const <String, String>{},
+            'cookies': const <String, String>{},
+          };
+        }
+        final spec = args.isNotEmpty && args[0] is Map
+            ? args[0] as Map
+            : const <Object?, Object?>{};
+        final rawUrl = spec['url']?.toString() ?? '';
+        final method = (spec['method']?.toString() ?? 'GET').toUpperCase();
+        final body = spec['body']?.toString();
+        final timeoutMs = LegadoRuleEvaluator._tryParseInt(spec['timeoutMs']);
+        final ignoreHttpErrors = spec['ignoreHttpErrors'] == true;
+        final followRedirects = spec['followRedirects'] != false;
+        final rawHeaders = spec['headers'];
+        final hdrs = <String, String>{...?bookSource?.headers};
+        if (rawHeaders is Map) {
+          for (final e in rawHeaders.entries) {
+            hdrs[e.key.toString()] = e.value.toString();
+          }
+        }
+        final resolved = SourceHttpClient.resolveUrl(
+          rawUrl,
+          ctx.activeBaseUrl,
+        );
+        final resp = await client.request(
+          resolved,
+          method: method,
+          data: body,
+          headers: hdrs,
+          charsetOverride: bookSource?.charset,
+          rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          timeout: timeoutMs != null && timeoutMs > 0
+              ? Duration(milliseconds: timeoutMs.clamp(1000, 15000))
+              : null,
+          followRedirects: followRedirects,
+          ignoreHttpErrors: ignoreHttpErrors,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
+          cancelToken: ctx.cancelToken,
+        );
+        return LegadoRuleEvaluator._buildJsHttpResponseMap(resp, requestedUrl: resolved);
+      },
+      'legadoHttpHead': (args) async {
+        final ctx = _activeCtx!;
+        final client = evaluator.httpClient;
+        if (client == null) {
+          return <String, Object?>{
+            'body': '',
+            'bodyBytes': const <int>[],
+            'status': 0,
+            'statusCode': 0,
+            'url': '',
+            'headers': <String, String>{},
+            'cookies': <String, String>{},
+          };
+        }
+        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final rawHeaders = args.length > 1 ? args[1] : null;
+        final hdrs = <String, String>{...?bookSource?.headers};
+        if (rawHeaders is Map) {
+          for (final e in rawHeaders.entries) {
+            hdrs[e.key.toString()] = e.value.toString();
+          }
+        }
+        final resolved = SourceHttpClient.resolveUrl(
+          rawUrl,
+          ctx.activeBaseUrl,
+        );
+        final resp = await client.request(
+          resolved,
+          method: 'HEAD',
+          headers: hdrs,
+          charsetOverride: bookSource?.charset,
+          rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          ignoreHttpErrors: true,
+          cancelToken: ctx.cancelToken,
+        );
+        return LegadoRuleEvaluator._buildJsHttpResponseMap(resp, requestedUrl: resolved);
+      },
+      'legadoHttpGetStrResponse': (args) async {
+        final ctx = _activeCtx!;
+        final client = evaluator.httpClient;
+        if (client == null) {
+          return <String, Object?>{
+            'body': '',
+            'bodyBytes': const <int>[],
+            'status': 0,
+            'statusCode': 0,
+            'url': '',
+            'headers': <String, String>{},
+            'cookies': <String, String>{},
+          };
+        }
+        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final rawHeaders = args.length > 1 ? args[1] : null;
+        final hdrs = <String, String>{...?bookSource?.headers};
+        if (rawHeaders is Map) {
+          for (final e in rawHeaders.entries) {
+            hdrs[e.key.toString()] = e.value.toString();
+          }
+        }
+        final resolved = rawUrl.trim().isEmpty
+            ? ctx.activeBaseUrl
+            : SourceHttpClient.resolveUrl(rawUrl, ctx.activeBaseUrl);
+        final resp = await client.request(
+          resolved,
+          method: 'GET',
+          headers: hdrs,
+          charsetOverride: bookSource?.charset,
+          rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
+          cancelToken: ctx.cancelToken,
+        );
+        return LegadoRuleEvaluator._buildJsHttpResponseMap(resp, requestedUrl: resolved);
+      },
+      'legadoAjax': (args) async {
+        final ctx = _activeCtx!;
+        final client = evaluator.httpClient;
+        if (client == null) return '';
+        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final req = LegadoRuleEvaluator.parseUrlSpec(
+          rawUrl,
+          baseUrl: ctx.activeBaseUrl,
+          defaultHeaders: bookSource?.headers ?? const <String, String>{},
+          defaultCharset: bookSource?.charset,
+        );
+        if (req.webView) {
+          throw UnsupportedLegadoRuleFailure(
+            message: 'Legado java.ajax target requires webView: true',
+            feature: 'webView',
+            sourceId: evaluator.sourceId,
+          );
+        }
+        final resp = await client.request(
+          req.url,
+          method: req.method,
+          data: req.body,
+          headers: req.headers,
+          charsetOverride: req.charset,
+          rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
+          cancelToken: ctx.cancelToken,
+        );
+        return resp.body;
+      },
+      'legadoAjaxAll': (args) async {
+        final ctx = _activeCtx!;
+        final client = evaluator.httpClient;
+        final rawList = args.isNotEmpty && args[0] is List
+            ? args[0] as List
+            : const <Object?>[];
+        if (rawList.isEmpty) return const <Map<String, Object?>>[];
+        if (rawList.length > LegadoRuleEvaluator.maxAjaxAllBatchSize) {
+          throw UnsupportedLegadoRuleFailure(
+            message:
+                'Legado java.ajaxAll batch size ${rawList.length} exceeds the '
+                'limit of ${LegadoRuleEvaluator.maxAjaxAllBatchSize}',
+            feature: 'ajaxAll',
+            sourceId: evaluator.sourceId,
+          );
+        }
+        if (client == null) {
+          return List<Map<String, Object?>>.generate(
+            rawList.length,
+            (_) => <String, Object?>{
+              'body': '',
+              'status': 0,
+              'url': '',
+              'headers': <String, String>{},
+            },
+          );
+        }
+        final results = List<Map<String, Object?>?>.filled(
+          rawList.length,
+          null,
+        );
+        var nextIdx = 0;
+        const maxConcurrency = 4;
+        final workerCount = rawList.length < maxConcurrency
+            ? rawList.length
+            : maxConcurrency;
+
+        Future<void> runWorker() async {
+          while (true) {
+            ctx.cancelToken?.throwIfCancelled();
+            final idx = nextIdx++;
+            if (idx >= rawList.length) return;
+            final rawUrl = rawList[idx]?.toString() ?? '';
+            final req = LegadoRuleEvaluator.parseUrlSpec(
+              rawUrl,
+              baseUrl: ctx.activeBaseUrl,
+              defaultHeaders: bookSource?.headers ?? const <String, String>{},
+              defaultCharset: bookSource?.charset,
+            );
+            if (req.webView) {
+              throw UnsupportedLegadoRuleFailure(
+                message: 'Legado java.ajaxAll target requires webView: true',
+                feature: 'webView',
+                sourceId: evaluator.sourceId,
+              );
+            }
+            final resp = await client.request(
+              req.url,
+              method: req.method,
+              data: req.body,
+              headers: req.headers,
+              charsetOverride: req.charset,
+              rateLimitMs: bookSource?.rateLimitMs ?? 0,
+              useCookieJar: bookSource?.enabledCookieJar ?? true,
+              cancelToken: ctx.cancelToken,
+            );
+            results[idx] = LegadoRuleEvaluator._buildJsHttpResponseMap(
+              resp,
+              requestedUrl: req.url,
+            );
+          }
+        }
+
+        await Future.wait(
+          List<Future<void>>.generate(workerCount, (_) => runWorker()),
+        );
+        return results
+            .whereType<Map<String, Object?>>()
+            .toList(growable: false);
+      },
+      'legadoHttpGet': (args) async {
+        final ctx = _activeCtx!;
+        final client = evaluator.httpClient;
+        if (client == null) {
+          return <String, Object?>{
+            'body': '',
+            'status': 0,
+            'url': '',
+            'headers': <String, String>{},
+          };
+        }
+        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final rawHeaders = args.length > 1 ? args[1] : null;
+        final hdrs = <String, String>{...?bookSource?.headers};
+        if (rawHeaders is Map) {
+          for (final e in rawHeaders.entries) {
+            hdrs[e.key.toString()] = e.value.toString();
+          }
+        }
+        final resolved = SourceHttpClient.resolveUrl(
+          rawUrl,
+          ctx.activeBaseUrl,
+        );
+        final resp = await client.request(
+          resolved,
+          method: 'GET',
+          headers: hdrs,
+          charsetOverride: bookSource?.charset,
+          rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
+          cancelToken: ctx.cancelToken,
+        );
+        return LegadoRuleEvaluator._buildJsHttpResponseMap(resp, requestedUrl: resolved);
+      },
+      'legadoHttpPost': (args) async {
+        final ctx = _activeCtx!;
+        final client = evaluator.httpClient;
+        if (client == null) {
+          return <String, Object?>{
+            'body': '',
+            'status': 0,
+            'url': '',
+            'headers': <String, String>{},
+          };
+        }
+        final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
+        final body = args.length > 1 ? args[1]?.toString() : null;
+        final rawHeaders = args.length > 2 ? args[2] : null;
+        final hdrs = <String, String>{...?bookSource?.headers};
+        if (rawHeaders is Map) {
+          for (final e in rawHeaders.entries) {
+            hdrs[e.key.toString()] = e.value.toString();
+          }
+        }
+        final resolved = SourceHttpClient.resolveUrl(
+          rawUrl,
+          ctx.activeBaseUrl,
+        );
+        final resp = await client.request(
+          resolved,
+          method: 'POST',
+          data: body,
+          headers: hdrs,
+          charsetOverride: bookSource?.charset,
+          rateLimitMs: bookSource?.rateLimitMs ?? 0,
+          useCookieJar: bookSource?.enabledCookieJar ?? true,
+          cancelToken: ctx.cancelToken,
+        );
+        return LegadoRuleEvaluator._buildJsHttpResponseMap(resp, requestedUrl: resolved);
+      },
+    };
+
+    final created = QjsSandboxRuntime(
+      sourceId: evaluator.sourceId,
+      memoryLimitBytes: evaluator.memoryLimitBytes,
+      syncHostFunctions: syncHost,
+      asyncHostFunctions: asyncHost,
+    );
+    runtime = created;
+    return created;
+  }
+
+  void _resetPreludeTracking() {
+    _staticInstalledGen = -1;
+    _rhinoInstalledGen = -1;
+    _cryptoJsInstalledGen = -1;
+    _loadedJsLib = null;
+    _loadedJsLibGen = -1;
+  }
+
+  Future<String> runSnippet(
+    String jsCode, {
+    required String result,
+    String? src,
+    List<String>? elementBlocks,
+    required String baseUrl,
+    String? keyword,
+    int? page,
+    required LegadoEvalSession session,
+    List<String>? regexGroups,
+    CancellationToken? cancelToken,
+  }) async {
+    _activeCalls++;
+    while (_evalLock != null) {
+      await _evalLock;
+    }
+    final lockCompleter = Completer<void>();
+    _evalLock = lockCompleter.future;
+
+    final jsoupBridge = LegadoJsoupBridge();
+    final bookSource = evaluator.source;
+    final rawSourceKey = bookSource?.bookSourceUrl ?? baseUrl;
+    final activeBaseUrl =
+        SourceHttpClient.tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl;
+    final resolvedGroups =
+        regexGroups ?? LegadoSelectorEngine.decodeRegexMatch(result);
+    final effectiveResult = (resolvedGroups != null && resolvedGroups.isNotEmpty)
+        ? resolvedGroups[0]
+        : result;
+    final effectiveSrc = src ?? effectiveResult;
+
+    final ctx = _LegadoJsEvalContext(
+      session: session,
+      jsoupHandlers: jsoupBridge.buildSyncHostFunctions(),
+      rawSourceKey: rawSourceKey,
+      activeBaseUrl: activeBaseUrl,
+      currentContent: effectiveResult,
+      cancelToken: cancelToken,
+    );
+    _activeCtx = ctx;
+
+    try {
+      cancelToken?.throwIfCancelled();
+
+      final asyncRewrite = LegadoRuleEvaluator._asyncRewriteCache.getOrPut(
+        (jsCode, _parsedJsLib.sanitizedJsLib),
+        () => LegadoJsAsyncRewriter.rewrite(
+          body: jsCode,
+          jsLib: _parsedJsLib.sanitizedJsLib,
+        ),
+      );
+      final prepared = asyncRewrite.body;
+      final jsLibSource = asyncRewrite.jsLib;
+      final hasInlineCryptoJs =
+          LegadoCryptoJsShim.definesInlineCryptoJs(jsCode) ||
+          LegadoCryptoJsShim.definesInlineCryptoJs(jsLibSource);
+      final needsCryptoJs =
+          !hasInlineCryptoJs &&
+          (_parsedJsLib.requestsCryptoJs ||
+              LegadoRuleEvaluator._cryptoJsWordRegex.hasMatch(jsCode) ||
+              LegadoRuleEvaluator._cryptoJsWordRegex.hasMatch(jsLibSource));
+      final needsRhino =
+          LegadoRhinoCompatPrelude.needsPrelude(jsCode) ||
+          LegadoRhinoCompatPrelude.needsPrelude(jsLibSource);
+
+      final rt = _obtainRuntime();
+      if (_loadedJsLibGen == rt.runtimeGeneration &&
+          _loadedJsLib != null &&
+          _loadedJsLib != jsLibSource) {
+        rt.resetRuntime();
+        _resetPreludeTracking();
+      }
+      if (!rt.isRuntimeActive || _staticInstalledGen != rt.runtimeGeneration) {
+        _resetPreludeTracking();
+      }
+
+      final cfg = <String, Object?>{
+        'ruleUrl': session.ruleUrl.isNotEmpty
+            ? session.ruleUrl
+            : ctx.activeBaseUrl,
+        'key': keyword ?? session.searchKeyword,
+        'webViewUA': SourceHttpClient.defaultUserAgent,
+        'rawSourceKey': rawSourceKey,
+        'bookSourceName': bookSource?.bookSourceName ?? '',
+        'bookSourceType': bookSource?.bookSourceType ?? 0,
+        'bookSourceComment': bookSource?.bookSourceComment ?? '',
+        'variableComment': bookSource?.variableComment ?? '',
+        'rawHeader': bookSource?.rawHeader ?? '',
+        'loginUrl': bookSource?.loginUrl ?? '',
+        'headers': bookSource?.headers ?? const <String, String>{},
+        'chapterTitle': session.chapterTitle,
+        'chapterIndex': session.chapterIndex,
+        'chapterUrl': session.chapterUrl,
+        'totalChapterNum': session.totalChapterNum,
+        'clearCryptoJs': false,
+      };
+
+      final baseBindings = <String, Object?>{
+        'result': effectiveResult,
+        'src': effectiveSrc,
+        'baseUrl': ctx.activeBaseUrl,
+        'key': keyword ?? session.searchKeyword,
+        'page': page ?? 1,
+        'title': session.chapterTitle,
+        'chapter': <String, Object?>{
+          'title': session.chapterTitle,
+          'url': session.chapterUrl,
+          'index': session.chapterIndex,
+        },
+        '__legadoResultBlocks': ?elementBlocks,
+        if (resolvedGroups != null)
+          for (var idx = 0; idx < resolvedGroups.length; idx++)
+            '\$$idx': resolvedGroups[idx],
+      };
+      final transientKeys = <String>[
+        ...baseBindings.keys,
+        '__pureReadCfg',
+        '__pureReadTransientKeys',
+      ];
+      cfg['keepKeys'] = transientKeys;
+
+      final gen = rt.runtimeGeneration;
+      final needStatic = _staticInstalledGen != gen;
+      final needRhino = needsRhino && _rhinoInstalledGen != gen;
+      final needCrypto =
+          needsCryptoJs && !hasInlineCryptoJs && _cryptoJsInstalledGen != gen;
+      final needJsLib =
+          jsLibSource.isNotEmpty &&
+          (_loadedJsLibGen != gen || _loadedJsLib != jsLibSource);
+
+      if (needStatic || needRhino || needCrypto || needJsLib) {
+        final bootBuf = StringBuffer();
+        if (needStatic) {
+          bootBuf.writeln(_staticPreludeScript);
+          bootBuf.writeln('__pureReadCaptureBaseline(__pureReadTransientKeys);');
+        }
+        if (needRhino || needCrypto || needJsLib) {
+          bootBuf.writeln('__pureReadPrepareEval(__pureReadCfg);');
+        }
+        if (needRhino) {
+          bootBuf.writeln(LegadoRhinoCompatPrelude.jsPrelude);
+          bootBuf.writeln('__pureReadCaptureBaseline(__pureReadTransientKeys);');
+        }
+        if (needCrypto) {
+          bootBuf.writeln(LegadoCryptoJsShim.jsPrelude);
+          bootBuf.writeln('__pureReadCaptureBaseline(__pureReadTransientKeys);');
+        }
+        if (needJsLib) {
+          bootBuf.writeln(jsLibSource);
+          bootBuf.writeln('__pureReadCaptureBaseline(__pureReadTransientKeys);');
+        }
+        final bootCfg = Map<String, Object?>.of(cfg)
+          ..['clearCryptoJs'] = needCrypto;
+        final bootBindings = <String, Object?>{
+          ...baseBindings,
+          '__pureReadTransientKeys': transientKeys,
+          '__pureReadCfg': bootCfg,
+        };
+        try {
+          final bootRes = await rt.evaluate(
+            bootBuf.toString(),
+            bindings: bootBindings,
+            timeout: evaluator.jsTimeout,
+            cancelToken: cancelToken,
+          );
+          session.logs.addAll(bootRes.logs);
+          final activeGen = rt.runtimeGeneration;
+          if (needStatic) _staticInstalledGen = activeGen;
+          if (needRhino) _rhinoInstalledGen = activeGen;
+          if (needCrypto) _cryptoJsInstalledGen = activeGen;
+          if (needJsLib) {
+            _loadedJsLib = jsLibSource;
+            _loadedJsLibGen = activeGen;
+          } else if (jsLibSource.isEmpty && _loadedJsLibGen != activeGen) {
+            _loadedJsLib = '';
+            _loadedJsLibGen = activeGen;
+          }
+        } catch (_) {
+          rt.resetRuntime();
+          _resetPreludeTracking();
+          rethrow;
+        }
+      }
+
+      final clearCryptoJs =
+          hasInlineCryptoJs && _cryptoJsInstalledGen == rt.runtimeGeneration;
+      cfg['clearCryptoJs'] = clearCryptoJs;
+      if (clearCryptoJs) {
+        _cryptoJsInstalledGen = -1;
+      }
+
+      final evalBindings = <String, Object?>{
+        ...baseBindings,
+        '__pureReadCfg': cfg,
+      };
+      final driver = asyncRewrite.isAsync
+          ? '__pureReadPrepareEval(__pureReadCfg);\n$prepared'
+          : '__pureReadPrepareEval(__pureReadCfg);\n{\n$prepared\n}';
+
+      final res = await rt.evaluate(
+        driver,
+        bindings: evalBindings,
+        timeout: evaluator.jsTimeout,
+        cancelToken: cancelToken,
+      );
+      if (!rt.isRuntimeActive || _staticInstalledGen != rt.runtimeGeneration) {
+        _resetPreludeTracking();
+      }
+      session.logs.addAll(res.logs);
+      final rawOut = res.value.trim();
+      if (rawOut.startsWith('{"__pureReadOuterHtml":')) {
+        try {
+          final decoded = jsonDecode(rawOut);
+          if (decoded is Map && decoded.containsKey('__pureReadOuterHtml')) {
+            return (decoded['__pureReadOuterHtml']?.toString() ?? '').trim();
+          }
+        } catch (_) {}
+      }
+      return rawOut;
+    } finally {
+      _activeCtx = null;
+      jsoupBridge.dispose();
+      if (identical(_evalLock, lockCompleter.future)) {
+        _evalLock = null;
+      }
+      lockCompleter.complete();
+      _activeCalls--;
+      if (_activeCalls == 0 && _disposed) {
+        await _disposeRuntimeNow();
+      }
+    }
+  }
+
+  Future<void> dispose() async {
+    _disposed = true;
+    if (_activeCalls > 0) {
+      final completer = _disposeCompleter ??= Completer<void>();
+      await completer.future;
+      return;
+    }
+    await _disposeRuntimeNow();
+  }
+
+  Future<void> _disposeRuntimeNow() async {
+    final rt = runtime;
+    runtime = null;
+    _resetPreludeTracking();
+    if (rt != null) {
+      await rt.dispose();
+    }
+    final completer = _disposeCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
+    _disposeCompleter = null;
   }
 }

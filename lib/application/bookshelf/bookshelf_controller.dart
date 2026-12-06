@@ -26,6 +26,7 @@ class BookshelfController extends Notifier<BookshelfState> {
   StreamSubscription<List<Book>>? _booksSub;
   bool _disposed = false;
   bool _initialized = false;
+  int _loadEpoch = 0;
 
   bool get _isAlive => !_disposed && ref.mounted;
 
@@ -33,6 +34,7 @@ class BookshelfController extends Notifier<BookshelfState> {
   BookshelfState build() {
     _disposed = false;
     _initialized = false;
+    _loadEpoch = 0;
     ref.onDispose(() {
       _disposed = true;
       unawaited(_booksSub?.cancel());
@@ -69,8 +71,13 @@ class BookshelfController extends Notifier<BookshelfState> {
           orElse: () => BookshelfSortMode.recentRead,
         );
       }
-    } catch (_) {
-      // Fall back to default bookshelf preferences if settings cannot be read.
+    } catch (error, stackTrace) {
+      developer.log(
+        'Failed to load persisted bookshelf preferences',
+        name: 'bookshelf',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
 
     if (!_isAlive) return;
@@ -99,35 +106,34 @@ class BookshelfController extends Notifier<BookshelfState> {
   Future<void> _applyLoadedBooks(
     List<Book> rawBooks, {
     List<BookGroup>? loadedGroups,
+    int? epoch,
   }) async {
     if (!_isAlive) return;
+    final currentEpoch = epoch ?? ++_loadEpoch;
     final bookRepo = ref.read(bookRepositoryProvider);
 
     var groups = loadedGroups ?? state.groups;
     if (loadedGroups == null) {
       try {
         groups = await bookRepo.listGroups();
-        if (!_isAlive) return;
-      } catch (_) {
-        // Keep existing groups if transient lookup fails.
+        if (!_isAlive || currentEpoch != _loadEpoch) return;
+      } catch (error, stackTrace) {
+        developer.log(
+          'Failed to reload book groups while applying bookshelf books',
+          name: 'bookshelf',
+          error: error,
+          stackTrace: stackTrace,
+        );
       }
     }
     final sortedGroups = _sortGroups(groups);
 
-    final progressMap = <String, ReadingProgress>{};
-    for (final book in rawBooks) {
-      if (!_isAlive) return;
-      try {
-        final progress = await bookRepo.getProgress(book.id);
-        if (!_isAlive) return;
-        if (progress != null) {
-          progressMap[book.id] = progress;
-        }
-      } catch (_) {
-        // Ignore single-book progress lookup failure so shelf stays responsive.
-      }
-    }
-    if (!_isAlive) return;
+    final progressMap = await _loadProgressMap(
+      bookRepo: bookRepo,
+      rawBooks: rawBooks,
+      epoch: currentEpoch,
+    );
+    if (progressMap == null || !_isAlive || currentEpoch != _loadEpoch) return;
 
     final existingBookIds = rawBooks.map((b) => b.id).toSet();
     final validSelectedBookIds = state.selectedBookIds
@@ -150,18 +156,67 @@ class BookshelfController extends Notifier<BookshelfState> {
     );
   }
 
+  Future<Map<String, ReadingProgress>?> _loadProgressMap({
+    required BookRepository bookRepo,
+    required List<Book> rawBooks,
+    required int epoch,
+  }) async {
+    final progressMap = <String, ReadingProgress>{};
+    if (bookRepo case final BookRepositoryExtension ext) {
+      try {
+        final allProgress = await ext.listAllProgress();
+        if (!_isAlive || epoch != _loadEpoch) return null;
+        for (final book in rawBooks) {
+          final progress = allProgress[book.id];
+          if (progress != null) {
+            progressMap[book.id] = progress;
+          }
+        }
+        return progressMap;
+      } catch (error, stackTrace) {
+        developer.log(
+          'Failed to batch load reading progress; falling back to per-book queries',
+          name: 'bookshelf',
+          error: error,
+          stackTrace: stackTrace,
+        );
+        if (!_isAlive || epoch != _loadEpoch) return null;
+      }
+    }
+
+    for (final book in rawBooks) {
+      if (!_isAlive || epoch != _loadEpoch) return null;
+      try {
+        final progress = await bookRepo.getProgress(book.id);
+        if (!_isAlive || epoch != _loadEpoch) return null;
+        if (progress != null) {
+          progressMap[book.id] = progress;
+        }
+      } catch (error, stackTrace) {
+        developer.log(
+          'Failed to load reading progress for book ${book.id}',
+          name: 'bookshelf',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
+    return progressMap;
+  }
+
   /// Reloads books, groups, and reading progress snapshots from the repository.
   Future<void> refresh() async {
     if (!_isAlive) return;
+    final epoch = ++_loadEpoch;
     final bookRepo = ref.read(bookRepositoryProvider);
     try {
       final books = await bookRepo.listBooks();
-      if (!_isAlive) return;
+      if (!_isAlive || epoch != _loadEpoch) return;
       final groups = await bookRepo.listGroups();
-      if (!_isAlive) return;
-      await _applyLoadedBooks(books, loadedGroups: groups);
+      if (!_isAlive || epoch != _loadEpoch) return;
+      await _applyLoadedBooks(books, loadedGroups: groups, epoch: epoch);
     } catch (error) {
-      if (!_isAlive) return;
+      if (!_isAlive || epoch != _loadEpoch) return;
       state = state.copyWith(
         isLoading: false,
         errorMessage: _formatError(error),
@@ -280,13 +335,24 @@ class BookshelfController extends Notifier<BookshelfState> {
       // Ensure repositories without SQLite ON DELETE SET NULL also unassign books.
       final allBooks = await bookRepo.listBooks();
       if (!_isAlive) return;
-      final now = DateTime.now().toUtc();
-      for (final book in allBooks) {
-        if (book.groupId == groupId) {
-          await bookRepo.saveBook(
-            book.copyWith(clearGroupId: true, updatedAt: now),
-          );
+      final toUnassign = <String>[
+        for (final book in allBooks)
+          if (book.groupId == groupId) book.id,
+      ];
+      if (toUnassign.isNotEmpty) {
+        if (bookRepo case final BookRepositoryExtension ext) {
+          await ext.moveBooksToGroup(toUnassign, null);
           if (!_isAlive) return;
+        } else {
+          final now = DateTime.now().toUtc();
+          for (final book in allBooks) {
+            if (book.groupId == groupId) {
+              await bookRepo.saveBook(
+                book.copyWith(clearGroupId: true, updatedAt: now),
+              );
+              if (!_isAlive) return;
+            }
+          }
         }
       }
 
@@ -311,21 +377,26 @@ class BookshelfController extends Notifier<BookshelfState> {
     String? groupId,
   ) async {
     if (!_isAlive) return;
-    final ids = bookIds.toSet();
-    if (ids.isEmpty) return;
+    final idList = bookIds.toSet().toList(growable: false);
+    if (idList.isEmpty) return;
 
     final bookRepo = ref.read(bookRepositoryProvider);
     try {
-      final now = DateTime.now().toUtc();
-      for (final id in ids) {
-        final existing = await bookRepo.getBookById(id);
+      if (bookRepo case final BookRepositoryExtension ext) {
+        await ext.moveBooksToGroup(idList, groupId);
         if (!_isAlive) return;
-        if (existing == null) continue;
-        final updated = groupId == null
-            ? existing.copyWith(clearGroupId: true, updatedAt: now)
-            : existing.copyWith(groupId: groupId, updatedAt: now);
-        await bookRepo.saveBook(updated);
-        if (!_isAlive) return;
+      } else {
+        final now = DateTime.now().toUtc();
+        for (final id in idList) {
+          final existing = await bookRepo.getBookById(id);
+          if (!_isAlive) return;
+          if (existing == null) continue;
+          final updated = groupId == null
+              ? existing.copyWith(clearGroupId: true, updatedAt: now)
+              : existing.copyWith(groupId: groupId, updatedAt: now);
+          await bookRepo.saveBook(updated);
+          if (!_isAlive) return;
+        }
       }
 
       state = state.copyWith(
@@ -421,22 +492,42 @@ class BookshelfController extends Notifier<BookshelfState> {
     if (!_isAlive) return;
     final ids = bookIds.toSet();
     if (ids.isEmpty) return;
+    final idList = ids.toList(growable: false);
 
     final bookRepo = ref.read(bookRepositoryProvider);
     final cacheGateway = ref.read(chapterCacheGatewayProvider);
     final fileGateway = ref.read(bookFileStorageGatewayProvider);
     try {
       final deletedBooks = <Book>[];
-      for (final id in ids) {
-        final book = await bookRepo.getBookById(id);
-        if (!_isAlive) return;
-        if (book != null) deletedBooks.add(book);
+      if (bookRepo case final BookRepositoryExtension ext) {
+        final stateById = <String, Book>{
+          for (final book in state.books) book.id: book,
+        };
+        for (final id in idList) {
+          final book = stateById[id] ?? await bookRepo.getBookById(id);
+          if (!_isAlive) return;
+          if (book != null) deletedBooks.add(book);
+        }
         if (deleteCachedChapters) {
-          await cacheGateway.deleteBookCache(id);
+          for (final id in idList) {
+            await cacheGateway.deleteBookCache(id);
+            if (!_isAlive) return;
+          }
+        }
+        await ext.deleteBooks(idList);
+        if (!_isAlive) return;
+      } else {
+        for (final id in idList) {
+          final book = await bookRepo.getBookById(id);
+          if (!_isAlive) return;
+          if (book != null) deletedBooks.add(book);
+          if (deleteCachedChapters) {
+            await cacheGateway.deleteBookCache(id);
+            if (!_isAlive) return;
+          }
+          await bookRepo.deleteBook(id);
           if (!_isAlive) return;
         }
-        await bookRepo.deleteBook(id);
-        if (!_isAlive) return;
       }
 
       if (deletedBooks.isNotEmpty) {
@@ -664,7 +755,13 @@ class BookshelfController extends Notifier<BookshelfState> {
               tocUrl = detailRes.detail.tocUrl.trim().isNotEmpty
                   ? detailRes.detail.tocUrl.trim()
                   : originUrl;
-            } catch (_) {
+            } catch (error, stackTrace) {
+              developer.log(
+                'Failed to fetch book detail for "${book.title}"; falling back to originUrl',
+                name: 'bookshelf',
+                error: error,
+                stackTrace: stackTrace,
+              );
               tocUrl = originUrl;
             }
           }
@@ -749,7 +846,13 @@ class BookshelfController extends Notifier<BookshelfState> {
 
           updatedBooksCount++;
           totalNewChapters += addedCount;
-        } catch (_) {
+        } catch (error, stackTrace) {
+          developer.log(
+            'Skipping update check for book ${book.id}',
+            name: 'bookshelf',
+            error: error,
+            stackTrace: stackTrace,
+          );
           skippedCount++;
         }
       }
@@ -850,8 +953,13 @@ class BookshelfController extends Notifier<BookshelfState> {
       await themeRepo.saveSetting(
         AppSetting(key: key, value: value, updatedAt: DateTime.now()),
       );
-    } catch (_) {
-      // Ignore persistence failures for non-critical UI preferences.
+    } catch (error, stackTrace) {
+      developer.log(
+        'Failed to persist bookshelf setting "$key"',
+        name: 'bookshelf',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
   }
 
