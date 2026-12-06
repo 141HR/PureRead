@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
@@ -70,6 +72,12 @@ class ExploreController extends Notifier<ExploreState> {
         if (!_isAlive || epoch != _sourcesEpoch) return;
         if (!source.enabled) continue;
         try {
+          final probed = _probeSupportsExplore(source);
+          if (probed == false) continue;
+          if (probed == true) {
+            explorableSources.add(source);
+            continue;
+          }
           final provider = await _resolveExplorableProvider(source);
           if (!_isAlive || epoch != _sourcesEpoch) return;
           if (provider != null) {
@@ -502,6 +510,152 @@ class ExploreController extends Notifier<ExploreState> {
   Future<BookSource?> _resolveSource(String sourceId) async {
     return _findSourceInState(sourceId) ??
         await ref.read(sourceRepositoryProvider).getSourceById(sourceId);
+  }
+
+  static final RegExp _jsExploreFunctionDeclPattern = RegExp(
+    r'\b(?:async\s+)?function\s+(?:exploreCategories|explore)\s*\(',
+  );
+  static final RegExp _jsExploreVarAssignPattern = RegExp(
+    r'\b(?:const|let|var)\s+(?:exploreCategories|explore)\s*=',
+  );
+  static final RegExp _jsExploreExportAssignPattern = RegExp(
+    r'\b(?:exports|module\.exports|globalThis(?:\.plugin)?)\s*\.\s*(?:exploreCategories|explore)\s*=',
+  );
+  static final RegExp _jsExploreObjectMethodPattern = RegExp(
+    r'(?:^|[{,;\s])(?:async\s+)?(?:exploreCategories|explore)\s*\([^)]*\)\s*\{',
+  );
+  static final RegExp _jsExploreObjectPropPattern = RegExp(
+    r'''(?:^|[{,;\s])(?:["']?)(?:exploreCategories|explore)(?:["']?)\s*:\s*(?:async\b|function\b|\(|(?!(?:true|false|null|undefined)\b)[A-Za-z_$][\w$]*(?:\s*=>|\s*[,}\n]))''',
+  );
+
+  /// Lightweight metadata probe determining whether [source] supports explore
+  /// without instantiating a full [BookProvider] (and QuickJS runtime) for
+  /// every configured source. Returns `null` only for ambiguous empty `{}`
+  /// test placeholders so mock provider factories can still decide.
+  static bool? _probeSupportsExplore(BookSource source) {
+    var trimmed = source.rawDefinition.trim();
+    if (trimmed.startsWith('\uFEFF')) {
+      trimmed = trimmed.substring(1).trim();
+    }
+    if (trimmed.isEmpty) return false;
+    if (trimmed == '{}') return null;
+
+    switch (source.engineType) {
+      case SourceEngineType.legado:
+        if (!trimmed.contains('explore') && !trimmed.contains(r'\u')) {
+          return false;
+        }
+        try {
+          final decoded = jsonDecode(trimmed);
+          if (decoded is! Map) return false;
+          if (decoded.isEmpty) return null;
+
+          final rawEnabled = decoded['enabledExplore'];
+          final enabledExplore = rawEnabled is bool
+              ? rawEnabled
+              : rawEnabled?.toString().toLowerCase() != 'false';
+          if (!enabledExplore) return false;
+
+          final rawExploreUrl = decoded['exploreUrl'];
+          return switch (rawExploreUrl) {
+            null => false,
+            List() => rawExploreUrl.isNotEmpty,
+            Map() => rawExploreUrl.isNotEmpty,
+            _ => rawExploreUrl.toString().trim().isNotEmpty,
+          };
+        } on FormatException {
+          return false;
+        }
+
+      case SourceEngineType.jsPlugin:
+        var script = trimmed;
+        if (trimmed.startsWith('{')) {
+          try {
+            final decoded = jsonDecode(trimmed);
+            if (decoded is Map) {
+              if (decoded.isEmpty) return null;
+              final rawEnabled = decoded['enabledExplore'];
+              final enabledExplore = rawEnabled is bool
+                  ? rawEnabled
+                  : rawEnabled?.toString().toLowerCase() != 'false';
+              if (!enabledExplore) return false;
+              final extracted =
+                  decoded['rawDefinition'] ??
+                  decoded['pluginScript'] ??
+                  decoded['script'];
+              if (extracted is String && extracted.trim().isNotEmpty) {
+                script = extracted;
+              }
+            }
+          } on FormatException {
+            // Treat rawDefinition as direct JS script.
+          }
+        }
+        if (!script.contains('explore')) return false;
+        final stripped = _stripJsComments(script);
+        return _jsExploreFunctionDeclPattern.hasMatch(stripped) ||
+            _jsExploreVarAssignPattern.hasMatch(stripped) ||
+            _jsExploreExportAssignPattern.hasMatch(stripped) ||
+            _jsExploreObjectMethodPattern.hasMatch(stripped) ||
+            _jsExploreObjectPropPattern.hasMatch(stripped);
+    }
+  }
+
+  static String _stripJsComments(String script) {
+    final out = StringBuffer();
+    var inSingle = false;
+    var inDouble = false;
+    var inTemplate = false;
+
+    for (var i = 0; i < script.length; i++) {
+      final ch = script[i];
+      if (inSingle || inDouble || inTemplate) {
+        out.write(ch);
+        if (ch == r'\' && i + 1 < script.length) {
+          i++;
+          out.write(script[i]);
+        } else if (inSingle && ch == "'") {
+          inSingle = false;
+        } else if (inDouble && ch == '"') {
+          inDouble = false;
+        } else if (inTemplate && ch == '`') {
+          inTemplate = false;
+        }
+        continue;
+      }
+
+      if (ch == '/' && i + 1 < script.length) {
+        final next = script[i + 1];
+        if (next == '/') {
+          i += 2;
+          while (i < script.length && script[i] != '\n') {
+            i++;
+          }
+          if (i < script.length) out.write('\n');
+          continue;
+        }
+        if (next == '*') {
+          i += 2;
+          while (i + 1 < script.length &&
+              !(script[i] == '*' && script[i + 1] == '/')) {
+            i++;
+          }
+          i++;
+          out.write(' ');
+          continue;
+        }
+      }
+
+      if (ch == "'") {
+        inSingle = true;
+      } else if (ch == '"') {
+        inDouble = true;
+      } else if (ch == '`') {
+        inTemplate = true;
+      }
+      out.write(ch);
+    }
+    return out.toString();
   }
 
   Future<ExplorableBookProvider?> _resolveExplorableProvider(

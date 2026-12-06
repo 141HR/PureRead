@@ -1,7 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:drift/drift.dart';
 import 'package:path/path.dart' as p;
 
@@ -68,9 +69,35 @@ class DriftBackupRepository implements BackupRepository {
   static DateTime _defaultNow() => DateTime.now().toUtc();
 
   @override
-  Future<BackupManifest> inspectBackup(String archivePath) async {
-    final parsed = await _readAndValidateArchive(archivePath);
-    return parsed.manifest;
+  Future<BackupManifest> inspectBackup(String archivePath) {
+    return _runInspectInIsolate(
+      archivePath: archivePath,
+      maxSupportedSchemaVersion: _db.schemaVersion,
+      fontsDirPath: _pathResolver.fontsDir.path,
+      dataRootPath: _pathResolver.dataRootDir.path,
+      cacheRootPath: _pathResolver.cacheRootDir.path,
+      isPortable: _pathResolver.isPortable,
+    );
+  }
+
+  static Future<BackupManifest> _runInspectInIsolate({
+    required String archivePath,
+    required int maxSupportedSchemaVersion,
+    required String fontsDirPath,
+    required String dataRootPath,
+    required String cacheRootPath,
+    required bool isPortable,
+  }) {
+    return Isolate.run(
+      () => _inspectBackupArchiveSync(
+        archivePath: archivePath,
+        maxSupportedSchemaVersion: maxSupportedSchemaVersion,
+        fontsDirPath: fontsDirPath,
+        dataRootPath: dataRootPath,
+        cacheRootPath: cacheRootPath,
+        isPortable: isPortable,
+      ),
+    );
   }
 
   @override
@@ -153,121 +180,48 @@ class DriftBackupRepository implements BackupRepository {
       });
     });
 
-    final fontFiles = includeCustomFonts
-        ? await _collectCustomFontFiles()
-        : const <({String entryPath, Uint8List bytes})>[];
-
     final now = _nowProvider().toUtc();
-    final counts = <String, int>{
-      'book_groups': snapshot.groups.length,
-      'books': snapshot.books.length,
-      'reading_progress': snapshot.progress.length,
-      'bookmarks': snapshot.bookmarks.length,
-      'book_sources': snapshot.sources.length,
-      'replace_rules': snapshot.rules.length,
-      'reader_themes': snapshot.themes.length,
-      'app_settings': snapshot.settings.length,
-      'fonts': fontFiles.length,
-    };
+    return _runExportInIsolate(
+      targetArchivePath: targetArchivePath,
+      includeCustomFonts: includeCustomFonts,
+      fontsDirPath: _pathResolver.fontsDir.path,
+      appVersion: appVersion,
+      schemaVersion: _db.schemaVersion,
+      exportedAt: now,
+      snapshot: snapshot,
+    );
+  }
 
-    final manifestMap = <String, Object?>{
-      'formatVersion': supportedFormatVersion,
-      'appVersion': appVersion,
-      'schemaVersion': _db.schemaVersion,
-      'exportedAt': now.toIso8601String(),
-      'counts': counts,
-    };
-
-    const jsonEncoder = JsonEncoder.withIndent('  ');
-    final archive = Archive();
-    try {
-      archive.addFile(
-        ArchiveFile.string(manifestEntryPath, jsonEncoder.convert(manifestMap)),
-      );
-      archive.addFile(
-        ArchiveFile.string(
-          bookGroupsEntryPath,
-          jsonEncoder.convert(
-            snapshot.groups.map(_bookGroupToJson).toList(growable: false),
-          ),
-        ),
-      );
-      archive.addFile(
-        ArchiveFile.string(
-          booksEntryPath,
-          jsonEncoder.convert(
-            snapshot.books.map(_bookToJson).toList(growable: false),
-          ),
-        ),
-      );
-      archive.addFile(
-        ArchiveFile.string(
-          readingProgressEntryPath,
-          jsonEncoder.convert(
-            snapshot.progress
-                .map(_readingProgressToJson)
-                .toList(growable: false),
-          ),
-        ),
-      );
-      archive.addFile(
-        ArchiveFile.string(
-          bookmarksEntryPath,
-          jsonEncoder.convert(
-            snapshot.bookmarks.map(_bookmarkToJson).toList(growable: false),
-          ),
-        ),
-      );
-      archive.addFile(
-        ArchiveFile.string(
-          bookSourcesEntryPath,
-          jsonEncoder.convert(
-            snapshot.sources.map(_bookSourceToJson).toList(growable: false),
-          ),
-        ),
-      );
-      archive.addFile(
-        ArchiveFile.string(
-          replaceRulesEntryPath,
-          jsonEncoder.convert(
-            snapshot.rules.map(_replaceRuleToJson).toList(growable: false),
-          ),
-        ),
-      );
-      archive.addFile(
-        ArchiveFile.string(
-          readerThemesEntryPath,
-          jsonEncoder.convert(
-            snapshot.themes.map(_readerThemeToJson).toList(growable: false),
-          ),
-        ),
-      );
-      archive.addFile(
-        ArchiveFile.string(
-          appSettingsEntryPath,
-          jsonEncoder.convert(
-            snapshot.settings.map(_appSettingToJson).toList(growable: false),
-          ),
-        ),
-      );
-
-      for (final font in fontFiles) {
-        archive.addFile(ArchiveFile.bytes(font.entryPath, font.bytes));
-      }
-
-      final encoded = ZipEncoder().encodeBytes(archive, modified: now);
-      return await _writeArchiveAtomically(targetArchivePath, encoded);
-    } catch (error, stackTrace) {
-      if (error is AppFailure) rethrow;
-      throw FileAccessFailure(
-        message: '导出备份文件失败：$error',
-        filePath: targetArchivePath,
-        cause: error,
-        stackTrace: stackTrace,
-      );
-    } finally {
-      archive.clearSync();
-    }
+  static Future<String> _runExportInIsolate({
+    required String targetArchivePath,
+    required bool includeCustomFonts,
+    required String fontsDirPath,
+    required String appVersion,
+    required int schemaVersion,
+    required DateTime exportedAt,
+    required ({
+      List<BookGroup> groups,
+      List<Book> books,
+      List<ReadingProgress> progress,
+      List<Bookmark> bookmarks,
+      List<BookSource> sources,
+      List<ReplaceRule> rules,
+      List<ReaderTheme> themes,
+      List<AppSetting> settings,
+    })
+    snapshot,
+  }) {
+    return Isolate.run(
+      () => _exportBackupArchiveSync(
+        targetArchivePath: targetArchivePath,
+        includeCustomFonts: includeCustomFonts,
+        fontsDirPath: fontsDirPath,
+        appVersion: appVersion,
+        schemaVersion: schemaVersion,
+        exportedAt: exportedAt,
+        snapshot: snapshot,
+      ),
+    );
   }
 
   @override
@@ -446,16 +400,232 @@ class DriftBackupRepository implements BackupRepository {
     return _backupGuard.listBackups();
   }
 
-  Future<List<({String entryPath, Uint8List bytes})>>
-  _collectCustomFontFiles() async {
-    final fontsDir = _pathResolver.fontsDir;
-    if (!await fontsDir.exists()) {
-      return const <({String entryPath, Uint8List bytes})>[];
+  Future<_ParsedBackupArchive> _readAndValidateArchive(
+    String archivePath,
+  ) {
+    return _runReadAndValidateInIsolate(
+      archivePath: archivePath,
+      maxSupportedSchemaVersion: _db.schemaVersion,
+      fontsDirPath: _pathResolver.fontsDir.path,
+      dataRootPath: _pathResolver.dataRootDir.path,
+      cacheRootPath: _pathResolver.cacheRootDir.path,
+      isPortable: _pathResolver.isPortable,
+    );
+  }
+
+  static Future<_ParsedBackupArchive> _runReadAndValidateInIsolate({
+    required String archivePath,
+    required int maxSupportedSchemaVersion,
+    required String fontsDirPath,
+    required String dataRootPath,
+    required String cacheRootPath,
+    required bool isPortable,
+  }) {
+    return Isolate.run(
+      () => _readAndValidateArchiveSync(
+        archivePath: archivePath,
+        maxSupportedSchemaVersion: maxSupportedSchemaVersion,
+        fontsDirPath: fontsDirPath,
+        dataRootPath: dataRootPath,
+        cacheRootPath: cacheRootPath,
+        isPortable: isPortable,
+      ),
+    );
+  }
+
+  /// Exposes [_writeArchiveAtomically] for regression testing of `.bak`
+  /// preservation and rollback semantics on replacement failures.
+  static String writeArchiveAtomicallyForTest({
+    required String targetArchivePath,
+    required void Function(File tempFile) writeTempArchive,
+    void Function(File tempFile, File targetFile)? onReplaceTarget,
+  }) {
+    return _writeArchiveAtomically(
+      targetArchivePath: targetArchivePath,
+      writeTempArchive: writeTempArchive,
+      onReplaceTarget: onReplaceTarget,
+    );
+  }
+
+  static String _exportBackupArchiveSync({
+    required String targetArchivePath,
+    required bool includeCustomFonts,
+    required String fontsDirPath,
+    required String appVersion,
+    required int schemaVersion,
+    required DateTime exportedAt,
+    required ({
+      List<BookGroup> groups,
+      List<Book> books,
+      List<ReadingProgress> progress,
+      List<Bookmark> bookmarks,
+      List<BookSource> sources,
+      List<ReplaceRule> rules,
+      List<ReaderTheme> themes,
+      List<AppSetting> settings,
+    })
+    snapshot,
+  }) {
+    final fontFiles = includeCustomFonts
+        ? _collectCustomFontFilePathsSync(fontsDirPath)
+        : const <({String entryPath, String filePath})>[];
+
+    final counts = <String, int>{
+      'book_groups': snapshot.groups.length,
+      'books': snapshot.books.length,
+      'reading_progress': snapshot.progress.length,
+      'bookmarks': snapshot.bookmarks.length,
+      'book_sources': snapshot.sources.length,
+      'replace_rules': snapshot.rules.length,
+      'reader_themes': snapshot.themes.length,
+      'app_settings': snapshot.settings.length,
+      'fonts': fontFiles.length,
+    };
+
+    final manifestMap = <String, Object?>{
+      'formatVersion': supportedFormatVersion,
+      'appVersion': appVersion,
+      'schemaVersion': schemaVersion,
+      'exportedAt': exportedAt.toIso8601String(),
+      'counts': counts,
+    };
+
+    const jsonEncoder = JsonEncoder.withIndent('  ');
+    try {
+      return _writeArchiveAtomically(
+        targetArchivePath: targetArchivePath,
+        writeTempArchive: (tempFile) {
+          final encoder = ZipFileEncoder();
+          final outputStream = OutputFileStream(tempFile.path);
+          var encoderCreated = false;
+          var closedNormally = false;
+          try {
+            encoder.createWithStream(
+              outputStream,
+              level: ZipFileEncoder.gzip,
+              modified: exportedAt,
+            );
+            encoderCreated = true;
+
+            encoder.addArchiveFile(
+              ArchiveFile.string(
+                manifestEntryPath,
+                jsonEncoder.convert(manifestMap),
+              ),
+            );
+            encoder.addArchiveFile(
+              ArchiveFile.string(
+                bookGroupsEntryPath,
+                jsonEncoder.convert(
+                  snapshot.groups.map(_bookGroupToJson).toList(growable: false),
+                ),
+              ),
+            );
+            encoder.addArchiveFile(
+              ArchiveFile.string(
+                booksEntryPath,
+                jsonEncoder.convert(
+                  snapshot.books.map(_bookToJson).toList(growable: false),
+                ),
+              ),
+            );
+            encoder.addArchiveFile(
+              ArchiveFile.string(
+                readingProgressEntryPath,
+                jsonEncoder.convert(
+                  snapshot.progress
+                      .map(_readingProgressToJson)
+                      .toList(growable: false),
+                ),
+              ),
+            );
+            encoder.addArchiveFile(
+              ArchiveFile.string(
+                bookmarksEntryPath,
+                jsonEncoder.convert(
+                  snapshot.bookmarks
+                      .map(_bookmarkToJson)
+                      .toList(growable: false),
+                ),
+              ),
+            );
+            encoder.addArchiveFile(
+              ArchiveFile.string(
+                bookSourcesEntryPath,
+                jsonEncoder.convert(
+                  snapshot.sources
+                      .map(_bookSourceToJson)
+                      .toList(growable: false),
+                ),
+              ),
+            );
+            encoder.addArchiveFile(
+              ArchiveFile.string(
+                replaceRulesEntryPath,
+                jsonEncoder.convert(
+                  snapshot.rules
+                      .map(_replaceRuleToJson)
+                      .toList(growable: false),
+                ),
+              ),
+            );
+            encoder.addArchiveFile(
+              ArchiveFile.string(
+                readerThemesEntryPath,
+                jsonEncoder.convert(
+                  snapshot.themes
+                      .map(_readerThemeToJson)
+                      .toList(growable: false),
+                ),
+              ),
+            );
+            encoder.addArchiveFile(
+              ArchiveFile.string(
+                appSettingsEntryPath,
+                jsonEncoder.convert(
+                  snapshot.settings
+                      .map(_appSettingToJson)
+                      .toList(growable: false),
+                ),
+              ),
+            );
+
+            for (final font in fontFiles) {
+              encoder.addFileSync(File(font.filePath), font.entryPath);
+            }
+
+            encoder.closeSync();
+            closedNormally = true;
+          } finally {
+            if (!closedNormally && encoderCreated) {
+              try {
+                outputStream.closeSync();
+              } catch (_) {}
+            }
+          }
+        },
+      );
+    } catch (error, stackTrace) {
+      if (error is AppFailure) rethrow;
+      throw FileAccessFailure(
+        message: '导出备份文件失败：$error',
+        filePath: targetArchivePath,
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  static List<({String entryPath, String filePath})>
+  _collectCustomFontFilePathsSync(String fontsDirPath) {
+    final fontsDir = Directory(fontsDirPath);
+    if (!fontsDir.existsSync()) {
+      return const <({String entryPath, String filePath})>[];
     }
 
-    final collected = <({String entryPath, Uint8List bytes})>[];
+    final collected = <({String entryPath, String filePath})>[];
     try {
-      await for (final entity in fontsDir.list(
+      for (final entity in fontsDir.listSync(
         recursive: true,
         followLinks: false,
       )) {
@@ -468,8 +638,7 @@ class DriftBackupRepository implements BackupRepository {
         if (relPosix.isEmpty || relPosix == '.' || relPosix.startsWith('..')) {
           continue;
         }
-        final bytes = await entity.readAsBytes();
-        collected.add((entryPath: 'fonts/$relPosix', bytes: bytes));
+        collected.add((entryPath: 'fonts/$relPosix', filePath: entity.path));
       }
       collected.sort((a, b) => a.entryPath.compareTo(b.entryPath));
       return collected;
@@ -483,30 +652,64 @@ class DriftBackupRepository implements BackupRepository {
     }
   }
 
-  Future<String> _writeArchiveAtomically(
-    String targetArchivePath,
-    Uint8List bytes,
-  ) async {
+  static String _writeArchiveAtomically({
+    required String targetArchivePath,
+    required void Function(File tempFile) writeTempArchive,
+    void Function(File tempFile, File targetFile)? onReplaceTarget,
+  }) {
     final targetFile = File(targetArchivePath);
     final tempFile = File('$targetArchivePath.tmp');
+    final backupFile = File('$targetArchivePath.bak');
+    var movedTargetToBackup = false;
     try {
-      if (!await targetFile.parent.exists()) {
-        await targetFile.parent.create(recursive: true);
+      if (!targetFile.parent.existsSync()) {
+        targetFile.parent.createSync(recursive: true);
       }
-      await tempFile.writeAsBytes(bytes, flush: true);
-      if (await targetFile.exists()) {
-        await targetFile.delete();
+      if (tempFile.existsSync()) {
+        tempFile.deleteSync();
       }
-      await tempFile.rename(targetFile.path);
+      writeTempArchive(tempFile);
+
+      if (targetFile.existsSync()) {
+        if (backupFile.existsSync()) {
+          backupFile.deleteSync();
+        }
+        targetFile.renameSync(backupFile.path);
+        movedTargetToBackup = true;
+      }
+
+      if (onReplaceTarget != null) {
+        onReplaceTarget(tempFile, targetFile);
+      } else {
+        tempFile.renameSync(targetFile.path);
+      }
+
+      if (movedTargetToBackup && backupFile.existsSync()) {
+        try {
+          backupFile.deleteSync();
+        } catch (_) {
+          // Best-effort .bak cleanup after successful replacement.
+        }
+      }
       return targetFile.path;
     } catch (error, stackTrace) {
-      if (await tempFile.exists()) {
+      if (movedTargetToBackup &&
+          !targetFile.existsSync() &&
+          backupFile.existsSync()) {
         try {
-          await tempFile.delete();
+          backupFile.renameSync(targetFile.path);
+        } catch (_) {
+          // Best-effort rollback if target rename failed.
+        }
+      }
+      if (tempFile.existsSync()) {
+        try {
+          tempFile.deleteSync();
         } catch (_) {
           // Best-effort temp cleanup.
         }
       }
+      if (error is AppFailure) rethrow;
       throw FileAccessFailure(
         message: '写入备份文件失败：$error',
         filePath: targetArchivePath,
@@ -518,91 +721,185 @@ class DriftBackupRepository implements BackupRepository {
 
   Future<void> _restoreCustomFonts(
     List<({String relativePath, Uint8List bytes})> fonts,
-  ) async {
-    if (fonts.isEmpty) return;
-
-    try {
-      final fontsDir = _pathResolver.fontsDir;
-      if (!await fontsDir.exists()) {
-        await fontsDir.create(recursive: true);
-      }
-      final fontsCanonical = p.normalize(p.absolute(fontsDir.path));
-
-      for (final font in fonts) {
-        final destFile = _pathResolver.resolveDataRelativeFile(
-          font.relativePath,
-        );
-        final destCanonical = p.normalize(p.absolute(destFile.path));
-        if (!p.isWithin(fontsCanonical, destCanonical)) {
-          throw FileAccessFailure(
-            message: '非法字体路径：${font.relativePath}',
-            filePath: font.relativePath,
-          );
-        }
-        if (!await destFile.parent.exists()) {
-          await destFile.parent.create(recursive: true);
-        }
-        await destFile.writeAsBytes(font.bytes, flush: true);
-      }
-    } catch (error, stackTrace) {
-      if (error is FileAccessFailure) rethrow;
-      throw FileAccessFailure(
-        message: '写入恢复字体文件失败：$error',
-        filePath: _pathResolver.fontsDir.path,
-        cause: error,
-        stackTrace: stackTrace,
-      );
-    }
+  ) {
+    if (fonts.isEmpty) return Future<void>.value();
+    return _runRestoreCustomFontsInIsolate(
+      fonts: fonts,
+      dataRootPath: _pathResolver.dataRootDir.path,
+      cacheRootPath: _pathResolver.cacheRootDir.path,
+      isPortable: _pathResolver.isPortable,
+      fontsDirPath: _pathResolver.fontsDir.path,
+    );
   }
 
-  Future<_ParsedBackupArchive> _readAndValidateArchive(
-    String archivePath,
-  ) async {
-    if (archivePath.trim().isEmpty) {
-      throw FileAccessFailure(message: '备份文件路径不能为空', filePath: archivePath);
-    }
-
-    final file = File(archivePath);
-    if (!await file.exists()) {
-      throw FileAccessFailure(
-        message: '备份文件不存在：$archivePath',
-        filePath: archivePath,
+  static Future<void> _runRestoreCustomFontsInIsolate({
+    required List<({String relativePath, Uint8List bytes})> fonts,
+    required String dataRootPath,
+    required String cacheRootPath,
+    required bool isPortable,
+    required String fontsDirPath,
+  }) {
+    return Isolate.run(() {
+      final resolver = AppPathResolver.fromRoots(
+        dataRootDir: Directory(dataRootPath),
+        cacheRootDir: Directory(cacheRootPath),
+        isPortable: isPortable,
       );
-    }
+      try {
+        final fontsDir = Directory(fontsDirPath);
+        if (!fontsDir.existsSync()) {
+          fontsDir.createSync(recursive: true);
+        }
+        final fontsCanonical = p.normalize(p.absolute(fontsDir.path));
 
-    final Uint8List rawBytes;
-    try {
-      final length = await file.length();
-      if (length > _maxArchiveBytes) {
+        for (final font in fonts) {
+          final destFile = resolver.resolveDataRelativeFile(font.relativePath);
+          final destCanonical = p.normalize(p.absolute(destFile.path));
+          if (!p.isWithin(fontsCanonical, destCanonical)) {
+            throw FileAccessFailure(
+              message: '非法字体路径：${font.relativePath}',
+              filePath: font.relativePath,
+            );
+          }
+          if (!destFile.parent.existsSync()) {
+            destFile.parent.createSync(recursive: true);
+          }
+          destFile.writeAsBytesSync(font.bytes, flush: true);
+        }
+      } catch (error, stackTrace) {
+        if (error is FileAccessFailure) rethrow;
         throw FileAccessFailure(
-          message: '备份文件超过上限（$_maxArchiveBytes 字节）：$archivePath',
+          message: '写入恢复字体文件失败：$error',
+          filePath: fontsDirPath,
+          cause: error,
+          stackTrace: stackTrace,
+        );
+      }
+    });
+  }
+
+  static ({
+    ZipFileHeader manifestHeader,
+    Map<String, ZipFileHeader> requiredHeaders,
+    List<({String relativePath, ZipFileHeader header})> fontHeaders,
+  })
+  _scanAndValidateZipDirectorySync({
+    required InputFileStream input,
+    required String archivePath,
+    required AppPathResolver pathResolver,
+    required String fontsDirPath,
+    required bool collectPayloadHeaders,
+  }) {
+    final directory = ZipDirectory();
+    final fontsCanonical = p.normalize(p.absolute(fontsDirPath));
+    final seenEntries = <String>{};
+    ZipFileHeader? manifestHeader;
+    final dataHeaders = <String, ZipFileHeader>{};
+    final fontHeaderMap = <String, ZipFileHeader>{};
+
+    var entryCount = 0;
+    var totalDeclaredBytes = 0;
+
+    try {
+      for (final header in directory.headers(
+        input,
+        verify: true,
+        files: true,
+      )) {
+        if (++entryCount > _maxEntryCount) {
+          throw FileAccessFailure(
+            message: '备份包条目数超过上限 $_maxEntryCount',
+            filePath: archivePath,
+          );
+        }
+        final mode = header.externalFileAttributes;
+        final entryMode = mode >> 16;
+        final isSymlink =
+            (header.versionMadeBy >> 8) == 3 && (entryMode & 0xf000) == 0xa000;
+        if (isSymlink) {
+          throw FileAccessFailure(
+            message: '备份包禁止包含符号链接或硬链接条目：${header.filename}',
+            filePath: archivePath,
+          );
+        }
+        final isDirectory =
+            header.filename.endsWith('/') ||
+            header.filename.endsWith('\\') ||
+            ((header.versionMadeBy >> 8) == 0 && (mode & 0x10) != 0) ||
+            ((header.versionMadeBy >> 8) == 3 &&
+                (entryMode & 0xf000) == 0x4000);
+        if (isDirectory) {
+          continue;
+        }
+        if (header.uncompressedSize < 0 ||
+            header.uncompressedSize > _maxEntryBytes) {
+          throw FileAccessFailure(
+            message: '备份包内单个文件超过上限：${header.filename}',
+            filePath: archivePath,
+          );
+        }
+        if (header.uncompressedSize > _maxTotalBytes - totalDeclaredBytes) {
+          throw FileAccessFailure(
+            message: '备份包解压总大小超过上限',
+            filePath: archivePath,
+          );
+        }
+        totalDeclaredBytes += header.uncompressedSize;
+
+        final normalized = _normalizeEntryPath(header.filename);
+        if (normalized == null) {
+          throw FileAccessFailure(
+            message: '备份包包含非法条目路径：${header.filename}',
+            filePath: archivePath,
+          );
+        }
+        seenEntries.add(normalized);
+
+        if (normalized == manifestEntryPath) {
+          manifestHeader = header;
+        } else if (requiredDataEntries.contains(normalized)) {
+          if (collectPayloadHeaders) {
+            dataHeaders[normalized] = header;
+          }
+        } else if (normalized.startsWith('fonts/')) {
+          final subPath = normalized.substring('fonts/'.length);
+          if (subPath.isEmpty || subPath.contains(':')) {
+            throw FileAccessFailure(
+              message: '备份包包含非法字体路径：$normalized',
+              filePath: archivePath,
+            );
+          }
+          final resolved = pathResolver.resolveDataRelativeFile(normalized);
+          if (!p.isWithin(
+            fontsCanonical,
+            p.normalize(p.absolute(resolved.path)),
+          )) {
+            throw FileAccessFailure(
+              message: '备份包字体路径越界：$normalized',
+              filePath: archivePath,
+            );
+          }
+          final ext = p.extension(normalized).toLowerCase();
+          if (!_supportedFontExtensions.contains(ext)) {
+            throw FileAccessFailure(
+              message: '备份包包含不支持的字体格式：$normalized',
+              filePath: archivePath,
+            );
+          }
+          if (collectPayloadHeaders) {
+            fontHeaderMap[normalized] = header;
+          }
+        }
+      }
+
+      if (directory.filePosition < 0) {
+        throw FileAccessFailure(
+          message: '备份压缩包损坏或格式无效：缺少 ZIP 中央目录',
           filePath: archivePath,
         );
       }
-      rawBytes = await file.readAsBytes();
-    } catch (error, stackTrace) {
-      throw FileAccessFailure(
-        message: '读取备份文件失败：$error',
-        filePath: archivePath,
-        cause: error,
-        stackTrace: stackTrace,
-      );
-    }
-
-    if (rawBytes.isEmpty) {
-      throw FileAccessFailure(
-        message: '备份文件为空：$archivePath',
-        filePath: archivePath,
-      );
-    }
-
-    final Archive archive;
-    try {
-      archive = ZipDecoder().decodeBytes(
-        rawBytes,
-        verify: true,
-        throwOnError: true,
-      );
+    } on FileAccessFailure {
+      rethrow;
     } catch (error, stackTrace) {
       throw FileAccessFailure(
         message: '备份压缩包损坏或格式无效：$error',
@@ -612,117 +909,214 @@ class DriftBackupRepository implements BackupRepository {
       );
     }
 
-    try {
-      final fileEntries = <String, ArchiveFile>{};
-      var entryCount = 0;
-      var totalDeclaredBytes = 0;
-      for (final entry in archive) {
-        if (++entryCount > _maxEntryCount) {
-          throw FileAccessFailure(
-            message: '备份包条目数超过上限 $_maxEntryCount',
-            filePath: archivePath,
-          );
-        }
-        if (entry.isSymbolicLink || entry.isHardLink) {
-          throw FileAccessFailure(
-            message: '备份包禁止包含符号链接或硬链接条目：${entry.name}',
-            filePath: archivePath,
-          );
-        }
-        if (!entry.isFile || entry.isDirectory) {
-          continue;
-        }
-        if (entry.size > _maxEntryBytes) {
-          throw FileAccessFailure(
-            message: '备份包内单个文件超过上限：${entry.name}',
-            filePath: archivePath,
-          );
-        }
-        totalDeclaredBytes += entry.size;
-        if (totalDeclaredBytes > _maxTotalBytes) {
-          throw FileAccessFailure(
-            message: '备份包解压总大小超过上限',
-            filePath: archivePath,
-          );
-        }
-        final normalized = _normalizeEntryPath(entry.name);
-        if (normalized == null) {
-          throw FileAccessFailure(
-            message: '备份包包含非法条目路径：${entry.name}',
-            filePath: archivePath,
-          );
-        }
-        fileEntries[normalized] = entry;
-      }
+    if (manifestHeader == null) {
+      throw FileAccessFailure(
+        message: '备份包缺少 manifest.json',
+        filePath: archivePath,
+      );
+    }
 
-      final manifestEntry = fileEntries[manifestEntryPath];
-      if (manifestEntry == null) {
+    for (final requiredEntry in requiredDataEntries) {
+      if (!seenEntries.contains(requiredEntry)) {
         throw FileAccessFailure(
-          message: '备份包缺少 manifest.json',
+          message: '备份包缺少数据文件：$requiredEntry',
           filePath: archivePath,
         );
       }
+    }
 
-      final manifest = _parseManifest(
-        _readJsonMap(manifestEntry, archivePath, manifestEntryPath),
-        archivePath,
+    final fontHeaders = fontHeaderMap.entries
+        .map((e) => (relativePath: e.key, header: e.value))
+        .toList(growable: false);
+
+    return (
+      manifestHeader: manifestHeader,
+      requiredHeaders: dataHeaders,
+      fontHeaders: fontHeaders,
+    );
+  }
+
+  static void _validateArchiveFileBeforeOpenSync(String archivePath) {
+    if (archivePath.trim().isEmpty) {
+      throw FileAccessFailure(message: '备份文件路径不能为空', filePath: archivePath);
+    }
+
+    final file = File(archivePath);
+    if (!file.existsSync()) {
+      throw FileAccessFailure(
+        message: '备份文件不存在：$archivePath',
+        filePath: archivePath,
+      );
+    }
+
+    final int length;
+    try {
+      length = file.lengthSync();
+    } catch (error, stackTrace) {
+      throw FileAccessFailure(
+        message: '读取备份文件失败：$error',
+        filePath: archivePath,
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    }
+
+    if (length <= 0) {
+      throw FileAccessFailure(
+        message: '备份文件为空：$archivePath',
+        filePath: archivePath,
+      );
+    }
+    if (length > _maxArchiveBytes) {
+      throw FileAccessFailure(
+        message: '备份文件超过上限（$_maxArchiveBytes 字节）：$archivePath',
+        filePath: archivePath,
+      );
+    }
+  }
+
+  static BackupManifest _inspectBackupArchiveSync({
+    required String archivePath,
+    required int maxSupportedSchemaVersion,
+    required String fontsDirPath,
+    required String dataRootPath,
+    required String cacheRootPath,
+    required bool isPortable,
+  }) {
+    _validateArchiveFileBeforeOpenSync(archivePath);
+    final resolver = AppPathResolver.fromRoots(
+      dataRootDir: Directory(dataRootPath),
+      cacheRootDir: Directory(cacheRootPath),
+      isPortable: isPortable,
+    );
+    final input = InputFileStream(archivePath);
+    try {
+      final scanned = _scanAndValidateZipDirectorySync(
+        input: input,
+        archivePath: archivePath,
+        pathResolver: resolver,
+        fontsDirPath: fontsDirPath,
+        collectPayloadHeaders: false,
       );
 
-      for (final requiredEntry in requiredDataEntries) {
-        if (!fileEntries.containsKey(requiredEntry)) {
-          throw FileAccessFailure(
-            message: '备份包缺少数据文件：$requiredEntry',
-            filePath: archivePath,
-          );
-        }
-      }
+      final budget = _BackupByteBudget(_maxTotalBytes);
+      final manifestBytes = _readHeaderBytesBounded(
+        scanned.manifestHeader,
+        archivePath,
+        manifestEntryPath,
+        budget,
+      );
+      return _parseManifest(
+        _decodeJsonMapBytes(manifestBytes, archivePath, manifestEntryPath),
+        archivePath,
+        maxSupportedSchemaVersion,
+      );
+    } on FileAccessFailure {
+      rethrow;
+    } catch (error, stackTrace) {
+      throw FileAccessFailure(
+        message: '备份包解析校验失败：$error',
+        filePath: archivePath,
+        cause: error,
+        stackTrace: stackTrace,
+      );
+    } finally {
+      input.closeSync();
+    }
+  }
 
+  static _ParsedBackupArchive _readAndValidateArchiveSync({
+    required String archivePath,
+    required int maxSupportedSchemaVersion,
+    required String fontsDirPath,
+    required String dataRootPath,
+    required String cacheRootPath,
+    required bool isPortable,
+  }) {
+    _validateArchiveFileBeforeOpenSync(archivePath);
+    final resolver = AppPathResolver.fromRoots(
+      dataRootDir: Directory(dataRootPath),
+      cacheRootDir: Directory(cacheRootPath),
+      isPortable: isPortable,
+    );
+    final input = InputFileStream(archivePath);
+    try {
+      final scanned = _scanAndValidateZipDirectorySync(
+        input: input,
+        archivePath: archivePath,
+        pathResolver: resolver,
+        fontsDirPath: fontsDirPath,
+        collectPayloadHeaders: true,
+      );
+
+      final budget = _BackupByteBudget(_maxTotalBytes);
+      final manifestBytes = _readHeaderBytesBounded(
+        scanned.manifestHeader,
+        archivePath,
+        manifestEntryPath,
+        budget,
+      );
+      final manifest = _parseManifest(
+        _decodeJsonMapBytes(manifestBytes, archivePath, manifestEntryPath),
+        archivePath,
+        maxSupportedSchemaVersion,
+      );
+
+      final requiredHeaders = scanned.requiredHeaders;
       final groups = _parseList(
-        fileEntries[bookGroupsEntryPath]!,
+        requiredHeaders[bookGroupsEntryPath]!,
         archivePath,
         bookGroupsEntryPath,
+        budget,
         _bookGroupFromJson,
       );
       final books = _parseList(
-        fileEntries[booksEntryPath]!,
+        requiredHeaders[booksEntryPath]!,
         archivePath,
         booksEntryPath,
+        budget,
         _bookFromJson,
       );
       final progress = _parseList(
-        fileEntries[readingProgressEntryPath]!,
+        requiredHeaders[readingProgressEntryPath]!,
         archivePath,
         readingProgressEntryPath,
+        budget,
         _readingProgressFromJson,
       );
       final bookmarks = _parseList(
-        fileEntries[bookmarksEntryPath]!,
+        requiredHeaders[bookmarksEntryPath]!,
         archivePath,
         bookmarksEntryPath,
+        budget,
         _bookmarkFromJson,
       );
       final sources = _parseList(
-        fileEntries[bookSourcesEntryPath]!,
+        requiredHeaders[bookSourcesEntryPath]!,
         archivePath,
         bookSourcesEntryPath,
+        budget,
         _bookSourceFromJson,
       );
       final rules = _parseList(
-        fileEntries[replaceRulesEntryPath]!,
+        requiredHeaders[replaceRulesEntryPath]!,
         archivePath,
         replaceRulesEntryPath,
+        budget,
         _replaceRuleFromJson,
       );
       final themes = _parseList(
-        fileEntries[readerThemesEntryPath]!,
+        requiredHeaders[readerThemesEntryPath]!,
         archivePath,
         readerThemesEntryPath,
+        budget,
         _readerThemeFromJson,
       );
       final settings = _parseList(
-        fileEntries[appSettingsEntryPath]!,
+        requiredHeaders[appSettingsEntryPath]!,
         archivePath,
         appSettingsEntryPath,
+        budget,
         _appSettingFromJson,
       );
 
@@ -748,40 +1142,20 @@ class DriftBackupRepository implements BackupRepository {
       }
 
       final fonts = <({String relativePath, Uint8List bytes})>[];
-      final fontsCanonical = p.normalize(
-        p.absolute(_pathResolver.fontsDir.path),
-      );
-      for (final entry in fileEntries.entries) {
-        if (!entry.key.startsWith('fonts/')) continue;
-        final subPath = entry.key.substring('fonts/'.length);
-        if (subPath.isEmpty || subPath.contains(':')) {
-          throw FileAccessFailure(
-            message: '备份包包含非法字体路径：${entry.key}',
-            filePath: archivePath,
-          );
-        }
-        final resolved = _pathResolver.resolveDataRelativeFile(entry.key);
-        if (!p.isWithin(fontsCanonical, p.normalize(p.absolute(resolved.path)))) {
-          throw FileAccessFailure(
-            message: '备份包字体路径越界：${entry.key}',
-            filePath: archivePath,
-          );
-        }
-        final ext = p.extension(entry.key).toLowerCase();
-        if (!_supportedFontExtensions.contains(ext)) {
-          throw FileAccessFailure(
-            message: '备份包包含不支持的字体格式：${entry.key}',
-            filePath: archivePath,
-          );
-        }
-        final fontBytes = _readEntryBytes(entry.value, archivePath, entry.key);
+      for (final fontEntry in scanned.fontHeaders) {
+        final fontBytes = _readHeaderBytesBounded(
+          fontEntry.header,
+          archivePath,
+          fontEntry.relativePath,
+          budget,
+        );
         if (fontBytes.isEmpty) {
           throw FileAccessFailure(
-            message: '备份包中的字体文件为空：${entry.key}',
+            message: '备份包中的字体文件为空：${fontEntry.relativePath}',
             filePath: archivePath,
           );
         }
-        fonts.add((relativePath: entry.key, bytes: fontBytes));
+        fonts.add((relativePath: fontEntry.relativePath, bytes: fontBytes));
       }
 
       final declaredFonts = manifest.recordCounts['fonts'];
@@ -815,7 +1189,7 @@ class DriftBackupRepository implements BackupRepository {
         stackTrace: stackTrace,
       );
     } finally {
-      archive.clearSync();
+      input.closeSync();
     }
   }
 
@@ -838,20 +1212,42 @@ class DriftBackupRepository implements BackupRepository {
     return normalized;
   }
 
-  static Uint8List _readEntryBytes(
-    ArchiveFile entry,
+  static Uint8List _readHeaderBytesBounded(
+    ZipFileHeader header,
     String archivePath,
     String entryPath,
+    _BackupByteBudget budget,
   ) {
     try {
-      final bytes = entry.readBytes();
-      if (bytes == null) {
+      final zf = header.file;
+      if (zf == null) {
         throw FileAccessFailure(
           message: '无法读取压缩包条目：$entryPath',
           filePath: archivePath,
         );
       }
-      return bytes;
+      zf.verify = true;
+      zf.throwOnError = true;
+      final archiveFile = ArchiveFile.file(
+        header.filename,
+        zf.uncompressedSize,
+        zf,
+      )..compression = zf.compressionMethod;
+      final initialReserve =
+          (header.uncompressedSize > 0 && header.uncompressedSize <= 1 << 20)
+          ? header.uncompressedSize
+          : null;
+      final memOut = OutputMemoryStream(size: initialReserve);
+      final bounded = _BoundedMemoryOutputStream(
+        delegate: memOut,
+        maxEntryBytes: _maxEntryBytes,
+        totalBudget: budget,
+        entryPath: entryPath,
+        archivePath: archivePath,
+      );
+      archiveFile.writeContent(bounded, freeMemory: true);
+      archiveFile.clear();
+      return memOut.getBytes();
     } catch (error, stackTrace) {
       if (error is FileAccessFailure) rethrow;
       throw FileAccessFailure(
@@ -863,12 +1259,11 @@ class DriftBackupRepository implements BackupRepository {
     }
   }
 
-  static Map<String, Object?> _readJsonMap(
-    ArchiveFile entry,
+  static Map<String, Object?> _decodeJsonMapBytes(
+    Uint8List bytes,
     String archivePath,
     String entryPath,
   ) {
-    final bytes = _readEntryBytes(entry, archivePath, entryPath);
     try {
       final text = utf8.decode(bytes, allowMalformed: false);
       final decoded = jsonDecode(text);
@@ -887,12 +1282,18 @@ class DriftBackupRepository implements BackupRepository {
   }
 
   static List<T> _parseList<T>(
-    ArchiveFile entry,
+    ZipFileHeader header,
     String archivePath,
     String entryPath,
+    _BackupByteBudget budget,
     T Function(Map<String, Object?> json) mapper,
   ) {
-    final bytes = _readEntryBytes(entry, archivePath, entryPath);
+    final bytes = _readHeaderBytesBounded(
+      header,
+      archivePath,
+      entryPath,
+      budget,
+    );
     try {
       final text = utf8.decode(bytes, allowMalformed: false);
       final decoded = jsonDecode(text);
@@ -918,9 +1319,10 @@ class DriftBackupRepository implements BackupRepository {
     }
   }
 
-  BackupManifest _parseManifest(
+  static BackupManifest _parseManifest(
     Map<String, Object?> json,
     String archivePath,
+    int maxSupportedSchemaVersion,
   ) {
     final formatVersion = _requireInt(json, 'formatVersion');
     if (formatVersion < 1 || formatVersion > supportedFormatVersion) {
@@ -932,10 +1334,10 @@ class DriftBackupRepository implements BackupRepository {
 
     final appVersion = _requireNonEmptyString(json, 'appVersion');
     final schemaVersion = _requireInt(json, 'schemaVersion');
-    if (schemaVersion < 1 || schemaVersion > _db.schemaVersion) {
+    if (schemaVersion < 1 || schemaVersion > maxSupportedSchemaVersion) {
       throw FileAccessFailure(
         message:
-            '备份数据库 Schema 版本 (v$schemaVersion) 高于当前应用支持版本 (v${_db.schemaVersion})',
+            '备份数据库 Schema 版本 (v$schemaVersion) 高于当前应用支持版本 (v$maxSupportedSchemaVersion)',
         filePath: archivePath,
       );
     }
@@ -969,6 +1371,182 @@ class DriftBackupRepository implements BackupRepository {
       exportedAt: exportedAt,
       recordCounts: counts,
     );
+  }
+}
+
+class _BackupByteBudget {
+  _BackupByteBudget(this.maxTotalBytes);
+
+  final int maxTotalBytes;
+  int _written = 0;
+
+  int get remaining => maxTotalBytes - _written;
+
+  void consume(int count) {
+    _written += count;
+  }
+}
+
+class _BoundedMemoryOutputStream implements OutputStream {
+  _BoundedMemoryOutputStream({
+    required this.delegate,
+    required this.maxEntryBytes,
+    required this.totalBudget,
+    required this.entryPath,
+    required this.archivePath,
+  });
+
+  final OutputMemoryStream delegate;
+  final int maxEntryBytes;
+  final _BackupByteBudget totalBudget;
+  final String entryPath;
+  final String archivePath;
+  int _entryWritten = 0;
+
+  @override
+  ByteOrder get byteOrder => delegate.byteOrder;
+
+  @override
+  set byteOrder(ByteOrder value) => delegate.byteOrder = value;
+
+  @override
+  int get length => delegate.length;
+
+  @override
+  bool get isOpen => delegate.isOpen;
+
+  @override
+  void open() => delegate.open();
+
+  @override
+  Future<void> close() => delegate.close();
+
+  @override
+  void closeSync() => delegate.closeSync();
+
+  @override
+  void clear() => delegate.clear();
+
+  @override
+  void flush() => delegate.flush();
+
+  @override
+  void reserve(int total) {
+    if (total > 0) {
+      _ensureAvailable(total);
+      delegate.reserve(total);
+    }
+  }
+
+  @override
+  void writeByte(int value) {
+    _consume(1);
+    delegate.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    final count = length ?? bytes.length;
+    _consume(count);
+    delegate.writeBytes(bytes, length: length);
+  }
+
+  @override
+  void writeRange(Uint8List bytes, int start, int end) {
+    final count = end - start;
+    _consume(count);
+    delegate.writeRange(bytes, start, end);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    if (stream is InputDecodeStream) {
+      final held = stream.position;
+      final chunk = Uint8List(16 * 1024);
+      try {
+        while (!stream.isEOS) {
+          final got = stream.readInto(chunk, 0, chunk.length);
+          if (got <= 0) return;
+          _consume(got);
+          delegate.writeBytes(chunk, length: got);
+        }
+      } finally {
+        stream.setPosition(held);
+      }
+      return;
+    }
+
+    var left = stream.length;
+    if (left <= 0) return;
+    _ensureAvailable(left);
+    final held = stream.position;
+    const maxChunkSize = 1 << 20;
+    final chunk = Uint8List(left < maxChunkSize ? left : maxChunkSize);
+    try {
+      while (left > 0) {
+        final toRead = left < chunk.length ? left : chunk.length;
+        final got = stream.readInto(chunk, 0, toRead);
+        if (got <= 0) return;
+        _consume(got);
+        delegate.writeBytes(chunk, length: got);
+        left -= got;
+      }
+    } finally {
+      stream.setPosition(held);
+    }
+  }
+
+  @override
+  void writeUint16(int value) {
+    _consume(2);
+    delegate.writeUint16(value);
+  }
+
+  @override
+  void writeUint32(int value) {
+    _consume(4);
+    delegate.writeUint32(value);
+  }
+
+  @override
+  void writeUint64(int value) {
+    _consume(8);
+    delegate.writeUint64(value);
+  }
+
+  @override
+  void writeBackReference(int distance, int count) {
+    _consume(count);
+    delegate.writeBackReference(distance, count);
+  }
+
+  @override
+  Uint8List subset(int start, [int? end]) => delegate.subset(start, end);
+
+  @override
+  Uint8List getBytes() => delegate.getBytes();
+
+  void _ensureAvailable(int count) {
+    if (count <= 0) return;
+    if (count > maxEntryBytes - _entryWritten) {
+      throw FileAccessFailure(
+        message: '备份包内单个文件超过上限：$entryPath',
+        filePath: archivePath,
+      );
+    }
+    if (count > totalBudget.remaining) {
+      throw FileAccessFailure(
+        message: '备份包解压总大小超过上限',
+        filePath: archivePath,
+      );
+    }
+  }
+
+  void _consume(int count) {
+    if (count <= 0) return;
+    _ensureAvailable(count);
+    _entryWritten += count;
+    totalBudget.consume(count);
   }
 }
 

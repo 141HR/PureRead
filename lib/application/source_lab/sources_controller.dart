@@ -21,6 +21,7 @@ class SourcesController extends Notifier<SourcesState> {
   int _healthCheckEpoch = 0;
   bool _disposed = false;
   bool _initialized = false;
+  bool _suppressWatchUpdates = false;
 
   bool get _isAlive => !_disposed && ref.mounted;
 
@@ -28,6 +29,7 @@ class SourcesController extends Notifier<SourcesState> {
   SourcesState build() {
     _disposed = false;
     _initialized = false;
+    _suppressWatchUpdates = false;
     _healthCheckEpoch = 0;
     ref.onDispose(() {
       _disposed = true;
@@ -52,7 +54,7 @@ class SourcesController extends Notifier<SourcesState> {
 
     _sourcesSub = sourceRepo.watchSources().listen(
       (sources) {
-        if (!_isAlive) return;
+        if (!_isAlive || _suppressWatchUpdates) return;
         _applyLoadedSources(sources);
       },
       onError: (Object error) {
@@ -84,26 +86,68 @@ class SourcesController extends Notifier<SourcesState> {
     }
   }
 
-  void _applyLoadedSources(List<BookSource> sources) {
-    final availableIds = sources.map((s) => s.id).toSet();
-    final retainedSelection = state.selectedIds
-        .where(availableIds.contains)
-        .toSet();
-    final currentGroups = <String>{
-      '全部',
-      ...sources.map(
-        (s) => s.groupName.trim().isEmpty ? '默认' : s.groupName.trim(),
-      ),
-    };
-    final nextGroup = currentGroups.contains(state.selectedGroup)
-        ? state.selectedGroup
-        : '全部';
+  void _applyLoadedSources(
+    List<BookSource> sources, {
+    Set<String>? selectedIdsOverride,
+    String? statusMessage,
+  }) {
+    final Set<String> retainedSelection;
+    if (selectedIdsOverride != null) {
+      retainedSelection = selectedIdsOverride;
+    } else if (state.selectedIds.isEmpty) {
+      retainedSelection = const <String>{};
+    } else {
+      final availableIds = <String>{for (final s in sources) s.id};
+      retainedSelection = state.selectedIds
+          .where(availableIds.contains)
+          .toSet();
+    }
+
+    final String nextGroup;
+    if (state.selectedGroup == '全部') {
+      nextGroup = '全部';
+    } else {
+      final groupStillExists = sources.any(
+        (s) => SourcesState.parseGroupTags(s.groupName)
+            .contains(state.selectedGroup),
+      );
+      nextGroup = groupStillExists ? state.selectedGroup : '全部';
+    }
 
     state = state.copyWith(
       sources: List<BookSource>.unmodifiable(sources),
       selectedGroup: nextGroup,
       selectedIds: Set<String>.unmodifiable(retainedSelection),
       isLoading: false,
+      statusMessage: statusMessage,
+    );
+  }
+
+  void _applyUpdatedSourcesInState(
+    List<BookSource> updated, {
+    String? statusMessage,
+  }) {
+    if (updated.isEmpty) return;
+    final byId = <String, BookSource>{for (final s in updated) s.id: s};
+    final nextSources = state.sources
+        .map((existing) => byId[existing.id] ?? existing)
+        .toList(growable: false);
+    _applyLoadedSources(nextSources, statusMessage: statusMessage);
+  }
+
+  void _removeSourcesFromState(
+    Set<String> removedIds, {
+    bool clearSelection = false,
+    String? statusMessage,
+  }) {
+    if (removedIds.isEmpty) return;
+    final nextSources = state.sources
+        .where((s) => !removedIds.contains(s.id))
+        .toList(growable: false);
+    _applyLoadedSources(
+      nextSources,
+      selectedIdsOverride: clearSelection ? const <String>{} : null,
+      statusMessage: statusMessage,
     );
   }
 
@@ -250,8 +294,10 @@ class SourcesController extends Notifier<SourcesState> {
     }
     if (!_isAlive) return;
 
-    await refresh();
-    if (!_isAlive) return;
+    if (uniqueSources.isNotEmpty) {
+      await refresh();
+      if (!_isAlive) return;
+    }
 
     final statusParts = <String>[];
     if (uniqueSources.isNotEmpty) {
@@ -315,9 +361,9 @@ class SourcesController extends Notifier<SourcesState> {
       if (uniqueSources.isNotEmpty) {
         await sourceRepo.saveSources(uniqueSources);
         if (!_isAlive) return false;
+        await refresh();
+        if (!_isAlive) return false;
       }
-      await refresh();
-      if (!_isAlive) return false;
 
       final summaryParts = <String>[
         if (uniqueSources.isNotEmpty) '已导入 ${uniqueSources.length} 个书源',
@@ -491,17 +537,19 @@ class SourcesController extends Notifier<SourcesState> {
     }
 
     final sourceRepo = ref.read(sourceRepositoryProvider);
+    _suppressWatchUpdates = true;
     try {
       await sourceRepo.saveSources(toDisable);
       if (!_isAlive) return;
-      await refresh();
-      if (!_isAlive) return;
-      state = state.copyWith(
+      _applyUpdatedSourcesInState(
+        toDisable,
         statusMessage: '已禁用 ${toDisable.length} 个失效书源',
       );
     } catch (error) {
       if (!_isAlive) return;
       state = state.copyWith(errorMessage: _formatError(error));
+    } finally {
+      _suppressWatchUpdates = false;
     }
   }
 
@@ -519,20 +567,27 @@ class SourcesController extends Notifier<SourcesState> {
     }
 
     final sourceRepo = ref.read(sourceRepositoryProvider);
+    final deletedIds = <String>{};
+    _suppressWatchUpdates = true;
     try {
       for (final id in failedIds) {
         if (!_isAlive) return;
         await sourceRepo.deleteSource(id);
+        deletedIds.add(id);
       }
       if (!_isAlive) return;
-      await refresh();
-      if (!_isAlive) return;
-      state = state.copyWith(
+      _removeSourcesFromState(
+        deletedIds,
         statusMessage: '已清理 ${failedIds.length} 个失效书源',
       );
     } catch (error) {
       if (!_isAlive) return;
+      if (deletedIds.isNotEmpty) {
+        _removeSourcesFromState(deletedIds);
+      }
       state = state.copyWith(errorMessage: _formatError(error));
+    } finally {
+      _suppressWatchUpdates = false;
     }
   }
 
@@ -575,18 +630,20 @@ class SourcesController extends Notifier<SourcesState> {
         .toList(growable: false);
     if (updated.isEmpty) return;
 
+    _suppressWatchUpdates = true;
     try {
       await sourceRepo.saveSources(updated);
       if (!_isAlive) return;
-      await refresh();
-      if (!_isAlive) return;
-      state = state.copyWith(
+      _applyUpdatedSourcesInState(
+        updated,
         statusMessage:
             '已${enabled ? "启用" : "禁用"} ${updated.length} 个书源',
       );
     } catch (error) {
       if (!_isAlive) return;
       state = state.copyWith(errorMessage: _formatError(error));
+    } finally {
+      _suppressWatchUpdates = false;
     }
   }
 
@@ -594,13 +651,16 @@ class SourcesController extends Notifier<SourcesState> {
   Future<void> deleteSource(String sourceId) async {
     if (!_isAlive) return;
     final sourceRepo = ref.read(sourceRepositoryProvider);
+    _suppressWatchUpdates = true;
     try {
       await sourceRepo.deleteSource(sourceId);
       if (!_isAlive) return;
-      await refresh();
+      _removeSourcesFromState(<String>{sourceId});
     } catch (error) {
       if (!_isAlive) return;
       state = state.copyWith(errorMessage: _formatError(error));
+    } finally {
+      _suppressWatchUpdates = false;
     }
   }
 
@@ -609,21 +669,28 @@ class SourcesController extends Notifier<SourcesState> {
     if (!_isAlive || state.selectedIds.isEmpty) return;
     final sourceRepo = ref.read(sourceRepositoryProvider);
     final ids = state.selectedIds.toList(growable: false);
+    final deletedIds = <String>{};
+    _suppressWatchUpdates = true;
     try {
       for (final id in ids) {
         if (!_isAlive) return;
         await sourceRepo.deleteSource(id);
+        deletedIds.add(id);
       }
       if (!_isAlive) return;
-      await refresh();
-      if (!_isAlive) return;
-      state = state.copyWith(
-        selectedIds: const <String>{},
+      _removeSourcesFromState(
+        deletedIds,
+        clearSelection: true,
         statusMessage: '已删除 ${ids.length} 个书源',
       );
     } catch (error) {
       if (!_isAlive) return;
+      if (deletedIds.isNotEmpty) {
+        _removeSourcesFromState(deletedIds);
+      }
       state = state.copyWith(errorMessage: _formatError(error));
+    } finally {
+      _suppressWatchUpdates = false;
     }
   }
 
@@ -695,13 +762,16 @@ class SourcesController extends Notifier<SourcesState> {
 
   Future<void> _saveUpdatedSource(BookSource source) async {
     final sourceRepo = ref.read(sourceRepositoryProvider);
+    _suppressWatchUpdates = true;
     try {
       await sourceRepo.saveSource(source);
       if (!_isAlive) return;
-      await refresh();
+      _applyUpdatedSourcesInState(<BookSource>[source]);
     } catch (error) {
       if (!_isAlive) return;
       state = state.copyWith(errorMessage: _formatError(error));
+    } finally {
+      _suppressWatchUpdates = false;
     }
   }
 

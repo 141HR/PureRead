@@ -144,22 +144,28 @@ class _SourcesManageTabState extends ConsumerState<_SourcesManageTab> {
                     hintText: '搜索书源名称、域名或分组...',
                     prefixIcon: const Icon(Icons.search, size: 18),
                     border: const OutlineInputBorder(),
-                    suffixIcon: _searchController.text.isNotEmpty
-                        ? IconButton(
-                            tooltip: '清空',
-                            onPressed: () {
-                              _searchController.clear();
-                              controller.setSearchQuery('');
-                              setState(() {});
-                            },
-                            icon: const Icon(Icons.close, size: 16),
-                          )
-                        : null,
+                    suffixIconConstraints: const BoxConstraints(
+                      minWidth: 0,
+                      minHeight: 0,
+                    ),
+                    suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _searchController,
+                      builder: (context, value, _) {
+                        if (value.text.isEmpty) {
+                          return const SizedBox.shrink();
+                        }
+                        return IconButton(
+                          tooltip: '清空',
+                          onPressed: () {
+                            _searchController.clear();
+                            controller.setSearchQuery('');
+                          },
+                          icon: const Icon(Icons.close, size: 16),
+                        );
+                      },
+                    ),
                   ),
-                  onChanged: (value) {
-                    controller.setSearchQuery(value);
-                    setState(() {});
-                  },
+                  onChanged: controller.setSearchQuery,
                 ),
               ),
               FilledButton.tonalIcon(
@@ -677,12 +683,13 @@ class _SourceDebugTabState extends ConsumerState<_SourceDebugTab> {
 
   @override
   Widget build(BuildContext context) {
-    final sourcesState = ref.watch(sourcesControllerProvider);
+    final availableSources = ref.watch(
+      sourcesControllerProvider.select((s) => s.sources),
+    );
     final debugState = ref.watch(sourceDebugControllerProvider);
     final debugController = ref.read(sourceDebugControllerProvider.notifier);
     final theme = Theme.of(context);
 
-    final availableSources = sourcesState.sources;
     final hasSelected =
         debugState.selectedSourceId != null &&
         availableSources.any((s) => s.id == debugState.selectedSourceId);
@@ -1866,15 +1873,7 @@ class _SourceGroupFilterBarState extends State<_SourceGroupFilterBar> {
   @override
   Widget build(BuildContext context) {
     final groupCounts = widget.state.groupCounts;
-    final sorted = groupCounts.keys.toList()
-      ..sort((a, b) {
-        final countCmp = (groupCounts[b] ?? 0).compareTo(groupCounts[a] ?? 0);
-        if (countCmp != 0) return countCmp;
-        if (a == '默认' && b != '默认') return 1;
-        if (b == '默认' && a != '默认') return -1;
-        return a.compareTo(b);
-      });
-    final groups = <String>['全部', ...sorted];
+    final groups = widget.state.groups;
     final selected = widget.state.selectedGroup;
     final displayGroups = <String>[
       if (groups.isNotEmpty) groups.first,
@@ -1989,11 +1988,9 @@ class _AllSourceGroupsDialogState extends State<_AllSourceGroupsDialog> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final query = _queryController.text.trim().toLowerCase();
-    final filteredGroups = widget.state.groups.where((g) {
-      if (query.isEmpty) return true;
-      return g.toLowerCase().contains(query);
-    }).toList();
+    final allGroups = widget.state.groups;
+    final groupCounts = widget.state.groupCounts;
+    final totalSourceCount = widget.state.sources.length;
 
     return Dialog(
       child: ConstrainedBox(
@@ -2027,50 +2024,70 @@ class _AllSourceGroupsDialogState extends State<_AllSourceGroupsDialog> {
                   hintText: '筛选分组名称...',
                   prefixIcon: const Icon(Icons.search, size: 18),
                   border: const OutlineInputBorder(),
-                  suffixIcon: _queryController.text.isNotEmpty
-                      ? IconButton(
-                          tooltip: '清空',
-                          onPressed: () {
-                            _queryController.clear();
-                            setState(() {});
-                          },
-                          icon: const Icon(Icons.close, size: 16),
-                        )
-                      : null,
+                  suffixIconConstraints: const BoxConstraints(
+                    minWidth: 0,
+                    minHeight: 0,
+                  ),
+                  suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _queryController,
+                    builder: (context, value, _) {
+                      if (value.text.isEmpty) {
+                        return const SizedBox.shrink();
+                      }
+                      return IconButton(
+                        tooltip: '清空',
+                        onPressed: _queryController.clear,
+                        icon: const Icon(Icons.close, size: 16),
+                      );
+                    },
+                  ),
                 ),
-                onChanged: (_) => setState(() {}),
               ),
               const SizedBox(height: 12),
               Expanded(
-                child: filteredGroups.isEmpty
-                    ? Center(
+                child: ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _queryController,
+                  builder: (context, value, _) {
+                    final query = value.text.trim().toLowerCase();
+                    final filteredGroups = query.isEmpty
+                        ? allGroups
+                        : allGroups
+                              .where((g) => g.toLowerCase().contains(query))
+                              .toList(growable: false);
+
+                    if (filteredGroups.isEmpty) {
+                      return Center(
                         child: Text(
                           '未找到匹配分组',
                           style: theme.textTheme.bodyMedium?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
                         ),
-                      )
-                    : SingleChildScrollView(
-                        child: Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (final group in filteredGroups)
-                              ChoiceChip(
-                                visualDensity: VisualDensity.compact,
-                                label: Text(
-                                  '$group (${widget.state.countForGroup(group)})',
-                                ),
-                                selected: widget.state.selectedGroup == group,
-                                onSelected: (_) {
-                                  widget.onSelectGroup(group);
-                                  Navigator.of(context).pop();
-                                },
+                      );
+                    }
+
+                    return SingleChildScrollView(
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final group in filteredGroups)
+                            ChoiceChip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(
+                                '$group (${group == '全部' ? totalSourceCount : (groupCounts[group] ?? 0)})',
                               ),
-                          ],
-                        ),
+                              selected: widget.state.selectedGroup == group,
+                              onSelected: (_) {
+                                widget.onSelectGroup(group);
+                                Navigator.of(context).pop();
+                              },
+                            ),
+                        ],
                       ),
+                    );
+                  },
+                ),
               ),
             ],
           ),
