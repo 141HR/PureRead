@@ -23,6 +23,8 @@ class _FakeBookRepository implements BookRepository {
     }
   }
 
+  Future<void> close() => _controller.close();
+
   @override
   Stream<List<Book>> watchBooks({String? groupId}) async* {
     yield await listBooks(groupId: groupId);
@@ -196,6 +198,7 @@ void main() {
 
     setUp(() {
       bookRepo = _FakeBookRepository();
+      addTearDown(bookRepo.close);
       themeRepo = _FakeThemeRepository();
       platformBridge = _FakePlatformBridge();
     });
@@ -388,5 +391,157 @@ void main() {
       expect(state.errorMessage, contains('corrupt.txt'));
       expect(state.errorMessage, contains('未知文本编码'));
     });
+
+    test(
+      'uses BookRepositoryExtension batch methods and guards out-of-order reloads via _loadEpoch',
+      () async {
+        final extRepo = _SpyBatchBookRepository();
+        addTearDown(extRepo.close);
+
+        final now = DateTime.utc(2026, 12, 2);
+        extRepo.books['b1'] = makeBook(id: 'b1', title: 'Book 1');
+        extRepo.books['b2'] = makeBook(id: 'b2', title: 'Book 2');
+        extRepo.books['b3'] = makeBook(id: 'b3', title: 'Book 3');
+        extRepo.progress['b1'] = ReadingProgress(
+          bookId: 'b1',
+          chapterIndex: 5,
+          updatedAt: now,
+        );
+        extRepo.progress['b2'] = ReadingProgress(
+          bookId: 'b2',
+          chapterIndex: 8,
+          updatedAt: now,
+        );
+
+        final container = ProviderContainer(
+          overrides: [
+            bookRepositoryProvider.overrideWithValue(extRepo),
+            themeRepositoryProvider.overrideWithValue(themeRepo),
+            platformBridgeProvider.overrideWithValue(platformBridge),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        container.read(bookshelfControllerProvider);
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+
+        final loadedState = container.read(bookshelfControllerProvider);
+        expect(loadedState.progressByBookId['b1']?.chapterIndex, 5);
+        expect(loadedState.progressByBookId['b2']?.chapterIndex, 8);
+        expect(extRepo.listAllProgressCalls, greaterThanOrEqualTo(1));
+        expect(extRepo.getProgressCalls, 0);
+
+        final controller = container.read(bookshelfControllerProvider.notifier);
+        await controller.moveBooksToGroup(<String>['b1', 'b2'], 'grp_1');
+        expect(extRepo.moveBooksToGroupCalls, 1);
+        expect(extRepo.saveBookCalls, 0);
+        expect(extRepo.books['b1']?.groupId, 'grp_1');
+        expect(extRepo.books['b2']?.groupId, 'grp_1');
+
+        await controller.deleteBooks(<String>['b1', 'b2']);
+        expect(extRepo.deleteBooksCalls, 1);
+        expect(extRepo.deleteBookCalls, 0);
+        expect(
+          container.read(bookshelfControllerProvider).books.map((b) => b.id),
+          equals(<String>['b3']),
+        );
+
+        // Simulate out-of-order reload: first refresh hangs on listBooks while
+        // a newer refresh supersedes it and completes first.
+        final slowListCompleter = Completer<List<Book>>();
+        extRepo.nextListBooksHook = () => slowListCompleter.future;
+        final slowRefresh = controller.refresh();
+
+        extRepo.books['b4'] = makeBook(id: 'b4', title: 'Newer Book 4');
+        extRepo.nextListBooksHook = null;
+        await controller.refresh();
+        expect(
+          container.read(bookshelfControllerProvider).books.map((b) => b.id),
+          contains('b4'),
+        );
+
+        // Even when the stale slow refresh resolves with older books, _loadEpoch
+        // drops it instead of overwriting newer state.
+        slowListCompleter.complete(<Book>[makeBook(id: 'stale', title: 'Stale')]);
+        await slowRefresh;
+        final finalIds = container
+            .read(bookshelfControllerProvider)
+            .books
+            .map((b) => b.id)
+            .toSet();
+        expect(finalIds, containsAll(<String>['b3', 'b4']));
+        expect(finalIds, isNot(contains('stale')));
+      },
+    );
   });
+}
+
+class _SpyBatchBookRepository extends _FakeBookRepository
+    implements BookRepositoryExtension {
+  int listAllProgressCalls = 0;
+  int getProgressCalls = 0;
+  int deleteBooksCalls = 0;
+  int deleteBookCalls = 0;
+  int moveBooksToGroupCalls = 0;
+  int saveBookCalls = 0;
+  Future<List<Book>> Function()? nextListBooksHook;
+
+  @override
+  Future<List<Book>> listBooks({String? groupId}) async {
+    final hook = nextListBooksHook;
+    if (hook != null) {
+      return hook();
+    }
+    return super.listBooks(groupId: groupId);
+  }
+
+  @override
+  Future<ReadingProgress?> getProgress(String bookId) {
+    getProgressCalls++;
+    return super.getProgress(bookId);
+  }
+
+  @override
+  Future<void> saveBook(Book book) {
+    saveBookCalls++;
+    return super.saveBook(book);
+  }
+
+  @override
+  Future<void> deleteBook(String bookId) {
+    deleteBookCalls++;
+    return super.deleteBook(bookId);
+  }
+
+  @override
+  Future<Map<String, ReadingProgress>> listAllProgress() async {
+    listAllProgressCalls++;
+    return Map<String, ReadingProgress>.from(progress);
+  }
+
+  @override
+  Future<void> deleteBooks(List<String> bookIds) async {
+    deleteBooksCalls++;
+    for (final id in bookIds) {
+      books.remove(id);
+      chapters.remove(id);
+      progress.remove(id);
+      bookmarks.remove(id);
+    }
+    emit();
+  }
+
+  @override
+  Future<void> moveBooksToGroup(List<String> bookIds, String? groupId) async {
+    moveBooksToGroupCalls++;
+    final now = DateTime.now().toUtc();
+    for (final id in bookIds) {
+      final existing = books[id];
+      if (existing == null) continue;
+      books[id] = groupId == null
+          ? existing.copyWith(clearGroupId: true, updatedAt: now)
+          : existing.copyWith(groupId: groupId, updatedAt: now);
+    }
+    emit();
+  }
 }

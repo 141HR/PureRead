@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -18,6 +19,9 @@ import 'epub_xhtml_extractor.dart';
 /// Hard limits guarding against decompression bombs and pathological archives.
 const int _kMaxArchiveEntries = 20000;
 const int _kMaxEntryBytes = 128 * 1024 * 1024;
+const int _kMaxTotalArchiveBytes = 1024 * 1024 * 1024;
+const int _kMaxCachedInlineImageBytesTotal = 8 * 1024 * 1024;
+const int _kMaxCachedSingleInlineImageBytes = 2 * 1024 * 1024;
 
 /// Pure-Dart, `Isolate.run`-safe EPUB 2/3 ZIP container & package parser.
 ///
@@ -45,6 +49,7 @@ class EpubContainerParser {
     required String epubHref,
     String? stopFragment,
     List<String> stopFragments = const <String>[],
+    bool extractImages = true,
   }) {
     return Isolate.run(
       () => readChapterTextFromFileSync(
@@ -52,6 +57,7 @@ class EpubContainerParser {
         epubHref: epubHref,
         stopFragment: stopFragment,
         stopFragments: stopFragments,
+        extractImages: extractImages,
       ),
     );
   }
@@ -70,69 +76,42 @@ class EpubContainerParser {
     );
   }
 
-  /// Synchronous isolate-safe EPUB file parser using streaming ZIP directory
-  /// reads (`InputFileStream` + `ZipDecoder.decodeStream`).
+  /// Synchronous isolate-safe EPUB file parser using central-directory header
+  /// indexing (`ZipDirectory.headers(..., files: false)`) and direct entry reads.
   static EpubParsedBook parseFileSync(
     String filePath, {
     bool extractCover = true,
   }) {
-    _ensureReadableFileSync(filePath);
-    final fileSizeBytes = File(filePath).lengthSync();
-    final fileHash = EpubPathUtils.computeFastFileHashSync(filePath);
+    return _runZipFileSync(
+      filePath,
+      step: 'detail',
+      action: (index) {
+        final fileHash = EpubPathUtils.computeFastFileHashSync(filePath);
+        return parseFromZipIndex(
+          index,
+          fileHash: fileHash,
+          fileSizeBytes: index.fileSize,
+          extractCover: extractCover,
+        );
+      },
+    );
+  }
 
-    InputFileStream? input;
-    Archive? archive;
-    try {
-      input = InputFileStream(filePath);
-      archive = ZipDecoder().decodeStream(input, verify: true);
-      return _parseArchive(
-        archive,
-        filePath: filePath,
-        fileSizeBytes: fileSizeBytes,
-        fileHash: fileHash,
-        extractCover: extractCover,
-      );
-    } on AppFailure {
-      rethrow;
-    } on FileSystemException catch (e, st) {
-      throw FileAccessFailure(
-        message: 'Failed to read EPUB file: ${e.message}',
-        filePath: filePath,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on ArchiveException catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Malformed or non-EPUB ZIP archive: ${e.message}',
-        step: 'detail',
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on XmlException catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Malformed XML in EPUB package: ${e.message}',
-        step: 'detail',
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on FormatException catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Malformed EPUB archive payload: ${e.message}',
-        step: 'detail',
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on RangeError catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Truncated or corrupted EPUB ZIP structure: $e',
-        step: 'detail',
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } finally {
-      archive?.clearSync();
-      input?.closeSync();
-    }
+  /// Parses an EPUB container from a pre-indexed [EpubZipArchiveIndex] with an
+  /// active [InputFileStream] bound via [EpubZipArchiveIndex.runWithStream].
+  static EpubParsedBook parseFromZipIndex(
+    EpubZipArchiveIndex index, {
+    required String fileHash,
+    int? fileSizeBytes,
+    bool extractCover = true,
+  }) {
+    return _parseArchive(
+      index._view,
+      filePath: index.filePath,
+      fileSizeBytes: fileSizeBytes ?? index.fileSize,
+      fileHash: fileHash,
+      extractCover: extractCover,
+    );
   }
 
   /// Parses an in-memory EPUB ZIP byte buffer.
@@ -150,8 +129,9 @@ class EpubContainerParser {
     Archive? archive;
     try {
       archive = ZipDecoder().decodeBytes(bytes, verify: true);
+      final index = _MemoryArchiveIndex.fromArchive(archive);
       return _parseArchive(
-        archive,
+        index,
         filePath: filePath,
         fileSizeBytes: bytes.length,
         fileHash: EpubPathUtils.computeFastBytesHash(bytes),
@@ -199,56 +179,38 @@ class EpubContainerParser {
     required String epubHref,
     String? stopFragment,
     List<String> stopFragments = const <String>[],
+    bool extractImages = true,
   }) {
-    _ensureReadableFileSync(filePath);
-    InputFileStream? input;
-    Archive? archive;
-    try {
-      input = InputFileStream(filePath);
-      archive = ZipDecoder().decodeStream(input, verify: true);
-      return _readChapterFromArchive(
-        archive,
+    return _runZipFileSync(
+      filePath,
+      step: 'content',
+      rule: epubHref,
+      action: (index) => readChapterTextFromZipIndex(
+        index,
         epubHref: epubHref,
         stopFragment: stopFragment,
         stopFragments: stopFragments,
-      );
-    } on AppFailure {
-      rethrow;
-    } on FileSystemException catch (e, st) {
-      throw FileAccessFailure(
-        message: 'Failed to read EPUB file: ${e.message}',
-        filePath: filePath,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on ArchiveException catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Corrupted EPUB ZIP while reading chapter: ${e.message}',
-        step: 'content',
-        rule: epubHref,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on FormatException catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Malformed EPUB chapter payload: ${e.message}',
-        step: 'content',
-        rule: epubHref,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on RangeError catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Corrupted EPUB ZIP entry: $e',
-        step: 'content',
-        rule: epubHref,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } finally {
-      archive?.clearSync();
-      input?.closeSync();
-    }
+        extractImages: extractImages,
+      ),
+    );
+  }
+
+  /// Extracts text for [epubHref] from a pre-indexed [EpubZipArchiveIndex]
+  /// with an active stream attached via [EpubZipArchiveIndex.runWithStream].
+  static String readChapterTextFromZipIndex(
+    EpubZipArchiveIndex index, {
+    required String epubHref,
+    String? stopFragment,
+    List<String> stopFragments = const <String>[],
+    bool extractImages = true,
+  }) {
+    return _readChapterFromArchive(
+      index._view,
+      epubHref: epubHref,
+      stopFragment: stopFragment,
+      stopFragments: stopFragments,
+      extractImages: extractImages,
+    );
   }
 
   /// Reads and extracts a single chapter [epubHref] from in-memory EPUB bytes.
@@ -257,6 +219,7 @@ class EpubContainerParser {
     required String epubHref,
     String? stopFragment,
     List<String> stopFragments = const <String>[],
+    bool extractImages = true,
   }) {
     if (epubBytes.isEmpty) {
       throw const SourceParseFailure(
@@ -267,11 +230,13 @@ class EpubContainerParser {
     Archive? archive;
     try {
       archive = ZipDecoder().decodeBytes(epubBytes, verify: true);
+      final index = _MemoryArchiveIndex.fromArchive(archive);
       return _readChapterFromArchive(
-        archive,
+        index,
         epubHref: epubHref,
         stopFragment: stopFragment,
         stopFragments: stopFragments,
+        extractImages: extractImages,
       );
     } on AppFailure {
       rethrow;
@@ -297,51 +262,30 @@ class EpubContainerParser {
     _ensureReadableFileSync(filePath);
     if (archivePath.trim().isEmpty) return null;
 
-    InputFileStream? input;
-    Archive? archive;
-    try {
-      input = InputFileStream(filePath);
-      archive = ZipDecoder().decodeStream(input, verify: true);
-      final entry = _findEntryByArchivePath(archive, archivePath);
-      if (entry == null) return null;
-      return _readEntryBytesSafe(entry);
-    } on AppFailure {
-      rethrow;
-    } on FileSystemException catch (e, st) {
-      throw FileAccessFailure(
-        message: 'Failed to read EPUB file: ${e.message}',
-        filePath: filePath,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on ArchiveException catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Corrupted EPUB ZIP while reading asset: ${e.message}',
-        step: 'content',
-        rule: archivePath,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on FormatException catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Malformed EPUB asset payload: ${e.message}',
-        step: 'content',
-        rule: archivePath,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on RangeError catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Corrupted EPUB ZIP asset entry: $e',
-        step: 'content',
-        rule: archivePath,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } finally {
-      archive?.clearSync();
-      input?.closeSync();
+    return _runZipFileSync(
+      filePath,
+      step: 'content',
+      rule: archivePath,
+      action: (index) => readEntryBytesFromZipIndex(
+        index,
+        archivePath: archivePath,
+      ),
+    );
+  }
+
+  /// Reads raw bytes for [archivePath] from a pre-indexed [EpubZipArchiveIndex]
+  /// with an active stream attached via [EpubZipArchiveIndex.runWithStream].
+  static Uint8List? readEntryBytesFromZipIndex(
+    EpubZipArchiveIndex index, {
+    required String archivePath,
+  }) {
+    final entry = _findEntryByArchivePath(index._view, archivePath);
+    if (entry == null) return null;
+    final bytes = entry.readBytesSafe();
+    if (bytes != null && _isRasterImagePath(entry.normalizedPath)) {
+      index._view.cacheInlineImageBytes(entry.normalizedPath, bytes);
     }
+    return bytes;
   }
 
   /// Reads raw bytes for a single archive entry [archivePath] from in-memory
@@ -360,9 +304,10 @@ class EpubContainerParser {
     Archive? archive;
     try {
       archive = ZipDecoder().decodeBytes(epubBytes, verify: true);
-      final entry = _findEntryByArchivePath(archive, archivePath);
+      final index = _MemoryArchiveIndex.fromArchive(archive);
+      final entry = _findEntryByArchivePath(index, archivePath);
       if (entry == null) return null;
-      return _readEntryBytesSafe(entry);
+      return entry.readBytesSafe();
     } on AppFailure {
       rethrow;
     } on ArchiveException catch (e, st) {
@@ -378,13 +323,76 @@ class EpubContainerParser {
     }
   }
 
-  static _IndexedArchiveEntry? _findEntryByArchivePath(
-    Archive archive,
+  static T _runZipFileSync<T>(
+    String filePath, {
+    required String step,
+    String? rule,
+    required T Function(EpubZipArchiveIndex index) action,
+  }) {
+    _ensureReadableFileSync(filePath);
+    InputFileStream? input;
+    try {
+      final stat = File(filePath).statSync();
+      input = InputFileStream(filePath);
+      final index = EpubZipArchiveIndex.fromStream(
+        input,
+        filePath: filePath,
+        fileSize: stat.size,
+        modifiedMs: stat.modified.millisecondsSinceEpoch,
+      );
+      return index.runWithStream(input, () => action(index));
+    } on AppFailure {
+      rethrow;
+    } on FileSystemException catch (e, st) {
+      throw FileAccessFailure(
+        message: 'Failed to read EPUB file: ${e.message}',
+        filePath: filePath,
+        cause: e.toString(),
+        stackTrace: StackTrace.fromString(st.toString()),
+      );
+    } on ArchiveException catch (e, st) {
+      throw SourceParseFailure(
+        message: 'Malformed or corrupted EPUB ZIP archive: ${e.message}',
+        step: step,
+        rule: rule,
+        cause: e.toString(),
+        stackTrace: StackTrace.fromString(st.toString()),
+      );
+    } on XmlException catch (e, st) {
+      throw SourceParseFailure(
+        message: 'Malformed XML in EPUB package: ${e.message}',
+        step: step,
+        rule: rule,
+        cause: e.toString(),
+        stackTrace: StackTrace.fromString(st.toString()),
+      );
+    } on FormatException catch (e, st) {
+      throw SourceParseFailure(
+        message: 'Malformed EPUB archive payload: ${e.message}',
+        step: step,
+        rule: rule,
+        cause: e.toString(),
+        stackTrace: StackTrace.fromString(st.toString()),
+      );
+    } on RangeError catch (e, st) {
+      throw SourceParseFailure(
+        message: 'Truncated or corrupted EPUB ZIP structure: $e',
+        step: step,
+        rule: rule,
+        cause: e.toString(),
+        stackTrace: StackTrace.fromString(st.toString()),
+      );
+    } finally {
+      input?.closeSync();
+    }
+  }
+
+  static _EpubArchiveEntry? _findEntryByArchivePath(
+    _EpubArchiveIndex index,
     String archivePath,
   ) {
     final trimmed = archivePath.trim();
     if (trimmed.isEmpty) return null;
-    final index = _ArchiveIndex.fromArchive(archive);
     final rawNorm = EpubPathUtils.normalizeArchivePath(trimmed);
     final decodedNorm = EpubPathUtils.normalizeArchivePath(
       EpubPathUtils.safeUrlDecode(trimmed),
@@ -418,10 +426,11 @@ class EpubContainerParser {
   }
 
   static String _readChapterFromArchive(
-    Archive archive, {
+    _EpubArchiveIndex index, {
     required String epubHref,
     String? stopFragment,
     List<String> stopFragments = const <String>[],
+    bool extractImages = true,
   }) {
     final trimmedHref = epubHref.trim();
     if (trimmedHref.isEmpty) {
@@ -431,7 +440,6 @@ class EpubContainerParser {
       );
     }
 
-    final index = _ArchiveIndex.fromArchive(archive);
     final split = EpubPathUtils.splitHref(trimmedHref);
     final rawPath = split.path;
     final decodedPath = EpubPathUtils.normalizeArchivePath(
@@ -441,11 +449,12 @@ class EpubContainerParser {
 
     var entry = index.findAny(<String>[decodedPath, rawNormPath]);
     if (entry == null) {
-      // Fallback: caller may have supplied an OPF-relative href; locate OPF
-      // and resolve relative to its folder.
-      final opf = _locateOpf(index, throwIfMissing: false);
-      if (opf != null) {
-        final resolved = EpubPathUtils.resolveHref(opf.path, rawPath);
+      // Fallback: caller may have supplied an OPF-relative href; reuse cached
+      // OPF path or locate OPF and resolve relative to its folder.
+      final opfPath = index.cachedOpfPath ??
+          _locateOpf(index, throwIfMissing: false)?.path;
+      if (opfPath != null) {
+        final resolved = EpubPathUtils.resolveHref(opfPath, rawPath);
         entry = index.findAny(<String>[
           resolved.archivePath,
           resolved.rawArchivePath,
@@ -461,63 +470,78 @@ class EpubContainerParser {
       );
     }
 
-    final bytes = _readEntryBytes(entry);
+    final bytes = entry.readBytes();
     final chapterPath = entry.normalizedPath;
-    final probedDimsCache = <String, ({int width, int height})?>{};
 
     return EpubXhtmlExtractor.extractText(
       bytes,
       fragment: split.fragment,
       stopFragment: stopFragment,
       stopFragments: stopFragments,
-      onImage: (rawSrc, alt) {
-        final trimmedSrc = rawSrc.trim();
-        if (trimmedSrc.isEmpty ||
-            trimmedSrc.startsWith('#') ||
-            _isExternalImageUri(trimmedSrc)) {
-          return null;
-        }
-        final resolved = EpubPathUtils.resolveHref(chapterPath, trimmedSrc);
-        final imgEntry = index.findAny(<String>[
-          resolved.archivePath,
-          resolved.rawArchivePath,
-        ]);
-        if (imgEntry == null) {
-          return null;
-        }
-        final imgPath = imgEntry.normalizedPath;
-        if (imgPath.toLowerCase().endsWith('.svg')) {
-          return null;
-        }
-        final ({int width, int height})? dims;
-        if (probedDimsCache.containsKey(imgPath)) {
-          dims = probedDimsCache[imgPath];
-        } else {
-          final imgBytes = _readEntryBytesSafe(imgEntry);
-          if (imgBytes == null || imgBytes.isEmpty) {
-            return null;
-          }
-          dims = EpubImageProbe.probeDimensions(imgBytes);
-          probedDimsCache[imgPath] = dims;
-        }
-        return InlineImageMarker.encode(
-          archivePath: imgPath,
-          width: dims?.width ?? 0,
-          height: dims?.height ?? 0,
-          alt: alt,
-        );
-      },
+      onImage: !extractImages
+          ? null
+          : (rawSrc, alt) {
+              final trimmedSrc = rawSrc.trim();
+              if (trimmedSrc.isEmpty ||
+                  trimmedSrc.startsWith('#') ||
+                  _isExternalImageUri(trimmedSrc)) {
+                return null;
+              }
+              final resolved =
+                  EpubPathUtils.resolveHref(chapterPath, trimmedSrc);
+              final imgEntry = index.findAny(<String>[
+                resolved.archivePath,
+                resolved.rawArchivePath,
+              ]);
+              if (imgEntry == null) {
+                return null;
+              }
+              final imgPath = imgEntry.normalizedPath;
+              if (imgPath.toLowerCase().endsWith('.svg')) {
+                return null;
+              }
+              final cachedProbe = index.getCachedImageProbe(imgPath);
+              if (cachedProbe != null) {
+                if (!cachedProbe.valid) return null;
+                return InlineImageMarker.encode(
+                  archivePath: imgPath,
+                  width: cachedProbe.width,
+                  height: cachedProbe.height,
+                  alt: alt,
+                );
+              }
+              final imgBytes = imgEntry.readBytesSafe();
+              if (imgBytes == null || imgBytes.isEmpty) {
+                index.cacheImageProbe(imgPath, valid: false);
+                return null;
+              }
+              final dims = EpubImageProbe.probeDimensions(imgBytes);
+              final width = dims?.width ?? 0;
+              final height = dims?.height ?? 0;
+              index.cacheImageProbe(
+                imgPath,
+                valid: true,
+                width: width,
+                height: height,
+              );
+              index.cacheInlineImageBytes(imgPath, imgBytes);
+              return InlineImageMarker.encode(
+                archivePath: imgPath,
+                width: width,
+                height: height,
+                alt: alt,
+              );
+            },
     );
   }
 
   static EpubParsedBook _parseArchive(
-    Archive archive, {
+    _EpubArchiveIndex index, {
     required String filePath,
     required int fileSizeBytes,
     required String fileHash,
     required bool extractCover,
   }) {
-    final index = _ArchiveIndex.fromArchive(archive);
     if (index.isEmpty) {
       throw const SourceParseFailure(
         message: 'EPUB ZIP archive contains no files',
@@ -593,14 +617,25 @@ class EpubContainerParser {
   }
 
   static ({String path, XmlDocument document})? _locateOpf(
-    _ArchiveIndex index, {
+    _EpubArchiveIndex index, {
     required bool throwIfMissing,
   }) {
+    final cachedPath = index.cachedOpfPath;
+    if (cachedPath != null) {
+      final cachedEntry = index.find(cachedPath);
+      if (cachedEntry != null) {
+        final parsed = _tryParseOpfEntry(cachedEntry);
+        if (parsed != null) {
+          return (path: cachedEntry.normalizedPath, document: parsed);
+        }
+      }
+    }
+
     final containerEntry = index.find('META-INF/container.xml');
     if (containerEntry != null) {
       try {
         final containerXml = EpubXhtmlExtractor.decodeBytesToString(
-          _readEntryBytes(containerEntry),
+          containerEntry.readBytes(),
         );
         final doc = XmlDocument.parse(containerXml);
         final rootfiles = doc
@@ -630,6 +665,7 @@ class EpubContainerParser {
           if (entry != null) {
             final parsedOpf = _tryParseOpfEntry(entry);
             if (parsedOpf != null) {
+              index.cachedOpfPath = entry.normalizedPath;
               return (path: entry.normalizedPath, document: parsedOpf);
             }
           }
@@ -658,6 +694,7 @@ class EpubContainerParser {
     for (final entry in opfEntries) {
       final doc = _tryParseOpfEntry(entry);
       if (doc != null) {
+        index.cachedOpfPath = entry.normalizedPath;
         return (path: entry.normalizedPath, document: doc);
       }
     }
@@ -671,10 +708,10 @@ class EpubContainerParser {
     return null;
   }
 
-  static XmlDocument? _tryParseOpfEntry(_IndexedArchiveEntry entry) {
+  static XmlDocument? _tryParseOpfEntry(_EpubArchiveEntry entry) {
     try {
       final xmlText = EpubXhtmlExtractor.decodeBytesToString(
-        _readEntryBytes(entry),
+        entry.readBytes(),
       );
       if (xmlText.trim().isEmpty) return null;
       final doc = XmlDocument.parse(xmlText);
@@ -783,7 +820,7 @@ class EpubContainerParser {
   }) _parseManifest(
     XmlElement? manifestEl, {
     required String opfPath,
-    required _ArchiveIndex index,
+    required _EpubArchiveIndex index,
   }) {
     final items = <EpubManifestItem>[];
     final byId = <String, EpubManifestItem>{};
@@ -853,7 +890,7 @@ class EpubContainerParser {
   }
 
   static EpubCoverData? _extractCover({
-    required _ArchiveIndex index,
+    required _EpubArchiveIndex index,
     required String opfPath,
     required List<EpubManifestItem> manifest,
     required Map<String, EpubManifestItem> byId,
@@ -974,12 +1011,12 @@ class EpubContainerParser {
   }
 
   static EpubCoverData? _extractCoverFromHtmlEntry({
-    required _ArchiveIndex index,
+    required _EpubArchiveIndex index,
     required String htmlPath,
   }) {
     final entry = index.find(htmlPath);
     if (entry == null) return null;
-    final bytes = _readEntryBytesSafe(entry);
+    final bytes = entry.readBytesSafe();
     if (bytes == null || bytes.isEmpty) return null;
     final htmlText = EpubXhtmlExtractor.decodeBytesToString(bytes);
     final imgSrc = _extractFirstImageSrc(htmlText);
@@ -994,10 +1031,10 @@ class EpubContainerParser {
   }
 
   static EpubCoverData? _coverFromEntry(
-    _IndexedArchiveEntry entry, {
+    _EpubArchiveEntry entry, {
     required String? mediaType,
   }) {
-    final bytes = _readEntryBytesSafe(entry);
+    final bytes = entry.readBytesSafe();
     if (bytes == null || bytes.isEmpty) return null;
     final ext = EpubPathUtils.inferImageExtension(
       archivePath: entry.normalizedPath,
@@ -1041,7 +1078,7 @@ class EpubContainerParser {
   }
 
   static List<EpubChapterEntry> _buildChapters({
-    required _ArchiveIndex index,
+    required _EpubArchiveIndex index,
     required String opfPath,
     required String bookTitle,
     required List<EpubManifestItem> manifest,
@@ -1120,11 +1157,11 @@ class EpubContainerParser {
   }
 
   static List<EpubChapterEntry> _parseNavChapters({
-    required _IndexedArchiveEntry navEntry,
+    required _EpubArchiveEntry navEntry,
     required String opfPath,
-    required _ArchiveIndex index,
+    required _EpubArchiveIndex index,
   }) {
-    final bytes = _readEntryBytesSafe(navEntry);
+    final bytes = navEntry.readBytesSafe();
     if (bytes == null || bytes.isEmpty) return const <EpubChapterEntry>[];
 
     final htmlText = EpubXhtmlExtractor.decodeBytesToString(bytes);
@@ -1260,11 +1297,11 @@ class EpubContainerParser {
   }
 
   static List<EpubChapterEntry> _parseNcxChapters({
-    required _IndexedArchiveEntry ncxEntry,
+    required _EpubArchiveEntry ncxEntry,
     required String opfPath,
-    required _ArchiveIndex index,
+    required _EpubArchiveIndex index,
   }) {
-    final bytes = _readEntryBytesSafe(ncxEntry);
+    final bytes = ncxEntry.readBytesSafe();
     if (bytes == null || bytes.isEmpty) return const <EpubChapterEntry>[];
 
     final ncxText = EpubXhtmlExtractor.decodeBytesToString(bytes);
@@ -1333,7 +1370,7 @@ class EpubContainerParser {
     required String ncxText,
     required String ncxPath,
     required String opfPath,
-    required _ArchiveIndex index,
+    required _EpubArchiveIndex index,
   }) {
     final doc = html_parser.parse(ncxText);
     final navMap = doc.querySelector('navmap');
@@ -1391,7 +1428,7 @@ class EpubContainerParser {
 
   static ({String archivePath, String? fragment, String epubHref})
   _resolveTocHref({
-    required _ArchiveIndex index,
+    required _EpubArchiveIndex index,
     required String tocFilePath,
     required String opfPath,
     required String rawHref,
@@ -1436,14 +1473,14 @@ class EpubContainerParser {
   }
 
   static String _inferSpineChapterTitle({
-    required _ArchiveIndex index,
+    required _EpubArchiveIndex index,
     required EpubManifestItem item,
     required String bookTitle,
     required int fallbackIndex,
   }) {
     final entry = index.find(item.archivePath);
     if (entry != null && item.isHtmlLike) {
-      final bytes = _readEntryBytesSafe(entry);
+      final bytes = entry.readBytesSafe();
       if (bytes != null && bytes.isNotEmpty) {
         final htmlText = EpubXhtmlExtractor.decodeBytesToString(bytes);
         final titles = EpubXhtmlExtractor.extractDocumentTitles(htmlText);
@@ -1493,25 +1530,302 @@ class EpubContainerParser {
     return null;
   }
 
-  static Uint8List _readEntryBytes(_IndexedArchiveEntry entry) {
-    if (entry.file.size > _kMaxEntryBytes) {
+  static bool _isRasterImagePath(String path) {
+    final lower = path.toLowerCase();
+    return lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.gif') ||
+        lower.endsWith('.bmp');
+  }
+}
+
+abstract interface class _EpubArchiveEntry {
+  String get normalizedPath;
+  Uint8List readBytes();
+  Uint8List? readBytesSafe();
+}
+
+abstract class _EpubArchiveIndex {
+  String? cachedOpfPath;
+  final Map<String, ({bool valid, int width, int height})> _probedImages =
+      <String, ({bool valid, int width, int height})>{};
+
+  bool get isEmpty;
+  Iterable<_EpubArchiveEntry> get entries;
+
+  _EpubArchiveEntry? find(String path);
+  _EpubArchiveEntry? findAny(Iterable<String> paths);
+
+  ({bool valid, int width, int height})? getCachedImageProbe(
+    String normalizedPath,
+  ) => _probedImages[normalizedPath];
+
+  void cacheImageProbe(
+    String normalizedPath, {
+    required bool valid,
+    int width = 0,
+    int height = 0,
+  }) {
+    _probedImages[normalizedPath] = (
+      valid: valid,
+      width: width,
+      height: height,
+    );
+  }
+
+  void cacheInlineImageBytes(String normalizedPath, Uint8List bytes) {}
+}
+
+/// Security-validated central-directory index for an EPUB ZIP file on disk.
+///
+/// Built once via `ZipDirectory().headers(..., files: false)` without
+/// constructing `Archive` / `ArchiveFile` wrappers or decompressing entries
+/// upfront. Reused inside [EpubIsolateWorker] alongside pooled file access and
+/// bounded inline-image dimension/byte caches.
+class EpubZipArchiveIndex {
+  EpubZipArchiveIndex._(
+    this._exact,
+    this._lower, {
+    required this.filePath,
+    required this.fileSize,
+    required this.modifiedMs,
+    required this.centralDirectoryOffset,
+    this.maxCachedImageBytes = _kMaxCachedInlineImageBytesTotal,
+  }) {
+    _view = _ZipArchiveView(this);
+  }
+
+  factory EpubZipArchiveIndex.fromStream(
+    InputFileStream input, {
+    required String filePath,
+    required int fileSize,
+    required int modifiedMs,
+    int maxCachedImageBytes = _kMaxCachedInlineImageBytesTotal,
+  }) {
+    final heldOrder = input.byteOrder;
+    input.byteOrder = ByteOrder.littleEndian;
+    try {
+      final dir = ZipDirectory();
+      final exact = <String, _ZipHeaderArchiveEntry>{};
+      final lower = <String, _ZipHeaderArchiveEntry>{};
+
+      var totalHeaders = 0;
+      var totalDeclaredBytes = 0;
+
+      for (final header in dir.headers(input, verify: true, files: false)) {
+        totalHeaders++;
+        if (totalHeaders > _kMaxArchiveEntries) {
+          throw const SourceParseFailure(
+            message:
+                'EPUB archive exceeds the $_kMaxArchiveEntries entry limit',
+            step: 'detail',
+          );
+        }
+
+        if (_isForbiddenZipHeader(header)) {
+          throw SourceParseFailure(
+            message:
+                'EPUB archive contains forbidden link or special entry: ${header.filename}',
+            step: 'detail',
+            rule: header.filename,
+          );
+        }
+
+        _validateZipEntryName(header.filename);
+
+        final mode = header.externalFileAttributes;
+        final entryMode = mode >> 16;
+        final isDirectory = header.filename.endsWith('/') ||
+            header.filename.endsWith('\\') ||
+            (header.versionMadeBy >> 8 == 0 && (mode & 0x10) != 0) ||
+            (header.versionMadeBy >> 8 == 3 && (entryMode & 0xf000) == 0x4000);
+        if (isDirectory) continue;
+
+        if (header.uncompressedSize < 0 ||
+            header.uncompressedSize > _kMaxEntryBytes) {
+          throw SourceParseFailure(
+            message:
+                'EPUB entry exceeds the $_kMaxEntryBytes byte decompression limit: ${header.filename}',
+            step: 'detail',
+            rule: header.filename,
+          );
+        }
+        if (header.uncompressedSize >
+            _kMaxTotalArchiveBytes - totalDeclaredBytes) {
+          throw const SourceParseFailure(
+            message:
+                'EPUB archive exceeds the $_kMaxTotalArchiveBytes cumulative byte limit',
+            step: 'detail',
+          );
+        }
+        totalDeclaredBytes += header.uncompressedSize;
+
+        final normalized = EpubPathUtils.normalizeArchivePath(header.filename);
+        if (normalized.isEmpty) continue;
+        if (normalized.startsWith('__MACOSX/') || normalized == '__MACOSX') {
+          continue;
+        }
+
+        final entry = _ZipHeaderArchiveEntry._(
+          normalizedPath: normalized,
+          header: header,
+        );
+        exact.remove(normalized);
+        exact[normalized] = entry;
+        lower[normalized.toLowerCase()] = entry;
+      }
+
+      if (dir.filePosition < 0) {
+        throw ArchiveException('zip: end of central directory not found');
+      }
+
+      final index = EpubZipArchiveIndex._(
+        exact,
+        lower,
+        filePath: filePath,
+        fileSize: fileSize,
+        modifiedMs: modifiedMs,
+        centralDirectoryOffset: dir.centralDirectoryOffset,
+        maxCachedImageBytes: maxCachedImageBytes,
+      );
+      for (final entry in exact.values) {
+        entry._index = index;
+      }
+      return index;
+    } finally {
+      input.byteOrder = heldOrder;
+    }
+  }
+
+  final String filePath;
+  final int fileSize;
+  final int modifiedMs;
+  final int centralDirectoryOffset;
+  final int maxCachedImageBytes;
+  final Map<String, _ZipHeaderArchiveEntry> _exact;
+  final Map<String, _ZipHeaderArchiveEntry> _lower;
+  late final _ZipArchiveView _view;
+
+  /// Optional cached fast file hash for repeated `parseFile` calls.
+  String? cachedFileHash;
+
+  /// Number of ZIP entry decompressions performed through this index.
+  int entryDecompressionCount = 0;
+
+  final Map<String, Uint8List> _inlineImageBytes = <String, Uint8List>{};
+  int _cachedImageBytesTotal = 0;
+  InputFileStream? _currentStream;
+
+  /// Binds [input] for synchronous single-entry decompression inside [body].
+  T runWithStream<T>(InputFileStream input, T Function() body) {
+    final prev = _currentStream;
+    _currentStream = input;
+    try {
+      return body();
+    } finally {
+      _currentStream = prev;
+    }
+  }
+
+  void _cacheInlineImageBytes(String normalizedPath, Uint8List bytes) {
+    if (maxCachedImageBytes <= 0 ||
+        bytes.isEmpty ||
+        bytes.length > _kMaxCachedSingleInlineImageBytes ||
+        bytes.length > maxCachedImageBytes) {
+      return;
+    }
+    final existing = _inlineImageBytes.remove(normalizedPath);
+    if (existing != null) {
+      _cachedImageBytesTotal -= existing.length;
+    }
+    while (_cachedImageBytesTotal + bytes.length > maxCachedImageBytes &&
+        _inlineImageBytes.isNotEmpty) {
+      final oldestKey = _inlineImageBytes.keys.first;
+      final evicted = _inlineImageBytes.remove(oldestKey);
+      if (evicted != null) {
+        _cachedImageBytesTotal -= evicted.length;
+      }
+    }
+    _inlineImageBytes[normalizedPath] = bytes;
+    _cachedImageBytesTotal += bytes.length;
+  }
+
+  Uint8List? _getCachedInlineImageBytes(String normalizedPath) {
+    final hit = _inlineImageBytes.remove(normalizedPath);
+    if (hit != null) {
+      _inlineImageBytes[normalizedPath] = hit;
+    }
+    return hit;
+  }
+
+  Uint8List _readHeaderEntryBytes(_ZipHeaderArchiveEntry entry) {
+    final cached = _getCachedInlineImageBytes(entry.normalizedPath);
+    if (cached != null) {
+      return cached;
+    }
+    final input = _currentStream;
+    if (input == null) {
+      throw StateError(
+        'No active InputFileStream attached to EpubZipArchiveIndex',
+      );
+    }
+    final header = entry.header;
+    if (header.uncompressedSize < 0 ||
+        header.uncompressedSize > _kMaxEntryBytes) {
       throw SourceParseFailure(
-        message: 'EPUB entry exceeds the decompression limit: '
-            '${entry.normalizedPath}',
+        message:
+            'EPUB entry exceeds the decompression limit: ${entry.normalizedPath}',
         step: 'content',
         rule: entry.normalizedPath,
       );
     }
+    if (header.localHeaderOffset < 0 ||
+        header.localHeaderOffset >= centralDirectoryOffset) {
+      throw SourceParseFailure(
+        message:
+            'Corrupted EPUB entry "${entry.normalizedPath}": local header offset out of bounds',
+        step: 'content',
+        rule: entry.normalizedPath,
+      );
+    }
+
+    final heldOrder = input.byteOrder;
+    input.byteOrder = ByteOrder.littleEndian;
     try {
-      final bytes = entry.file.readBytes();
-      if (bytes == null) {
+      final entryStream = input.subset(
+        position: header.localHeaderOffset,
+        length: centralDirectoryOffset - header.localHeaderOffset,
+      );
+      final zf = ZipFile(header)
+        ..verify = true
+        ..throwOnError = true;
+      zf.read(entryStream, verify: true);
+
+      if (zf.uncompressedSize < 0 || zf.uncompressedSize > _kMaxEntryBytes) {
         throw SourceParseFailure(
-          message: 'EPUB entry has no readable content: ${entry.normalizedPath}',
+          message:
+              'EPUB entry exceeds the decompression limit: ${entry.normalizedPath}',
           step: 'content',
           rule: entry.normalizedPath,
         );
       }
-      return bytes;
+
+      final initialSize =
+          (zf.uncompressedSize > 0 && zf.uncompressedSize <= 4 * 1024 * 1024)
+              ? zf.uncompressedSize
+              : null;
+      final output = _BoundedMemoryOutputStream(
+        maxBytes: _kMaxEntryBytes,
+        entryPath: entry.normalizedPath,
+        initialSize: initialSize,
+      );
+      entryDecompressionCount++;
+      zf.decompress(output);
+      return output.takeExactBytes();
+    } on AppFailure {
+      rethrow;
     } on ArchiveException catch (e, st) {
       throw SourceParseFailure(
         message:
@@ -1530,74 +1844,226 @@ class EpubContainerParser {
         cause: e.toString(),
         stackTrace: StackTrace.fromString(st.toString()),
       );
+    } finally {
+      input.byteOrder = heldOrder;
     }
   }
+}
 
-  static Uint8List? _readEntryBytesSafe(_IndexedArchiveEntry entry) {
-    if (entry.file.size > _kMaxEntryBytes) {
+class _ZipArchiveView extends _EpubArchiveIndex {
+  _ZipArchiveView(this._owner);
+
+  final EpubZipArchiveIndex _owner;
+
+  @override
+  bool get isEmpty => _owner._exact.isEmpty;
+
+  @override
+  Iterable<_EpubArchiveEntry> get entries => _owner._exact.values;
+
+  @override
+  _EpubArchiveEntry? find(String path) {
+    final norm = EpubPathUtils.normalizeArchivePath(path);
+    if (norm.isEmpty) return null;
+    return _owner._exact[norm] ?? _owner._lower[norm.toLowerCase()];
+  }
+
+  @override
+  _EpubArchiveEntry? findAny(Iterable<String> paths) {
+    for (final path in paths) {
+      final norm = EpubPathUtils.normalizeArchivePath(path);
+      if (norm.isEmpty) continue;
+      final exactHit = _owner._exact[norm];
+      if (exactHit != null) return exactHit;
+    }
+    for (final path in paths) {
+      final norm = EpubPathUtils.normalizeArchivePath(path);
+      if (norm.isEmpty) continue;
+      final lowerHit = _owner._lower[norm.toLowerCase()];
+      if (lowerHit != null) return lowerHit;
+    }
+    return null;
+  }
+
+  @override
+  void cacheInlineImageBytes(String normalizedPath, Uint8List bytes) {
+    _owner._cacheInlineImageBytes(normalizedPath, bytes);
+  }
+}
+
+class _ZipHeaderArchiveEntry implements _EpubArchiveEntry {
+  _ZipHeaderArchiveEntry._({
+    required this.normalizedPath,
+    required this.header,
+  });
+
+  @override
+  final String normalizedPath;
+  final ZipFileHeader header;
+  late EpubZipArchiveIndex _index;
+
+  @override
+  Uint8List readBytes() => _index._readHeaderEntryBytes(this);
+
+  @override
+  Uint8List? readBytesSafe() {
+    if (header.uncompressedSize < 0 ||
+        header.uncompressedSize > _kMaxEntryBytes) {
       return null;
     }
     try {
-      return entry.file.readBytes();
+      return _index._readHeaderEntryBytes(this);
     } catch (_) {
       return null;
     }
   }
 }
 
-class _IndexedArchiveEntry {
-  const _IndexedArchiveEntry({
+class _MemoryArchiveEntry implements _EpubArchiveEntry {
+  const _MemoryArchiveEntry({
     required this.normalizedPath,
     required this.file,
   });
 
+  @override
   final String normalizedPath;
   final ArchiveFile file;
+
+  @override
+  Uint8List readBytes() {
+    if (file.size < 0 || file.size > _kMaxEntryBytes) {
+      throw SourceParseFailure(
+        message: 'EPUB entry exceeds the decompression limit: $normalizedPath',
+        step: 'content',
+        rule: normalizedPath,
+      );
+    }
+    try {
+      final initialSize =
+          (file.size > 0 && file.size <= 4 * 1024 * 1024) ? file.size : null;
+      final output = _BoundedMemoryOutputStream(
+        maxBytes: _kMaxEntryBytes,
+        entryPath: normalizedPath,
+        initialSize: initialSize,
+      );
+      file.writeContent(output, freeMemory: false);
+      return output.takeExactBytes();
+    } on AppFailure {
+      rethrow;
+    } on ArchiveException catch (e, st) {
+      throw SourceParseFailure(
+        message: 'Corrupted EPUB entry "$normalizedPath": ${e.message}',
+        step: 'content',
+        rule: normalizedPath,
+        cause: e.toString(),
+        stackTrace: StackTrace.fromString(st.toString()),
+      );
+    } on FormatException catch (e, st) {
+      throw SourceParseFailure(
+        message: 'Corrupted EPUB entry "$normalizedPath": ${e.message}',
+        step: 'content',
+        rule: normalizedPath,
+        cause: e.toString(),
+        stackTrace: StackTrace.fromString(st.toString()),
+      );
+    }
+  }
+
+  @override
+  Uint8List? readBytesSafe() {
+    if (file.size < 0 || file.size > _kMaxEntryBytes) {
+      return null;
+    }
+    try {
+      return readBytes();
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
-class _ArchiveIndex {
-  _ArchiveIndex._(this.entries, this._exact, this._lower);
+class _MemoryArchiveIndex extends _EpubArchiveIndex {
+  _MemoryArchiveIndex._(this._exact, this._lower);
 
-  factory _ArchiveIndex.fromArchive(Archive archive) {
-    final entries = <_IndexedArchiveEntry>[];
-    final exact = <String, _IndexedArchiveEntry>{};
-    final lower = <String, _IndexedArchiveEntry>{};
+  factory _MemoryArchiveIndex.fromArchive(Archive archive) {
+    final exact = <String, _MemoryArchiveEntry>{};
+    final lower = <String, _MemoryArchiveEntry>{};
+    var totalHeaders = 0;
+    var totalDeclaredBytes = 0;
 
     for (final file in archive.files) {
-      if (!file.isFile) continue;
-      if (entries.length >= _kMaxArchiveEntries) {
+      totalHeaders++;
+      if (totalHeaders > _kMaxArchiveEntries) {
         throw const SourceParseFailure(
           message: 'EPUB archive exceeds the $_kMaxArchiveEntries entry limit',
           step: 'detail',
         );
       }
+      if (file.isSymbolicLink ||
+          file.isHardLink ||
+          _isForbiddenArchiveMode(file.mode)) {
+        throw SourceParseFailure(
+          message:
+              'EPUB archive contains forbidden link or special entry: ${file.name}',
+          step: 'detail',
+          rule: file.name,
+        );
+      }
+      _validateZipEntryName(file.name);
+      if (!file.isFile) continue;
+
+      if (file.size < 0 || file.size > _kMaxEntryBytes) {
+        throw SourceParseFailure(
+          message:
+              'EPUB entry exceeds the $_kMaxEntryBytes byte decompression limit: ${file.name}',
+          step: 'detail',
+          rule: file.name,
+        );
+      }
+      if (file.size > _kMaxTotalArchiveBytes - totalDeclaredBytes) {
+        throw const SourceParseFailure(
+          message:
+              'EPUB archive exceeds the $_kMaxTotalArchiveBytes cumulative byte limit',
+          step: 'detail',
+        );
+      }
+      totalDeclaredBytes += file.size;
+
       final normalized = EpubPathUtils.normalizeArchivePath(file.name);
       if (normalized.isEmpty) continue;
       if (normalized.startsWith('__MACOSX/') || normalized == '__MACOSX') {
         continue;
       }
-      final entry = _IndexedArchiveEntry(normalizedPath: normalized, file: file);
-      entries.add(entry);
+      final entry = _MemoryArchiveEntry(
+        normalizedPath: normalized,
+        file: file,
+      );
+      exact.remove(normalized);
       exact[normalized] = entry;
       lower[normalized.toLowerCase()] = entry;
     }
 
-    return _ArchiveIndex._(entries, exact, lower);
+    return _MemoryArchiveIndex._(exact, lower);
   }
 
-  final List<_IndexedArchiveEntry> entries;
-  final Map<String, _IndexedArchiveEntry> _exact;
-  final Map<String, _IndexedArchiveEntry> _lower;
+  final Map<String, _MemoryArchiveEntry> _exact;
+  final Map<String, _MemoryArchiveEntry> _lower;
 
-  bool get isEmpty => entries.isEmpty;
+  @override
+  bool get isEmpty => _exact.isEmpty;
 
-  _IndexedArchiveEntry? find(String path) {
+  @override
+  Iterable<_EpubArchiveEntry> get entries => _exact.values;
+
+  @override
+  _EpubArchiveEntry? find(String path) {
     final norm = EpubPathUtils.normalizeArchivePath(path);
     if (norm.isEmpty) return null;
     return _exact[norm] ?? _lower[norm.toLowerCase()];
   }
 
-  _IndexedArchiveEntry? findAny(Iterable<String> paths) {
+  @override
+  _EpubArchiveEntry? findAny(Iterable<String> paths) {
     for (final path in paths) {
       final norm = EpubPathUtils.normalizeArchivePath(path);
       if (norm.isEmpty) continue;
@@ -1611,5 +2077,187 @@ class _ArchiveIndex {
       if (lowerHit != null) return lowerHit;
     }
     return null;
+  }
+}
+
+bool _isForbiddenZipHeader(ZipFileHeader header) {
+  final hostOs = header.versionMadeBy >> 8;
+  final entryMode = header.externalFileAttributes >> 16;
+  if (_isForbiddenArchiveMode(entryMode)) {
+    return true;
+  }
+  // Reject DOS/Windows reparse points (junctions / symlinks).
+  if ((hostOs == 0 || hostOs == 10 || hostOs == 14) &&
+      (header.externalFileAttributes & 0x0400) != 0) {
+    return true;
+  }
+  return false;
+}
+
+bool _isForbiddenArchiveMode(int mode) {
+  final fileType = mode & 0xf000;
+  return fileType != 0 && fileType != 0x8000 && fileType != 0x4000;
+}
+
+void _validateZipEntryName(String rawName) {
+  if (rawName.contains('\u0000')) {
+    throw SourceParseFailure(
+      message: 'EPUB archive entry contains NUL byte: $rawName',
+      step: 'detail',
+      rule: rawName,
+    );
+  }
+  var trimmed = rawName.replaceAll('\\', '/').trim();
+  if (trimmed.isEmpty) return;
+  if (trimmed.startsWith('/') || RegExp(r'^[A-Za-z]:').hasMatch(trimmed)) {
+    throw SourceParseFailure(
+      message: 'EPUB archive entry uses forbidden absolute path: $rawName',
+      step: 'detail',
+      rule: rawName,
+    );
+  }
+  while (trimmed.startsWith('./')) {
+    trimmed = trimmed.substring(2);
+  }
+  if (trimmed.endsWith('/')) {
+    trimmed = trimmed.substring(0, trimmed.length - 1);
+  }
+  if (trimmed.isEmpty) return;
+  for (final segment in trimmed.split('/')) {
+    if (segment == '..') {
+      throw SourceParseFailure(
+        message: 'EPUB archive entry contains path traversal: $rawName',
+        step: 'detail',
+        rule: rawName,
+      );
+    }
+  }
+}
+
+class _BoundedMemoryOutputStream extends OutputStream {
+  _BoundedMemoryOutputStream({
+    required this.maxBytes,
+    required this.entryPath,
+    int? initialSize,
+  })  : _delegate = OutputMemoryStream(size: initialSize),
+        super(byteOrder: ByteOrder.littleEndian);
+
+  final int maxBytes;
+  final String entryPath;
+  final OutputMemoryStream _delegate;
+
+  @override
+  ByteOrder get byteOrder => _delegate.byteOrder;
+
+  @override
+  set byteOrder(ByteOrder value) => _delegate.byteOrder = value;
+
+  @override
+  int get length => _delegate.length;
+
+  @override
+  void clear() => _delegate.clear();
+
+  @override
+  void flush() => _delegate.flush();
+
+  @override
+  void reserve(int total) {
+    if (total > maxBytes) {
+      throw SourceParseFailure(
+        message: 'EPUB entry exceeds the decompression limit: $entryPath',
+        step: 'content',
+        rule: entryPath,
+      );
+    }
+    _delegate.reserve(total);
+  }
+
+  @override
+  void writeByte(int value) {
+    _ensureCanWrite(1);
+    _delegate.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    final count = length ?? bytes.length;
+    _ensureCanWrite(count);
+    _delegate.writeBytes(bytes, length: length);
+  }
+
+  @override
+  void writeRange(Uint8List bytes, int start, int end) {
+    _ensureCanWrite(end - start);
+    _delegate.writeRange(bytes, start, end);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    if (stream is InputDecodeStream) {
+      final held = stream.position;
+      final chunk = Uint8List(16 * 1024);
+      try {
+        while (!stream.isEOS) {
+          final got = stream.readInto(chunk, 0, chunk.length);
+          if (got <= 0) return;
+          _ensureCanWrite(got);
+          _delegate.writeBytes(chunk, length: got);
+        }
+      } finally {
+        stream.setPosition(held);
+      }
+      return;
+    }
+    _ensureCanWrite(stream.length);
+    _delegate.writeStream(stream);
+  }
+
+  @override
+  void writeUint16(int value) {
+    _ensureCanWrite(2);
+    _delegate.writeUint16(value);
+  }
+
+  @override
+  void writeUint32(int value) {
+    _ensureCanWrite(4);
+    _delegate.writeUint32(value);
+  }
+
+  @override
+  void writeUint64(int value) {
+    _ensureCanWrite(8);
+    _delegate.writeUint64(value);
+  }
+
+  @override
+  void writeBackReference(int distance, int count) {
+    _ensureCanWrite(count);
+    _delegate.writeBackReference(distance, count);
+  }
+
+  @override
+  Uint8List subset(int start, [int? end]) => _delegate.subset(start, end);
+
+  Uint8List takeExactBytes() {
+    final view = _delegate.getBytes();
+    if (view.isEmpty) return Uint8List(0);
+    if (view.buffer.lengthInBytes > view.length * 2 &&
+        view.buffer.lengthInBytes > 4096) {
+      return Uint8List.fromList(view);
+    }
+    return view;
+  }
+
+  void _ensureCanWrite(int count) {
+    if (count <= 0) return;
+    if (count > maxBytes - _delegate.length) {
+      throw SourceParseFailure(
+        message: 'EPUB entry exceeds the decompression limit: $entryPath',
+        step: 'content',
+        rule: entryPath,
+      );
+    }
   }
 }

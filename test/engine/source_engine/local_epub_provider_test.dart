@@ -205,6 +205,10 @@ void main() {
       provider = LocalEpubProvider();
     });
 
+    tearDown(() async {
+      await provider.dispose();
+    });
+
     test('exposes exact localEpub BookProvider capabilities and handles search & cancellation', () async {
       expect(provider.providerId, 'local_epub');
       expect(provider.type, ProviderType.localEpub);
@@ -468,6 +472,7 @@ void main() {
 
       // Fresh provider (cold cache) reading single ChapterMeta still slices cleanly!
       final freshProvider = LocalEpubProvider();
+      addTearDown(freshProvider.dispose);
       expect(
         await freshProvider.readChapterText(
           filePath: epubFile.path,
@@ -639,6 +644,7 @@ void main() {
 
       // Works on a fresh provider instance when chapter.url is supplied.
       final freshProvider = LocalEpubProvider();
+      addTearDown(freshProvider.dispose);
       final viaUrlRes = await freshProvider.getChapterContent(
         tocRes.chapters.first.copyWith(url: epubFile.path),
       );
@@ -758,6 +764,47 @@ void main() {
         ),
         throwsA(isA<SourceParseFailure>()),
       );
+    });
+
+    test('reuses injected EpubIsolateWorker across reads and disposes cleanly', () async {
+      final epubBytes = _buildZipBytes(<String, List<int>>{
+        'META-INF/container.xml': _utf8Bytes('''
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>
+'''),
+        'OEBPS/content.opf': _utf8Bytes('''
+<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Worker Reuse</dc:title></metadata>
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>
+'''),
+        'OEBPS/c1.xhtml': _utf8Bytes('<p>Hello Worker</p>'),
+      });
+      final epubFile = File('${tmpDir.path}${Platform.pathSeparator}worker_reuse.epub');
+      await epubFile.writeAsBytes(epubBytes, flush: true);
+
+      final worker = EpubIsolateWorker();
+      final wiredProvider = LocalEpubProvider(worker: worker);
+      addTearDown(() async {
+        await wiredProvider.dispose();
+        await worker.dispose();
+      });
+
+      final imported = await wiredProvider.importEpubFile(epubFile.path);
+      final text = await wiredProvider.readChapterText(
+        filePath: epubFile.path,
+        chapter: imported.chapters.single,
+      );
+      expect(text, 'Hello Worker');
+
+      // Disposing wiredProvider must NOT dispose the caller-owned worker.
+      await wiredProvider.dispose();
+      expect(worker.isDisposed, isFalse);
+
+      await worker.dispose();
+      expect(worker.isDisposed, isTrue);
     });
   });
 }
