@@ -256,11 +256,13 @@ foreach ($target in $apkTargets) {
 }
 
 $sumLines = New-Object System.Collections.Generic.List[string]
+$displayLines = New-Object System.Collections.Generic.List[string]
 foreach ($artifact in $distArtifactList) {
     $hash = (Get-FileHash -LiteralPath $artifact.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $sizeBytes = $artifact.Length
     $sizeMiB = [Math]::Round($sizeBytes / 1MB, 2)
-    $sumLines.Add(('{0}  {1}  ({2} bytes, {3} MiB)' -f $hash, $artifact.Name, $sizeBytes, $sizeMiB))
+    $sumLines.Add(('{0}  {1}' -f $hash, $artifact.Name))
+    $displayLines.Add(('{0}  {1}  ({2} bytes, {3} MiB)' -f $hash, $artifact.Name, $sizeBytes, $sizeMiB))
 }
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -268,7 +270,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 Write-Host ''
 Write-Host '--- Packaged Artifacts (dist\) ---'
-foreach ($line in $sumLines) {
+foreach ($line in $displayLines) {
     Write-Host $line
 }
 Write-Host "Checksums file  : $sumsFile"

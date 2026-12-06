@@ -117,7 +117,11 @@ jobs:
             echo "Configured Android release signing via android/key.properties."
           else
             rm -f android/key.properties android/release-keystore.jks
-            echo "Android signing secrets not fully configured; using debug signing fallback."
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "::warning::Android release signing secrets (ANDROID_KEYSTORE_*) are not configured for ${GITHUB_REF_NAME}; falling back to debug signing."
+            else
+              echo "Android signing secrets not fully configured; using debug signing fallback."
+            fi
           fi
 
       - name: Build Android split APKs
@@ -225,11 +229,24 @@ jobs:
           chmod 700 "$ASKPASS_SCRIPT"
           printf '%s\n' '#!/usr/bin/env sh' 'printf "%s\n" "$GITEE_TOKEN"' > "$ASKPASS_SCRIPT"
 
-          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS_SCRIPT" git push --force \
-            "https://${GITEE_OWNER}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
-            HEAD:refs/heads/master "HEAD:refs/tags/${RELEASE_TAG}"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          MASTER_SHA="$(git rev-parse --verify -q refs/remotes/origin/master || true)"
+          IS_PRERELEASE=false
+          case "$RELEASE_TAG" in
+            *-*) IS_PRERELEASE=true ;;
+          esac
 
-          python3 - <<'PY'
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS_SCRIPT" git push \
+            "https://${GITEE_OWNER}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
+            "HEAD:refs/tags/${RELEASE_TAG}"
+
+          if [ "$IS_PRERELEASE" = "false" ] && { [ "${GITHUB_REF}" = "refs/heads/master" ] || { [ -n "$MASTER_SHA" ] && [ "$HEAD_SHA" = "$MASTER_SHA" ]; }; }; then
+            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ASKPASS_SCRIPT" git push \
+              "https://${GITEE_OWNER}@gitee.com/${GITEE_OWNER}/${GITEE_REPO}.git" \
+              "HEAD:refs/heads/master" || echo "::warning::Skipped Gitee master fast-forward sync."
+          fi
+
+          RELEASE_COMMIT="$HEAD_SHA" python3 - <<'PY'
           import json
           import os
           import re
@@ -242,6 +259,7 @@ jobs:
           owner = os.environ["GITEE_OWNER"]
           repo = os.environ["GITEE_REPO"]
           tag = os.environ["RELEASE_TAG"]
+          head_sha = os.environ["RELEASE_COMMIT"]
           is_pre = "-" in tag
           api_base = f"https://gitee.com/api/v5/repos/{owner}/{repo}"
 
@@ -257,7 +275,9 @@ jobs:
 
           def api_json(method, url, payload=None):
               data = None if payload is None else json.dumps(payload).encode("utf-8")
-              headers = {"Content-Type": "application/json; charset=utf-8"} if payload is not None else {}
+              headers = {"Authorization": f"Bearer {token}"}
+              if payload is not None:
+                  headers["Content-Type"] = "application/json; charset=utf-8"
               req = urllib.request.Request(url, data=data, headers=headers, method=method)
               with urllib.request.urlopen(req, timeout=30) as resp:
                   raw = resp.read().decode("utf-8")
@@ -269,19 +289,18 @@ jobs:
                   "POST",
                   f"{api_base}/releases",
                   {
-                      "access_token": token,
                       "tag_name": tag,
                       "name": f"PureRead {tag}",
                       "body": body_text,
                       "prerelease": is_pre,
-                      "target_commitish": "master",
+                      "target_commitish": head_sha,
                   },
               )
               release_id = created.get("id")
           except urllib.error.HTTPError:
               existing = api_json(
                   "GET",
-                  f"{api_base}/releases/tags/{urllib.parse.quote(tag)}?access_token={urllib.parse.quote(token)}",
+                  f"{api_base}/releases/tags/{urllib.parse.quote(tag)}",
               )
               release_id = existing.get("id")
 
@@ -290,7 +309,7 @@ jobs:
 
           existing_files = api_json(
               "GET",
-              f"{api_base}/releases/{release_id}/attach_files?access_token={urllib.parse.quote(token)}",
+              f"{api_base}/releases/{release_id}/attach_files",
           )
           upload_names = [
               "pureread-windows-x64.zip",
@@ -305,9 +324,11 @@ jobs:
                   if item.get("name") in upload_names and item.get("id"):
                       api_json(
                           "DELETE",
-                          f"{api_base}/releases/{release_id}/attach_files/{item['id']}?access_token={urllib.parse.quote(token)}",
+                          f"{api_base}/releases/{release_id}/attach_files/{item['id']}",
                       )
 
+          escaped_token = token.replace("\\", "\\\\").replace('"', '\\"')
+          curl_auth_config = f'header = "Authorization: Bearer {escaped_token}"\n'
           mirror_urls = {}
           for fname in upload_names[:-1]:
               fpath = os.path.join("dist", fname)
@@ -315,14 +336,15 @@ jobs:
                   [
                       "curl",
                       "-fsS",
+                      "-K",
+                      "-",
                       "-X",
                       "POST",
                       f"{api_base}/releases/{release_id}/attach_files",
                       "-F",
-                      f"access_token={token}",
-                      "-F",
                       f"file=@{fpath}",
                   ],
+                  input=curl_auth_config,
                   text=True,
               )
               resp = json.loads(out)
@@ -432,9 +454,10 @@ jobs:
         run: |
           if [ -s dist/gitee_release_id.txt ]; then
             RELEASE_ID="$(cat dist/gitee_release_id.txt)"
-            curl -fsS -X POST \
+            ESCAPED_TOKEN="${GITEE_TOKEN//\\/\\\\}"
+            ESCAPED_TOKEN="${ESCAPED_TOKEN//\"/\\\"}"
+            printf 'header = "Authorization: Bearer %s"\n' "$ESCAPED_TOKEN" | curl -fsS -K - -X POST \
               "https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/${RELEASE_ID}/attach_files" \
-              -F "access_token=${GITEE_TOKEN}" \
               -F "file=@dist/latest.json" > /dev/null
           fi
 

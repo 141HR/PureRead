@@ -7,6 +7,31 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val androidSemverComparator = Comparator<String> { a, b ->
+    val aParts = a.substringBefore('-').split('.').map { it.toLongOrNull() ?: 0L }
+    val bParts = b.substringBefore('-').split('.').map { it.toLongOrNull() ?: 0L }
+    val maxLen = maxOf(aParts.size, bParts.size)
+    for (i in 0 until maxLen) {
+        val diff = aParts.getOrElse(i) { 0L }.compareTo(bParts.getOrElse(i) { 0L })
+        if (diff != 0) return@Comparator diff
+    }
+    val aHasPre = a.contains('-')
+    val bHasPre = b.contains('-')
+    if (aHasPre != bHasPre) return@Comparator if (aHasPre) -1 else 1
+    if (aHasPre) a.substringAfter('-').compareTo(b.substringAfter('-')) else a.compareTo(b)
+}
+
+fun listInstalledSdkTools(sdkPath: String?, folder: String): List<String> =
+    sdkPath
+        ?.let {
+            File(it, folder)
+                .listFiles()
+                ?.filter { d -> d.isDirectory && File(d, "source.properties").exists() }
+                ?.map { d -> d.name }
+                ?.sortedWith(androidSemverComparator)
+        }
+        .orEmpty()
+
 android {
     namespace = "com.pureread.pureread"
     compileSdk = flutter.compileSdkVersion
@@ -15,17 +40,13 @@ android {
         ?: rootProject.file("local.properties").takeIf { it.exists() }?.let { propFile ->
             Properties().apply { propFile.inputStream().use { load(it) } }.getProperty("sdk.dir")
         }
-    val installedNdks = androidSdkPath
-        ?.let { File(it, "ndk").listFiles()?.filter { d -> d.isDirectory && File(d, "source.properties").exists() }?.map { d -> d.name }?.sorted() }
-        .orEmpty()
+    val installedNdks = listInstalledSdkTools(androidSdkPath, "ndk")
     ndkVersion = if (installedNdks.isEmpty() || installedNdks.contains(flutter.ndkVersion)) {
         flutter.ndkVersion
     } else {
         installedNdks.last()
     }
-    val installedBuildTools = androidSdkPath
-        ?.let { File(it, "build-tools").listFiles()?.filter { d -> d.isDirectory && File(d, "source.properties").exists() }?.map { d -> d.name }?.sorted() }
-        .orEmpty()
+    val installedBuildTools = listInstalledSdkTools(androidSdkPath, "build-tools")
     val preferredBuildTools = installedBuildTools.lastOrNull { it.startsWith("${flutter.compileSdkVersion}.") }
     if (preferredBuildTools != null) {
         buildToolsVersion = preferredBuildTools

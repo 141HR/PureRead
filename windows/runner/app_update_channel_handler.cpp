@@ -17,26 +17,6 @@ constexpr char kUpdateChannelName[] = "com.pureread.app/update";
 constexpr wchar_t kApplyScriptFileName[] = L"apply_update.ps1";
 constexpr wchar_t kUpdatePlanFileName[] = L"update_plan.json";
 
-std::wstring Utf16FromUtf8Strict(const std::string& utf8) {
-  if (utf8.empty()) {
-    return std::wstring();
-  }
-  const int input_len = static_cast<int>(utf8.size());
-  const int target_len = ::MultiByteToWideChar(
-      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), input_len, nullptr, 0);
-  if (target_len <= 0) {
-    return std::wstring();
-  }
-  std::wstring out(static_cast<size_t>(target_len), L'\0');
-  const int written = ::MultiByteToWideChar(
-      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), input_len, out.data(),
-      target_len);
-  if (written <= 0) {
-    return std::wstring();
-  }
-  return out;
-}
-
 bool IsExistingRegularFile(const std::wstring& path) {
   if (path.empty()) {
     return false;
@@ -546,7 +526,7 @@ flutter::EncodableMap AppUpdateChannelHandler::BuildRuntimeInfo() const {
 
 bool AppUpdateChannelHandler::OpenExternalUrl(
     const std::string& raw_url) const {
-  const std::wstring wide_url = Utf16FromUtf8Strict(raw_url);
+  const std::wstring wide_url = Utf16FromUtf8(raw_url);
   if (wide_url.size() <= 8 ||
       ::_wcsnicmp(wide_url.c_str(), L"https://", 8) != 0) {
     return false;
@@ -558,7 +538,7 @@ bool AppUpdateChannelHandler::OpenExternalUrl(
 
 bool AppUpdateChannelHandler::RevealFileInExplorer(
     const std::string& raw_path) const {
-  const std::wstring wide_path = Utf16FromUtf8Strict(raw_path);
+  const std::wstring wide_path = Utf16FromUtf8(raw_path);
   if (wide_path.empty() || HasForbiddenPathChars(wide_path) ||
       wide_path.find(L'"') != std::wstring::npos ||
       ::GetFileAttributesW(wide_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -579,8 +559,8 @@ flutter::EncodableMap AppUpdateChannelHandler::LaunchWindowsUpdater(
     const std::string& script_path,
     const std::string& config_path,
     bool elevate) const {
-  const std::wstring wide_script = Utf16FromUtf8Strict(script_path);
-  const std::wstring wide_config = Utf16FromUtf8Strict(config_path);
+  const std::wstring wide_script = Utf16FromUtf8(script_path);
+  const std::wstring wide_config = Utf16FromUtf8(config_path);
   if (wide_script.empty() || wide_config.empty()) {
     return MakeOutcome("failed", "Updater script or config path is empty or invalid.");
   }
