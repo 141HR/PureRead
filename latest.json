@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "tagName": "v0.7.0",
+  "version": "0.7.0",
+  "name": "PureRead v0.7.0",
+  "publishedAt": "2026-12-06T04:25:35Z",
+  "htmlUrl": "https://github.com/141HR/PureRead/releases/tag/v0.7.0",
+  "body": "PureRead v0.7.0",
+  "downloadProxies": [
+    "https://gh-proxy.com/",
+    "https://ghfast.top/"
+  ],
+  "assets": [
+    {
+      "name": "pureread-windows-x64.zip",
+      "size": 17680452,
+      "downloadUrl": "https://github.com/141HR/PureRead/releases/download/v0.7.0/pureread-windows-x64.zip",
+      "mirrorUrls": [
+        "https://gitee.com/rui141/PureRead/releases/download/v0.7.0/pureread-windows-x64.zip"
+      ],
+      "sha256": "47be5f2753fc814fd8070f89697f14812c375e33b3f519ac7bfe3d81f11dcdcb"
+    },
+    {
+      "name": "pureread-android-arm64-v8a.apk",
+      "size": 29245729,
+      "downloadUrl": "https://github.com/141HR/PureRead/releases/download/v0.7.0/pureread-android-arm64-v8a.apk",
+      "mirrorUrls": [
+        "https://gitee.com/rui141/PureRead/releases/download/v0.7.0/pureread-android-arm64-v8a.apk"
+      ],
+      "sha256": "baebe87972bc37c57374d44e3d6a7726196324a895c2cd0f05966fc84f20764a"
+    },
+    {
+      "name": "pureread-android-armeabi-v7a.apk",
+      "size": 27363131,
+      "downloadUrl": "https://github.com/141HR/PureRead/releases/download/v0.7.0/pureread-android-armeabi-v7a.apk",
+      "mirrorUrls": [
+        "https://gitee.com/rui141/PureRead/releases/download/v0.7.0/pureread-android-armeabi-v7a.apk"
+      ],
+      "sha256": "4f4770fdce3641c6b1be72dabe8c69029066b45a0959527b2b5722276e00c40a"
+    },
+    {
+      "name": "pureread-android-x86_64.apk",
+      "size": 30991962,
+      "downloadUrl": "https://github.com/141HR/PureRead/releases/download/v0.7.0/pureread-android-x86_64.apk",
+      "mirrorUrls": [
+        "https://gitee.com/rui141/PureRead/releases/download/v0.7.0/pureread-android-x86_64.apk"
+      ],
+      "sha256": "9f4f973525c6ff7a43ac6f0b68385fa525fa536659417e918614c9f7b6f8de5a"
+    },
+    {
+      "name": "SHA256SUMS.txt",
+      "size": 381,
+      "downloadUrl": "https://github.com/141HR/PureRead/releases/download/v0.7.0/SHA256SUMS.txt",
+      "mirrorUrls": [
+        "https://gitee.com/rui141/PureRead/releases/download/v0.7.0/SHA256SUMS.txt"
+      ]
+    }
+  ]
+}
