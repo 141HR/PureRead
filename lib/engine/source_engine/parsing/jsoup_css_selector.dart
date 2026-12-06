@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:html/dom.dart' as dom;
 
 /// Pure-Dart Jsoup-compatible CSS and extended selector engine operating on
@@ -56,6 +58,34 @@ class JsoupCssSelector {
   };
 
   static final RegExp _whitespaceSplitRegex = RegExp(r'\s+');
+  static const int maxCachedSelectorGroups = 256;
+  static const int maxCachedSelectorPatterns = 256;
+
+  static final _BoundedSelectorLruCache<String, List<List<_SelectorStep>>?>
+  _selectorGroupCache =
+      _BoundedSelectorLruCache<String, List<List<_SelectorStep>>?>(
+        maxCachedSelectorGroups,
+      );
+
+  static final _BoundedSelectorLruCache<String, RegExp?> _compiledRegexCache =
+      _BoundedSelectorLruCache<String, RegExp?>(maxCachedSelectorPatterns);
+
+  /// Current number of selector strings held in the parsed-selector LRU cache.
+  static int get cachedSelectorGroupCount => _selectorGroupCache.length;
+
+  /// Current number of regex patterns held in the selector regex LRU cache.
+  static int get cachedSelectorPatternCount => _compiledRegexCache.length;
+
+  /// Clears internal selector/regex LRU caches (intended for tests/memory trim).
+  static void clearCaches() {
+    _selectorGroupCache.clear();
+    _compiledRegexCache.clear();
+  }
+
+  /// Exposes the cached immutable selector AST as an opaque nested list for tests.
+  static List<List<Object>>? debugCachedSelectorGroupForTesting(
+    String rawSelector,
+  ) => _parseSelectorGroup(rawSelector);
 
   /// Evaluates [rawSelector] starting at [root].
   ///
@@ -418,15 +448,19 @@ class JsoupCssSelector {
   }
 
   static List<List<_SelectorStep>>? _parseSelectorGroup(String input) {
-    final branches = _splitTopLevelComma(input);
-    if (branches.isEmpty) return null;
-    final group = <List<_SelectorStep>>[];
-    for (final branch in branches) {
-      final chain = _parseChain(branch);
-      if (chain == null || chain.isEmpty) return null;
-      group.add(chain);
-    }
-    return group;
+    final normalized = input.trim();
+    if (normalized.isEmpty) return null;
+    return _selectorGroupCache.getOrPut(normalized, () {
+      final branches = _splitTopLevelComma(normalized);
+      if (branches.isEmpty) return null;
+      final group = <List<_SelectorStep>>[];
+      for (final branch in branches) {
+        final chain = _parseChain(branch);
+        if (chain == null || chain.isEmpty) return null;
+        group.add(chain);
+      }
+      return List<List<_SelectorStep>>.unmodifiable(group);
+    });
   }
 
   static List<String> _splitTopLevelComma(String input) {
@@ -571,7 +605,7 @@ class _SelectorParser {
       steps.add(_SelectorStep(combinator, compound));
     }
 
-    return steps;
+    return List<_SelectorStep>.unmodifiable(steps);
   }
 
   _CompoundSelector? _parseCompound() {
@@ -656,11 +690,19 @@ class _SelectorParser {
     if (!matchedAnyToken) return null;
     return _CompoundSelector(
       tagName: tagName,
-      ids: ids,
-      classes: classes,
-      attrs: attrs,
-      pseudos: pseudos,
-      positionals: positionals,
+      ids: ids.isEmpty ? const <String>[] : List<String>.unmodifiable(ids),
+      classes: classes.isEmpty
+          ? const <String>[]
+          : List<String>.unmodifiable(classes),
+      attrs: attrs.isEmpty
+          ? const <_AttrFilter>[]
+          : List<_AttrFilter>.unmodifiable(attrs),
+      pseudos: pseudos.isEmpty
+          ? const <_PseudoFilter>[]
+          : List<_PseudoFilter>.unmodifiable(pseudos),
+      positionals: positionals.isEmpty
+          ? const <_PositionalFilter>[]
+          : List<_PositionalFilter>.unmodifiable(positionals),
     );
   }
 
@@ -713,10 +755,7 @@ class _SelectorParser {
 
     var caseInsensitive = false;
     if (op != '~=' && rawVal.length >= 2) {
-      final ciMatch = RegExp(
-        r'''^(['"].*['"])\s+([iIsS])$''',
-        dotAll: true,
-      ).firstMatch(rawVal);
+      final ciMatch = _attrCaseFlagRegex.firstMatch(rawVal);
       if (ciMatch != null) {
         rawVal = ciMatch.group(1)!;
         caseInsensitive = ciMatch.group(2)!.toLowerCase() == 'i';
@@ -724,14 +763,7 @@ class _SelectorParser {
     }
 
     final value = _stripOuterQuotes(rawVal);
-    RegExp? compiledRegex;
-    if (op == '~=') {
-      try {
-        compiledRegex = RegExp(value);
-      } on FormatException {
-        compiledRegex = null;
-      }
-    }
+    final compiledRegex = op == '~=' ? _tryCompileRegex(value) : null;
 
     return _AttrFilter(
       name: name,
@@ -1030,11 +1062,13 @@ class _SelectorParser {
 
   static RegExp? _tryCompileRegex(String pattern) {
     if (pattern.isEmpty) return null;
-    try {
-      return RegExp(pattern);
-    } on FormatException {
-      return null;
-    }
+    return JsoupCssSelector._compiledRegexCache.getOrPut(pattern, () {
+      try {
+        return RegExp(pattern);
+      } on FormatException {
+        return null;
+      }
+    });
   }
 
   bool _skipWhitespace() {
@@ -1108,8 +1142,15 @@ class _SelectorParser {
       _isIdentStart(code) || (code >= 0x30 && code <= 0x39);
 
   static bool _isValidAttrName(String name) =>
-      RegExp(r'^[a-zA-Z_:][a-zA-Z0-9_.:-]*$').hasMatch(name);
+      _validAttrNameRegex.hasMatch(name);
 
+  static final RegExp _validAttrNameRegex = RegExp(
+    r'^[a-zA-Z_:][a-zA-Z0-9_.:-]*$',
+  );
+  static final RegExp _attrCaseFlagRegex = RegExp(
+    r'''^(['"].*['"])\s+([iIsS])$''',
+    dotAll: true,
+  );
   static final RegExp _attrOpRegex = RegExp(r'(?:!=|\^=|\$=|\*=|~=|\|=|=)');
 
   static String _stripOuterQuotes(String raw) {
@@ -1196,8 +1237,12 @@ class _NthSpec {
     return diff ~/ a >= 0;
   }
 
+  static final RegExp _nthPatternRegex = RegExp(r'^([+-]?\d*)n([+-]\d+)?$');
+
   static _NthSpec? tryParse(String raw) {
-    final normalized = raw.replaceAll(RegExp(r'\s+'), '').toLowerCase();
+    final normalized = raw
+        .replaceAll(JsoupCssSelector._whitespaceSplitRegex, '')
+        .toLowerCase();
     if (normalized.isEmpty) return null;
     if (normalized == 'odd') return const _NthSpec(2, 1);
     if (normalized == 'even') return const _NthSpec(2, 0);
@@ -1205,7 +1250,7 @@ class _NthSpec {
     final simple = int.tryParse(normalized);
     if (simple != null) return _NthSpec(0, simple);
 
-    final match = RegExp(r'^([+-]?\d*)n([+-]\d+)?$').firstMatch(normalized);
+    final match = _nthPatternRegex.firstMatch(normalized);
     if (match == null) return null;
     final aStr = match.group(1)!;
     final bStr = match.group(2);
@@ -1222,5 +1267,32 @@ class _NthSpec {
     final b = bStr == null ? 0 : int.tryParse(bStr);
     if (b == null) return null;
     return _NthSpec(a, b);
+  }
+}
+
+class _BoundedSelectorLruCache<K extends Object, V> {
+  final int capacity;
+  final LinkedHashMap<K, V> _map = LinkedHashMap<K, V>();
+
+  _BoundedSelectorLruCache(this.capacity) : assert(capacity > 0);
+
+  int get length => _map.length;
+
+  void clear() => _map.clear();
+
+  V getOrPut(K key, V Function() compute) {
+    if (_map.containsKey(key)) {
+      final existing = _map.remove(key) as V;
+      _map[key] = existing;
+      return existing;
+    }
+    final computed = compute();
+    if (_map.containsKey(key)) {
+      _map.remove(key);
+    } else if (_map.length >= capacity && _map.isNotEmpty) {
+      _map.remove(_map.keys.first);
+    }
+    _map[key] = computed;
+    return computed;
   }
 }

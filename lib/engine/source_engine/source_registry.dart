@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,23 +11,97 @@ import 'legado_compat/legado_compat_provider.dart';
 import 'legado_compat/legado_source.dart';
 import 'parsing/pure_md5.dart';
 
+/// Optional internal lifecycle interface implemented by [BookProvider]
+/// instances that retain reusable runtime resources (such as a scoped QuickJS
+/// VM) and need deterministic cleanup on cache eviction or shutdown.
+abstract interface class DisposableBookProvider implements BookProvider {
+  FutureOr<void> dispose();
+}
+
 /// Factory instantiating concrete online [BookProvider] implementations from
-/// persisted [BookSource] definitions.
+/// persisted [BookSource] definitions, backed by a bounded LRU cache.
 class BookProviderFactory {
+  static const int defaultMaxCachedProviders = 32;
+
   final SourceHttpClient httpClient;
   final Duration defaultJsTimeout;
   final int defaultMemoryLimitBytes;
+  final int maxCachedProviders;
 
-  const BookProviderFactory({
+  final LinkedHashMap<(String, int, int), _CachedProviderEntry> _providerCache =
+      LinkedHashMap<(String, int, int), _CachedProviderEntry>();
+
+  BookProviderFactory({
     required this.httpClient,
     this.defaultJsTimeout = const Duration(seconds: 5),
     this.defaultMemoryLimitBytes = QjsSandboxRuntime.defaultMemoryLimitBytes,
-  });
+    this.maxCachedProviders = defaultMaxCachedProviders,
+  }) : assert(maxCachedProviders > 0);
 
-  /// Creates a [BookProvider] configured for [source].
+  /// Current number of cached [BookProvider] instances retained by this factory.
+  int get cachedProviderCount => _providerCache.length;
+
+  /// Returns a cached [BookProvider] for [source] when its `(id, updatedAt,
+  /// rawDefinition)` cache key matches, or instantiates and caches a new one.
   ///
   /// Throws [SourceParseFailure] when [source.rawDefinition] cannot be decoded.
   BookProvider createProvider(BookSource source) {
+    final key = (
+      source.id,
+      source.updatedAt.millisecondsSinceEpoch,
+      source.rawDefinition.hashCode,
+    );
+    final existing = _providerCache[key];
+    if (existing != null) {
+      if (existing.matches(source)) {
+        _providerCache.remove(key);
+        _providerCache[key] = existing;
+        return existing.provider;
+      }
+      _providerCache.remove(key);
+      _disposeProviderAsync(existing.provider);
+    }
+
+    final created = _instantiateProvider(source);
+    if (_providerCache.length >= maxCachedProviders &&
+        _providerCache.isNotEmpty) {
+      final oldestKey = _providerCache.keys.first;
+      final evicted = _providerCache.remove(oldestKey);
+      if (evicted != null) {
+        _disposeProviderAsync(evicted.provider);
+      }
+    }
+    _providerCache[key] = _CachedProviderEntry.fromSource(source, created);
+    return created;
+  }
+
+  /// Evicts and disposes all cached [BookProvider] instances.
+  Future<void> clear() async {
+    if (_providerCache.isEmpty) return;
+    final entries = _providerCache.values.toList(growable: false);
+    _providerCache.clear();
+    final pending = <Future<void>>[];
+    for (final entry in entries) {
+      final provider = entry.provider;
+      if (provider is DisposableBookProvider) {
+        pending.add(Future<void>.sync(provider.dispose));
+      }
+    }
+    if (pending.isNotEmpty) {
+      await Future.wait(pending);
+    }
+  }
+
+  /// Disposes this factory and releases all cached provider resources.
+  Future<void> dispose() => clear();
+
+  static void _disposeProviderAsync(BookProvider provider) {
+    if (provider is DisposableBookProvider) {
+      unawaited(Future<void>.sync(provider.dispose));
+    }
+  }
+
+  BookProvider _instantiateProvider(BookSource source) {
     switch (source.engineType) {
       case SourceEngineType.jsPlugin:
         final script = _extractJsPluginScript(source);
@@ -60,6 +136,7 @@ class BookProviderFactory {
           httpClient: httpClient,
           rateLimitMsOverride: source.rateLimitMs,
           jsTimeout: defaultJsTimeout,
+          memoryLimitBytes: defaultMemoryLimitBytes,
         );
     }
   }
@@ -91,6 +168,43 @@ class BookProviderFactory {
     }
     return source.rawDefinition;
   }
+}
+
+class _CachedProviderEntry {
+  final BookProvider provider;
+  final SourceEngineType engineType;
+  final String name;
+  final String baseUrl;
+  final String rawDefinition;
+  final int rateLimitMs;
+
+  const _CachedProviderEntry({
+    required this.provider,
+    required this.engineType,
+    required this.name,
+    required this.baseUrl,
+    required this.rawDefinition,
+    required this.rateLimitMs,
+  });
+
+  factory _CachedProviderEntry.fromSource(
+    BookSource source,
+    BookProvider provider,
+  ) => _CachedProviderEntry(
+    provider: provider,
+    engineType: source.engineType,
+    name: source.name,
+    baseUrl: source.baseUrl,
+    rawDefinition: source.rawDefinition,
+    rateLimitMs: source.rateLimitMs,
+  );
+
+  bool matches(BookSource source) =>
+      engineType == source.engineType &&
+      name == source.name &&
+      baseUrl == source.baseUrl &&
+      rawDefinition == source.rawDefinition &&
+      rateLimitMs == source.rateLimitMs;
 }
 
 /// Result returned by [SourceImportExportService.importFromText] and

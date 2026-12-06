@@ -38,6 +38,14 @@ class QjsSandboxRuntime implements JsRuntime {
   static const int maxLogEntries = 500;
   static const int maxLogChars = 128 * 1024;
 
+  static const Set<String> _protectedGlobals = <String>{
+    'JSON',
+    'console',
+    'btoa',
+    'atob',
+    'host',
+  };
+
   final int memoryLimitBytes;
   final int maxStackSizeBytes;
   final bool enableEval;
@@ -48,6 +56,15 @@ class QjsSandboxRuntime implements JsRuntime {
 
   qjs.JSRuntime? _rt;
   qjs.JSFunction? _nativeStringify;
+  qjs.JSValue? _nativeJsonValue;
+  qjs.JSValue? _consoleObjValue;
+  qjs.JSValue? _hostObjValue;
+  qjs.JSValue? _btoaValue;
+  qjs.JSValue? _atobValue;
+  qjs.JSFunction? _reflectDeleteProperty;
+  _LogBuffer? _activeLogs;
+  int _runtimeGeneration = 0;
+  void Function()? _abortActiveEvalOnDispose;
   Future<void>? _evaluateLock;
   bool _disposed = false;
 
@@ -61,6 +78,12 @@ class QjsSandboxRuntime implements JsRuntime {
     Map<String, HostAsyncCallback> asyncHostFunctions = const {},
   }) : _syncHostFunctions = Map.of(syncHostFunctions),
        _asyncHostFunctions = Map.of(asyncHostFunctions);
+
+  /// Monotonically incremented whenever a fresh native QuickJS VM is created.
+  int get runtimeGeneration => _runtimeGeneration;
+
+  /// Whether a native QuickJS VM is currently alive and ready for reuse.
+  bool get isRuntimeActive => !_disposed && _rt != null && !_rt!.isReleased;
 
   qjs.JSRuntime _ensureRuntime() {
     if (_disposed) {
@@ -83,6 +106,8 @@ class QjsSandboxRuntime implements JsRuntime {
           );
     final rt = qjs.JSRuntime.create(config);
     _rt = rt;
+    _runtimeGeneration++;
+    _initializeRuntimeGlobals(rt);
     return rt;
   }
 
@@ -92,16 +117,70 @@ class QjsSandboxRuntime implements JsRuntime {
     final rt = _rt;
     _rt = null;
     _nativeStringify = null;
+    _nativeJsonValue = null;
+    _consoleObjValue = null;
+    _hostObjValue = null;
+    _btoaValue = null;
+    _atobValue = null;
+    _reflectDeleteProperty = null;
+    _activeLogs = null;
     if (rt != null && !rt.isReleased) {
       rt.release();
     }
   }
 
-  /// Captures the pristine `JSON.stringify` so a script that overwrites
-  /// `globalThis.JSON` cannot break host-side value conversion.
+  void _initializeRuntimeGlobals(qjs.JSRuntime rt) {
+    _freezeNativeJson(rt);
+    final reflectVal = rt.global['Reflect'];
+    if (reflectVal.isObject) {
+      _reflectDeleteProperty =
+          reflectVal.asObject['deleteProperty'].asFunctionOrNull;
+    }
+    _installConsole(rt);
+    _installCryptoGlobals(rt);
+    _installHostNamespace(rt);
+  }
+
+  void _restoreRuntimeGlobals(qjs.JSRuntime rt) {
+    if (_nativeJsonValue != null) {
+      rt.global['JSON'] = _nativeJsonValue!;
+    }
+    if (_consoleObjValue != null) {
+      rt.global['console'] = _consoleObjValue!;
+    }
+    if (_btoaValue != null) {
+      rt.global['btoa'] = _btoaValue!;
+    }
+    if (_atobValue != null) {
+      rt.global['atob'] = _atobValue!;
+    }
+    if (_hostObjValue != null) {
+      rt.global['host'] = _hostObjValue!;
+    }
+  }
+
+  void _clearGlobalBinding(qjs.JSRuntime rt, String key) {
+    if (_protectedGlobals.contains(key)) return;
+    final deleteFn = _reflectDeleteProperty;
+    if (deleteFn != null) {
+      final deleted = deleteFn([
+        rt.global.asValue,
+        qjs.JSValue.string(rt, key),
+      ]);
+      if (deleted.isBoolean && deleted.asBoolean) {
+        return;
+      }
+    }
+    rt.global[key] = qjs.JSValue.undefined(rt);
+  }
+
+  /// Captures the pristine `JSON` namespace and `JSON.stringify` before any
+  /// untrusted script executes so overwriting `globalThis.JSON` cannot break
+  /// host-side value conversion or later evaluations.
   void _freezeNativeJson(qjs.JSRuntime rt) {
     final jsonValue = rt.global['JSON'];
     if (!jsonValue.isObject) return;
+    _nativeJsonValue = jsonValue;
     final stringify = jsonValue.asObject['stringify'].asFunctionOrNull;
     if (stringify != null) {
       _nativeStringify = stringify;
@@ -149,12 +228,17 @@ class QjsSandboxRuntime implements JsRuntime {
     CancellationToken? cancelToken,
   }) async {
     cancelToken?.throwIfCancelled();
+    if (_disposed) {
+      throw StateError('QjsSandboxRuntime has already been disposed.');
+    }
 
     final sw = Stopwatch()..start();
     final logs = _LogBuffer();
     final qjs.JSRuntime rt;
     try {
       rt = _ensureRuntime();
+    } on StateError {
+      rethrow;
     } catch (e, st) {
       throw JsExecutionFailure(
         message: 'Failed to initialize QuickJS runtime: $e',
@@ -184,12 +268,18 @@ class QjsSandboxRuntime implements JsRuntime {
       completeErrorOnce(const CancelledFailure());
     }
 
+    _abortActiveEvalOnDispose = () {
+      shouldResetRuntime = true;
+      interruptHandle.requestInterrupt();
+      completeErrorOnce(
+        StateError('QjsSandboxRuntime has already been disposed.'),
+      );
+    };
+
     cancelToken?.addListener(onCancel);
 
-    _freezeNativeJson(rt);
-    _installConsole(rt, logs);
-    _installCryptoGlobals(rt);
-    _installHostNamespace(rt, logs);
+    _activeLogs = logs;
+    _restoreRuntimeGlobals(rt);
     for (final entry in bindings.entries) {
       rt.global[entry.key] = _dartToJs(rt, entry.value);
     }
@@ -227,45 +317,57 @@ class QjsSandboxRuntime implements JsRuntime {
     try {
       rt.setDeadline(timeout);
 
-      final onResolve = qjs.JSFunction.createFromHostFunction(
-        rt,
-        (innerRt, _, args) {
-          final out = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-          if (!completer.isCompleted) {
-            completer.complete(out);
-          }
-          return qjs.JSValue.undefined(innerRt);
-        },
-        name: '__pureReadResolve',
-        length: 1,
-      );
-      final onReject = qjs.JSFunction.createFromHostFunction(
-        rt,
-        (innerRt, _, args) {
-          if (cancelledByToken || (cancelToken?.isCancelled ?? false)) {
-            completeErrorOnce(const CancelledFailure());
-            return qjs.JSValue.undefined(innerRt);
-          }
-          final errVal = args.isEmpty
-              ? qjs.JSValue.string(innerRt, 'Unknown JS rejection')
-              : args.first;
-          completeErrorOnce(
-            _mapJsValueRejection(
-              innerRt,
-              errVal,
-              sourceId: sourceId,
-              timedOutByHost: timedOutByHost,
-            ),
-          );
-          return qjs.JSValue.undefined(innerRt);
-        },
-        name: '__pureReadReject',
-        length: 1,
-      );
-
       final result = rt.evaluateJavascript(script, sourceUrl: 'plugin.js');
 
       if (_isPromiseLike(result)) {
+        final onResolve = qjs.JSFunction.createFromHostFunction(
+          rt,
+          (innerRt, _, args) {
+            try {
+              final out = args.isEmpty ? '' : _jsToString(innerRt, args.first);
+              if (!completer.isCompleted) {
+                completer.complete(out);
+              }
+              return qjs.JSValue.undefined(innerRt);
+            } on qjs.JSException {
+              rethrow;
+            } on Object catch (e) {
+              throw qjs.JSException(qjs.JSError.create(innerRt, e.toString()));
+            }
+          },
+          name: '__pureReadResolve',
+          length: 1,
+        );
+        final onReject = qjs.JSFunction.createFromHostFunction(
+          rt,
+          (innerRt, _, args) {
+            try {
+              if (cancelledByToken || (cancelToken?.isCancelled ?? false)) {
+                completeErrorOnce(const CancelledFailure());
+                return qjs.JSValue.undefined(innerRt);
+              }
+              final errVal = args.isEmpty
+                  ? qjs.JSValue.string(innerRt, 'Unknown JS rejection')
+                  : args.first;
+              completeErrorOnce(
+                _mapJsValueRejection(
+                  innerRt,
+                  errVal,
+                  sourceId: sourceId,
+                  timedOutByHost: timedOutByHost,
+                ),
+              );
+              return qjs.JSValue.undefined(innerRt);
+            } on qjs.JSException {
+              rethrow;
+            } on Object catch (e) {
+              throw qjs.JSException(qjs.JSError.create(innerRt, e.toString()));
+            }
+          },
+          name: '__pureReadReject',
+          length: 1,
+        );
+
         final thenFn = result.asObject['then'].asFunctionUnsafe;
         thenFn([onResolve.asValue, onReject.asValue], result);
 
@@ -300,6 +402,9 @@ class QjsSandboxRuntime implements JsRuntime {
         elapsedMs: sw.elapsedMilliseconds,
       );
     } on AppFailure {
+      if (cancelledByToken || (cancelToken?.isCancelled ?? false)) {
+        shouldResetRuntime = true;
+      }
       rethrow;
     } on qjs.JSException catch (e, st) {
       if (cancelledByToken || (cancelToken?.isCancelled ?? false)) {
@@ -312,20 +417,24 @@ class QjsSandboxRuntime implements JsRuntime {
         timedOutByHost: timedOutByHost,
         stackTrace: st,
       );
-      if (failure.isTimeout) {
+      if (failure.isTimeout || failure.message.contains('out of memory')) {
         shouldResetRuntime = true;
       }
       throw failure;
     } on qjs.JSNativeException catch (e, st) {
+      shouldResetRuntime = true;
       throw JsExecutionFailure(
         message: 'QuickJS native error: ${e.message}',
         sourceId: sourceId,
         cause: e,
         stackTrace: st,
       );
+    } on StateError {
+      shouldResetRuntime = true;
+      rethrow;
     } catch (e, st) {
+      shouldResetRuntime = true;
       if (cancelledByToken || (cancelToken?.isCancelled ?? false)) {
-        shouldResetRuntime = true;
         throw CancelledFailure(cause: e, stackTrace: st);
       }
       throw JsExecutionFailure(
@@ -335,114 +444,124 @@ class QjsSandboxRuntime implements JsRuntime {
         stackTrace: st,
       );
     } finally {
+      _abortActiveEvalOnDispose = null;
       asyncDeadlineTimer?.cancel();
       cancelToken?.removeListener(onCancel);
+      _activeLogs = null;
       if (shouldResetRuntime) {
-        // An interrupted VM can be left mid-execution; rebuild it before the
-        // next script runs.
+        // An interrupted or faulted VM can be left mid-execution; rebuild it
+        // before the next script runs.
         resetRuntime();
       } else if (_rt != null && !_rt!.isReleased) {
-        _rt!.clearDeadline();
-        _rt!.onUncaughtError = null;
-        _rt!.onUnhandledRejection = null;
+        final activeRt = _rt!;
+        for (final key in bindings.keys) {
+          _clearGlobalBinding(activeRt, key);
+        }
+        _restoreRuntimeGlobals(activeRt);
+        activeRt.clearDeadline();
+        activeRt.onUncaughtError = null;
+        activeRt.onUnhandledRejection = null;
       }
     }
   }
 
-  void _installConsole(qjs.JSRuntime rt, _LogBuffer logs) {
+  void _installConsole(qjs.JSRuntime rt) {
     final consoleObj = qjs.JSObject.create(rt);
     for (final level in ['log', 'info', 'warn', 'error', 'debug']) {
       consoleObj[level] = qjs.JSFunction.createFromHostFunction(
         rt,
         (innerRt, _, args) {
-          final text = args.map((a) => _jsToString(innerRt, a)).join(' ');
-          logs.add(level == 'log' ? text : '[$level] $text');
-          return qjs.JSValue.undefined(innerRt);
+          try {
+            final text = args.map((a) => _jsToString(innerRt, a)).join(' ');
+            _activeLogs?.add(level == 'log' ? text : '[$level] $text');
+            return qjs.JSValue.undefined(innerRt);
+          } on qjs.JSException {
+            rethrow;
+          } on Object catch (e) {
+            throw qjs.JSException(qjs.JSError.create(innerRt, e.toString()));
+          }
         },
         name: level,
       ).asValue;
     }
-    rt.global['console'] = consoleObj.asValue;
+    _consoleObjValue = consoleObj.asValue;
+    rt.global['console'] = _consoleObjValue!;
   }
 
   void _installCryptoGlobals(qjs.JSRuntime rt) {
-    rt.global['btoa'] = qjs.JSFunction.createFromHostFunction(
+    _btoaValue = qjs.JSFunction.createFromHostFunction(
       rt,
-      (innerRt, _, args) {
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
         final raw = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-        return qjs.JSValue.string(
-          innerRt,
-          JsCryptoHelpers.base64EncodeString(raw),
-        );
-      },
+        return JsCryptoHelpers.base64EncodeString(raw);
+      }),
       name: 'btoa',
     ).asValue;
+    rt.global['btoa'] = _btoaValue!;
 
-    rt.global['atob'] = qjs.JSFunction.createFromHostFunction(
+    _atobValue = qjs.JSFunction.createFromHostFunction(
       rt,
-      (innerRt, _, args) {
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
         final raw = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-        return qjs.JSValue.string(
-          innerRt,
-          JsCryptoHelpers.base64DecodeString(raw),
-        );
-      },
+        return JsCryptoHelpers.base64DecodeString(raw);
+      }),
       name: 'atob',
     ).asValue;
+    rt.global['atob'] = _atobValue!;
   }
 
-  void _installHostNamespace(qjs.JSRuntime rt, _LogBuffer logs) {
+  void _installHostNamespace(qjs.JSRuntime rt) {
     final hostObj = qjs.JSObject.create(rt);
 
     hostObj['log'] = qjs.JSFunction.createFromHostFunction(
       rt,
       (innerRt, _, args) {
-        final text = args.map((a) => _jsToString(innerRt, a)).join(' ');
-        logs.add(text);
-        return qjs.JSValue.undefined(innerRt);
+        try {
+          final text = args.map((a) => _jsToString(innerRt, a)).join(' ');
+          _activeLogs?.add(text);
+          return qjs.JSValue.undefined(innerRt);
+        } on qjs.JSException {
+          rethrow;
+        } on Object catch (e) {
+          throw qjs.JSException(qjs.JSError.create(innerRt, e.toString()));
+        }
       },
       name: 'log',
     ).asValue;
 
     hostObj['md5'] = qjs.JSFunction.createFromHostFunction(
       rt,
-      (innerRt, _, args) {
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
         final input = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-        return qjs.JSValue.string(innerRt, JsCryptoHelpers.md5Hex(input));
-      },
+        return JsCryptoHelpers.md5Hex(input);
+      }),
       name: 'md5',
     ).asValue;
 
     hostObj['md5Encode16'] = qjs.JSFunction.createFromHostFunction(
       rt,
-      (innerRt, _, args) {
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
         final input = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-        return qjs.JSValue.string(innerRt, JsCryptoHelpers.md5Hex16(input));
-      },
+        return JsCryptoHelpers.md5Hex16(input);
+      }),
       name: 'md5Encode16',
     ).asValue;
 
     hostObj['base64Encode'] = qjs.JSFunction.createFromHostFunction(
       rt,
-      (innerRt, _, args) {
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
         final input = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-        return qjs.JSValue.string(
-          innerRt,
-          JsCryptoHelpers.base64EncodeString(input),
-        );
-      },
+        return JsCryptoHelpers.base64EncodeString(input);
+      }),
       name: 'base64Encode',
     ).asValue;
 
     hostObj['base64Decode'] = qjs.JSFunction.createFromHostFunction(
       rt,
-      (innerRt, _, args) {
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
         final input = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-        return qjs.JSValue.string(
-          innerRt,
-          JsCryptoHelpers.base64DecodeString(input),
-        );
-      },
+        return JsCryptoHelpers.base64DecodeString(input);
+      }),
       name: 'base64Decode',
     ).asValue;
 
@@ -550,25 +669,19 @@ class QjsSandboxRuntime implements JsRuntime {
 
     hostObj['t2s'] = qjs.JSFunction.createFromHostFunction(
       rt,
-      (innerRt, _, args) {
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
         final input = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-        return qjs.JSValue.string(
-          innerRt,
-          ChineseT2SConverter.traditionalToSimplified(input),
-        );
-      },
+        return ChineseT2SConverter.traditionalToSimplified(input);
+      }),
       name: 't2s',
     ).asValue;
 
     hostObj['s2t'] = qjs.JSFunction.createFromHostFunction(
       rt,
-      (innerRt, _, args) {
+      (innerRt, _, args) => _runHostCrypto(innerRt, () {
         final input = args.isEmpty ? '' : _jsToString(innerRt, args.first);
-        return qjs.JSValue.string(
-          innerRt,
-          ChineseT2SConverter.simplifiedToTraditional(input),
-        );
-      },
+        return ChineseT2SConverter.simplifiedToTraditional(input);
+      }),
       name: 's2t',
     ).asValue;
 
@@ -681,11 +794,10 @@ class QjsSandboxRuntime implements JsRuntime {
     for (final entry in _syncHostFunctions.entries) {
       hostObj[entry.key] = qjs.JSFunction.createFromHostFunction(
         rt,
-        (innerRt, _, args) {
+        (innerRt, _, args) => _runHostCrypto(innerRt, () {
           final dartArgs = args.map((a) => _jsToDart(innerRt, a)).toList();
-          final res = entry.value(dartArgs);
-          return _dartToJs(innerRt, res);
-        },
+          return entry.value(dartArgs);
+        }),
         name: entry.key,
       ).asValue;
     }
@@ -694,20 +806,28 @@ class QjsSandboxRuntime implements JsRuntime {
       hostObj[entry.key] = qjs.JSFunction.createFromHostFunction(
         rt,
         (innerRt, _, args) {
-          final dartArgs = args.map((a) => _jsToDart(innerRt, a)).toList();
-          return qjs.JSPromise.fromAsyncFunction(innerRt, () async {
-            final res = await entry.value(dartArgs);
-            if (innerRt.isReleased) {
-              throw StateError('JSRuntime released');
-            }
-            return _dartToJs(innerRt, res);
-          });
+          try {
+            final dartArgs = args.map((a) => _jsToDart(innerRt, a)).toList();
+            return qjs.JSPromise.fromAsyncFunction(innerRt, () async {
+              final res = await entry.value(dartArgs);
+              if (innerRt.isReleased) {
+                throw StateError('JSRuntime released');
+              }
+              return _dartToJs(innerRt, res);
+            });
+          } on qjs.JSException {
+            rethrow;
+          } on Object catch (e) {
+            throw qjs.JSException(qjs.JSError.create(innerRt, e.toString()));
+          }
         },
         name: entry.key,
       ).asValue;
     }
 
-    rt.global['host'] = hostObj.asValue;
+    hostObj.freeze();
+    _hostObjValue = hostObj.asValue;
+    rt.global['host'] = _hostObjValue!;
   }
 
   static qjs.JSValue _runHostCrypto(
@@ -716,6 +836,8 @@ class QjsSandboxRuntime implements JsRuntime {
   ) {
     try {
       return _dartToJs(rt, action());
+    } on qjs.JSException {
+      rethrow;
     } on Object catch (e) {
       throw qjs.JSException(qjs.JSError.create(rt, e.toString()));
     }
@@ -1046,6 +1168,8 @@ class QjsSandboxRuntime implements JsRuntime {
   Future<void> dispose() async {
     _disposed = true;
     _evaluateLock = null;
+    _abortActiveEvalOnDispose?.call();
+    _abortActiveEvalOnDispose = null;
     resetRuntime();
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:html/dom.dart';
@@ -25,11 +26,122 @@ import 'jsoup_css_selector.dart';
 class LegadoSelectorEngine {
   const LegadoSelectorEngine._();
 
+  static const int maxCachedCompiledRegexes = 256;
+  static const int maxCachedJsonPaths = 256;
+  static const int maxCachedDocuments = 32;
+  static const int _maxSingleCachedDocumentChars = 1024 * 1024;
+  static const int _maxTotalCachedDocumentChars = 4 * 1024 * 1024;
+
+  static final _BoundedEngineLruCache<(String, bool, bool, bool), RegExp?>
+  _compiledRegexCache =
+      _BoundedEngineLruCache<(String, bool, bool, bool), RegExp?>(
+        maxCachedCompiledRegexes,
+      );
+
+  static final _BoundedEngineLruCache<String, JsonPath?> _jsonPathCache =
+      _BoundedEngineLruCache<String, JsonPath?>(maxCachedJsonPaths);
+
+  static final _ByteBoundedEngineLruCache<String, _CachedHtmlContext>
+  _htmlDomCache = _ByteBoundedEngineLruCache<String, _CachedHtmlContext>(
+    maxEntries: maxCachedDocuments,
+    maxTotalChars: _maxTotalCachedDocumentChars,
+    sizeOf: (_CachedHtmlContext entry) => entry.charLength,
+  );
+
+  static final _ByteBoundedEngineLruCache<String, _CachedJsonValue>
+  _jsonDecodeCache = _ByteBoundedEngineLruCache<String, _CachedJsonValue>(
+    maxEntries: maxCachedDocuments,
+    maxTotalChars: _maxTotalCachedDocumentChars,
+    sizeOf: (_CachedJsonValue entry) => entry.charLength,
+  );
+
+  /// Current number of cached compiled Legado regular expressions.
+  static int get cachedRegexCount => _compiledRegexCache.length;
+
+  /// Current number of cached parsed [JsonPath] expressions.
+  static int get cachedJsonPathCount => _jsonPathCache.length;
+
+  /// Current number of cached parsed HTML DOM documents.
+  static int get cachedHtmlDomCount => _htmlDomCache.length;
+
+  /// Current number of cached decoded JSON payloads.
+  static int get cachedJsonDecodeCount => _jsonDecodeCache.length;
+
+  /// Clears selector-engine caches (intended for tests and memory trim).
+  static void clearCaches() {
+    _compiledRegexCache.clear();
+    _jsonPathCache.clear();
+    _htmlDomCache.clear();
+    _jsonDecodeCache.clear();
+  }
+
+  /// Returns `true` when [input] trims to a valid JSON object/array container.
+  static bool isJsonContainer(String input) {
+    final trimmed = input.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false;
+    final entry = _decodeJsonCached(trimmed);
+    return entry.valid && (entry.value is Map || entry.value is List);
+  }
+
   static const String _regexMatchEnvelopePrefix = '\u0000__LEGADO_REGEX_MATCH__:';
   static final RegExp _inlineFlagTokenRegex = RegExp(
     r'\(\?((?:[imsuxdIMSUD]+(?:-[imsuxdIMSUD]+)?)|(?:-[imsuxdIMSUD]+))([):])',
   );
-  static final RegExp _captureGroupRefRegex = RegExp(r'\$\{\d+\}|\$\d+');
+  static final RegExp _captureGroupRefRegex = RegExp(r'\$\{(\d+)\}|\$(\d+)');
+  static final RegExp _pageConditionalRegex = RegExp(r'<([^<>]*),([^<>]*)>');
+  static final RegExp _htmlOpenTagWithAttrRegex = RegExp(
+    r'^/?[a-zA-Z][a-zA-Z0-9]*\s+[a-zA-Z_-]+\s*=',
+  );
+  static final RegExp _singleBraceTemplateRegex = RegExp(
+    r'\{(\$\.[^}]+|@@[^}]+)\}',
+  );
+  static final RegExp _whitespaceSplitRegex = RegExp(r'\s+');
+  static final RegExp _trailingDotColonIndexRegex = RegExp(
+    r'^(.*)\.(-?\d+(?::-?\d+)+)$',
+  );
+  static final RegExp _trailingDotIndexRegex = RegExp(r'^(.*)\.(-?\d+)$');
+  static final RegExp _discreteIndexSplitRegex = RegExp(r'[:,\s]+');
+  static final RegExp _plainIdentifierRegex = RegExp(
+    r'^[a-zA-Z_][a-zA-Z0-9_-]*$',
+  );
+  static final RegExp _htmlCommentRegex = RegExp(
+    r'<!--[\s\S]*?-->',
+    caseSensitive: false,
+  );
+  static final RegExp _scriptTagRegex = RegExp(
+    r'<script[\s\S]*?</script>',
+    caseSensitive: false,
+  );
+  static final RegExp _styleTagRegex = RegExp(
+    r'<style[\s\S]*?</style>',
+    caseSensitive: false,
+  );
+  static final RegExp _brTagRegex = RegExp(
+    r'<br\s*/?>',
+    caseSensitive: false,
+  );
+  static final RegExp _blockCloseTagRegex = RegExp(
+    r'</(p|div|li|h[1-6]|tr)\s*>',
+    caseSensitive: false,
+  );
+  static final RegExp _pDivOpenTagRegex = RegExp(
+    r'<(p|div)[^>]*>',
+    caseSensitive: false,
+  );
+  static final RegExp _anyHtmlTagRegex = RegExp(r'<[^>]+>');
+  static final RegExp _numericHtmlEntityRegex = RegExp(
+    r'&#(x?[0-9a-fA-F]+);',
+  );
+  static final RegExp _inlineSpaceCollapseRegex = RegExp(r'[ \t\r\f]+');
+  static final RegExp _excessBlankLinesRegex = RegExp(r'\n{3,}');
+  static final RegExp _xpathPositionalFuncRegex = RegExp(
+    r'\b(?:position|last)\s*\(',
+    caseSensitive: false,
+  );
+  static final RegExp _bareRelativeXPathRegex = RegExp(
+    r'^(?:[a-zA-Z_*][\w-]*(?:\[[^\]]*\])?)(?:/(?:[a-zA-Z_*][\w-]*(?:\[[^\]]*\])?|@[a-zA-Z_-]+|text\(\)|string\(\)))+$',
+  );
+  static final RegExp _cssIdentRegex = RegExp(r'^[a-zA-Z_-][a-zA-Z0-9_-]*$');
 
   /// Returns `true` when [input] carries an encoded all-in-one regex match
   /// item produced by [selectElements].
@@ -74,7 +186,7 @@ class LegadoSelectorEngine {
   /// [groups].
   static String expandCaptureGroups(String template, List<String> groups) {
     if (!template.contains(r'$')) return template;
-    return template.replaceAllMapped(RegExp(r'\$\{(\d+)\}|\$(\d+)'), (m) {
+    return template.replaceAllMapped(_captureGroupRefRegex, (m) {
       final idxStr = m.group(1) ?? m.group(2)!;
       final groupIdx = int.tryParse(idxStr);
       if (groupIdx != null && groupIdx >= 0 && groupIdx < groups.length) {
@@ -96,8 +208,15 @@ class LegadoSelectorEngine {
     bool defaultCaseSensitive = true,
   }) {
     if (rawPattern.isEmpty) return null;
-    var dotAll = defaultDotAll;
-    var multiLine = defaultMultiLine;
+    final key = (
+      rawPattern,
+      defaultDotAll,
+      defaultMultiLine,
+      defaultCaseSensitive,
+    );
+    return _compiledRegexCache.getOrPut(key, () {
+      var dotAll = defaultDotAll;
+      var multiLine = defaultMultiLine;
     var caseSensitive = defaultCaseSensitive;
 
     final out = StringBuffer();
@@ -159,22 +278,23 @@ class LegadoSelectorEngine {
         }
       }
 
-      out.write(ch);
-      i++;
-    }
+        out.write(ch);
+        i++;
+      }
 
-    final cleaned = out.toString();
-    if (cleaned.isEmpty) return null;
-    try {
-      return RegExp(
-        cleaned,
-        dotAll: dotAll,
-        multiLine: multiLine,
-        caseSensitive: caseSensitive,
-      );
-    } on FormatException {
-      return null;
-    }
+      final cleaned = out.toString();
+      if (cleaned.isEmpty) return null;
+      try {
+        return RegExp(
+          cleaned,
+          dotAll: dotAll,
+          multiLine: multiLine,
+          caseSensitive: caseSensitive,
+        );
+      } on FormatException {
+        return null;
+      }
+    });
   }
 
   static const Set<String> _knownExtractors = <String>{
@@ -428,15 +548,64 @@ class LegadoSelectorEngine {
     }
   }
 
+  static _CachedJsonValue _decodeJsonCached(String rawJson) {
+    final trimmed = rawJson.trim();
+    if (trimmed.isEmpty) {
+      return const _CachedJsonValue(valid: false, value: null, charLength: 0);
+    }
+    if (trimmed.length > _maxSingleCachedDocumentChars) {
+      try {
+        return _CachedJsonValue(
+          valid: true,
+          value: jsonDecode(trimmed),
+          charLength: trimmed.length,
+        );
+      } catch (_) {
+        return const _CachedJsonValue(
+          valid: false,
+          value: null,
+          charLength: 0,
+        );
+      }
+    }
+    return _jsonDecodeCache.getOrPut(trimmed, () {
+      try {
+        return _CachedJsonValue(
+          valid: true,
+          value: jsonDecode(trimmed),
+          charLength: trimmed.length,
+        );
+      } catch (_) {
+        return _CachedJsonValue(
+          valid: false,
+          value: null,
+          charLength: trimmed.length,
+        );
+      }
+    });
+  }
+
+  static JsonPath? _compileJsonPathCached(String cleanExpr) {
+    return _jsonPathCache.getOrPut(cleanExpr, () {
+      try {
+        return JsonPath(cleanExpr);
+      } catch (_) {
+        return null;
+      }
+    });
+  }
+
   /// Evaluates a JSONPath expression against JSON [jsonText].
   static List<String> selectJsonPath(String jsonText, String expr) {
     final cleanExpr = expr.trim();
     if (cleanExpr.isEmpty) return const <String>[];
     try {
-      final decoded = jsonDecode(jsonText);
-      final path = JsonPath(cleanExpr);
+      final jsonEntry = _decodeJsonCached(jsonText);
+      if (!jsonEntry.valid) return const <String>[];
+      final path = _compileJsonPathCached(cleanExpr);
+      if (path == null) return const <String>[];
       final out = <String>[];
-      for (final value in path.readValues(decoded)) {
+      for (final value in path.readValues(jsonEntry.value)) {
         if (value == null) continue;
         if (value is String) {
           if (value.isNotEmpty) out.add(value);
@@ -459,9 +628,13 @@ class LegadoSelectorEngine {
     final cleanExpr = expr.trim();
     if (cleanExpr.isEmpty) return const <String>[];
     try {
-      final decoded = jsonDecode(jsonText);
-      final path = JsonPath(cleanExpr);
-      final rawMatches = path.readValues(decoded).toList(growable: false);
+      final jsonEntry = _decodeJsonCached(jsonText);
+      if (!jsonEntry.valid) return const <String>[];
+      final path = _compileJsonPathCached(cleanExpr);
+      if (path == null) return const <String>[];
+      final rawMatches = path
+          .readValues(jsonEntry.value)
+          .toList(growable: false);
       final out = <String>[];
       if (rawMatches.length == 1 && rawMatches.first is List<Object?>) {
         final list = rawMatches.first as List<Object?>;
@@ -542,12 +715,10 @@ class LegadoSelectorEngine {
     if (rawTemplate.trimLeft().toLowerCase().startsWith('data:')) {
       return rawTemplate;
     }
-    return rawTemplate.replaceAllMapped(RegExp(r'<([^<>]*),([^<>]*)>'), (m) {
+    return rawTemplate.replaceAllMapped(_pageConditionalRegex, (m) {
       final first = m.group(1) ?? '';
       // Avoid rewriting HTML open tags like `<a href="data:...,...">`.
-      if (RegExp(
-        r'^/?[a-zA-Z][a-zA-Z0-9]*\s+[a-zA-Z_-]+\s*=',
-      ).hasMatch(first.trimLeft())) {
+      if (_htmlOpenTagWithAttrRegex.hasMatch(first.trimLeft())) {
         return m.group(0)!;
       }
       final rest = m.group(2) ?? '';
@@ -649,9 +820,7 @@ class LegadoSelectorEngine {
     if (!rawTemplate.contains(r'{$.') && !rawTemplate.contains('{@@')) {
       return rawTemplate;
     }
-    return rawTemplate.replaceAllMapped(RegExp(r'\{(\$\.[^}]+|@@[^}]+)\}'), (
-      m,
-    ) {
+    return rawTemplate.replaceAllMapped(_singleBraceTemplateRegex, (m) {
       final inner = m.group(1)!.trim();
       final rule = inner.startsWith('@@') ? inner.substring(2) : inner;
       return selectOne(contextInput, rule);
@@ -1140,7 +1309,7 @@ class LegadoSelectorEngine {
       final classes = trimmed
           .substring(6)
           .trim()
-          .split(RegExp(r'\s+'))
+          .split(_whitespaceSplitRegex)
           .where((c) => c.isNotEmpty)
           .toList(growable: false);
       if (classes.isEmpty) return const <Element>[];
@@ -1250,9 +1419,7 @@ class LegadoSelectorEngine {
       }
 
       // 3. Pop trailing dot index `.0` / `.-1` or dot-colon index list `.1:2:4`.
-      final dotColonMatch = RegExp(
-        r'^(.*)\.(-?\d+(?::-?\d+)+)$',
-      ).firstMatch(working);
+      final dotColonMatch = _trailingDotColonIndexRegex.firstMatch(working);
       if (dotColonMatch != null) {
         final prefix = dotColonMatch.group(1)!.trim();
         final spec = dotColonMatch.group(2)!;
@@ -1268,7 +1435,7 @@ class LegadoSelectorEngine {
           }
         }
       } else {
-        final idxMatch = RegExp(r'^(.*)\.(-?\d+)$').firstMatch(working);
+        final idxMatch = _trailingDotIndexRegex.firstMatch(working);
         if (idxMatch != null) {
           final prefix = idxMatch.group(1)!.trim();
           final parsedIdx = int.tryParse(idxMatch.group(2)!);
@@ -1296,7 +1463,7 @@ class LegadoSelectorEngine {
 
   static List<int> _parseDiscreteIndexList(String spec) {
     final out = <int>[];
-    for (final token in spec.split(RegExp(r'[:,\s]+'))) {
+    for (final token in spec.split(_discreteIndexSplitRegex)) {
       if (token.isEmpty) continue;
       final parsed = int.tryParse(token);
       if (parsed != null) out.add(parsed);
@@ -1370,7 +1537,7 @@ class LegadoSelectorEngine {
 
   static _BracketIndexTerm? _parseBracketSingleTerm(String s) {
     if (s.isEmpty) return null;
-    final clean = s.replaceAll(RegExp(r'\s+'), '');
+    final clean = s.replaceAll(_whitespaceSplitRegex, '');
     if (!clean.contains(':')) {
       final idx = int.tryParse(clean);
       if (idx == null) return null;
@@ -1507,7 +1674,7 @@ class LegadoSelectorEngine {
   }
 
   static bool _isPlainIdentifier(String token) =>
-      RegExp(r'^[a-zA-Z_][a-zA-Z0-9_-]*$').hasMatch(token);
+      _plainIdentifierRegex.hasMatch(token);
 
   static String _extractValue(
     Element el,
@@ -1536,18 +1703,9 @@ class LegadoSelectorEngine {
 
   static String _stripScriptAndStyle(String htmlSnippet) {
     return htmlSnippet
-        .replaceAll(
-          RegExp(r'<!--[\s\S]*?-->', caseSensitive: false),
-          '',
-        )
-        .replaceAll(
-          RegExp(r'<script[\s\S]*?</script>', caseSensitive: false),
-          '',
-        )
-        .replaceAll(
-          RegExp(r'<style[\s\S]*?</style>', caseSensitive: false),
-          '',
-        );
+        .replaceAll(_htmlCommentRegex, '')
+        .replaceAll(_scriptTagRegex, '')
+        .replaceAll(_styleTagRegex, '');
   }
 
   static String _directText(Element el) {
@@ -1561,13 +1719,10 @@ class LegadoSelectorEngine {
   /// stripping `<script>`, `<style>`, and HTML comments.
   static String htmlToParagraphs(String htmlSnippet) {
     var text = _stripScriptAndStyle(htmlSnippet)
-        .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
-        .replaceAll(
-          RegExp(r'</(p|div|li|h[1-6]|tr)\s*>', caseSensitive: false),
-          '\n',
-        )
-        .replaceAll(RegExp(r'<(p|div)[^>]*>', caseSensitive: false), '')
-        .replaceAll(RegExp(r'<[^>]+>'), '');
+        .replaceAll(_brTagRegex, '\n')
+        .replaceAll(_blockCloseTagRegex, '\n')
+        .replaceAll(_pDivOpenTagRegex, '')
+        .replaceAll(_anyHtmlTagRegex, '');
 
     text = _decodeHtmlEntities(text);
 
@@ -1590,7 +1745,7 @@ class LegadoSelectorEngine {
         .replaceAll('&apos;', "'")
         .replaceAll('&#39;', "'");
     if (out.contains('&#')) {
-      out = out.replaceAllMapped(RegExp(r'&#(x?[0-9a-fA-F]+);'), (m) {
+      out = out.replaceAllMapped(_numericHtmlEntityRegex, (m) {
         final raw = m.group(1)!;
         final code = raw.startsWith('x') || raw.startsWith('X')
             ? int.tryParse(raw.substring(1), radix: 16)
@@ -1607,8 +1762,8 @@ class LegadoSelectorEngine {
   static String _cleanText(String raw) {
     return raw
         .replaceAll('\u00A0', ' ')
-        .replaceAll(RegExp(r'[ \t\r\f]+'), ' ')
-        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+        .replaceAll(_inlineSpaceCollapseRegex, ' ')
+        .replaceAll(_excessBlankLinesRegex, '\n\n')
         .trim();
   }
 
@@ -1622,12 +1777,37 @@ class LegadoSelectorEngine {
     bool hasHtmlTag,
     Element? fragmentRoot,
   }) _parseHtmlWithContext(String rawHtml) {
+    if (rawHtml.length > _maxSingleCachedDocumentChars) {
+      final uncached = _parseHtmlUncached(rawHtml);
+      return (
+        doc: uncached.doc,
+        hasHtmlTag: uncached.hasHtmlTag,
+        fragmentRoot: uncached.fragmentRoot,
+      );
+    }
+    final cached = _htmlDomCache.getOrPut(
+      rawHtml,
+      () => _parseHtmlUncached(rawHtml),
+    );
+    return (
+      doc: cached.doc,
+      hasHtmlTag: cached.hasHtmlTag,
+      fragmentRoot: cached.fragmentRoot,
+    );
+  }
+
+  static _CachedHtmlContext _parseHtmlUncached(String rawHtml) {
     final trimmed = rawHtml.trim();
     final lower = trimmed.toLowerCase();
     final hasHtmlTag = lower.contains('<html');
     if (hasHtmlTag) {
       final doc = html_parser.parse(rawHtml);
-      return (doc: doc, hasHtmlTag: true, fragmentRoot: doc.documentElement);
+      return _CachedHtmlContext(
+        doc: doc,
+        hasHtmlTag: true,
+        fragmentRoot: doc.documentElement,
+        charLength: rawHtml.length,
+      );
     }
 
     final tableMatch = _leadingTableTagRegex.firstMatch(trimmed);
@@ -1656,7 +1836,12 @@ class LegadoSelectorEngine {
           fragRoot = table.children.length == 1 ? table.children.first : table;
         }
       }
-      return (doc: doc, hasHtmlTag: false, fragmentRoot: fragRoot ?? doc.body);
+      return _CachedHtmlContext(
+        doc: doc,
+        hasHtmlTag: false,
+        fragmentRoot: fragRoot ?? doc.body,
+        charLength: rawHtml.length,
+      );
     }
 
     final doc = html_parser.parse(rawHtml);
@@ -1664,7 +1849,12 @@ class LegadoSelectorEngine {
     final fragRoot = body != null && body.children.length == 1
         ? body.children.first
         : body;
-    return (doc: doc, hasHtmlTag: false, fragmentRoot: fragRoot);
+    return _CachedHtmlContext(
+      doc: doc,
+      hasHtmlTag: false,
+      fragmentRoot: fragRoot,
+      charLength: rawHtml.length,
+    );
   }
 
   static bool _startsWithCombinator(String selector) {
@@ -1772,7 +1962,7 @@ class LegadoSelectorEngine {
   }
 
   static bool _containsXPathPositionalFunc(String path) =>
-      RegExp(r'\b(?:position|last)\s*\(', caseSensitive: false).hasMatch(path);
+      _xpathPositionalFuncRegex.hasMatch(path);
 
   static List<String> _evaluateXPathValueBranch(
     Element rootNode,
@@ -2044,9 +2234,7 @@ class LegadoSelectorEngine {
         lower.startsWith('/html')) {
       return true;
     }
-    return RegExp(
-      r'^(?:[a-zA-Z_*][\w-]*(?:\[[^\]]*\])?)(?:/(?:[a-zA-Z_*][\w-]*(?:\[[^\]]*\])?|@[a-zA-Z_-]+|text\(\)|string\(\)))+$',
-    ).hasMatch(trimmed);
+    return _bareRelativeXPathRegex.hasMatch(trimmed);
   }
 
   static bool _isJsonPathRule(String rule) {
@@ -2233,7 +2421,7 @@ class LegadoSelectorEngine {
 
   static String _expandReplacement(String template, Match match) {
     if (!template.contains(r'$')) return template;
-    return template.replaceAllMapped(RegExp(r'\$\{(\d+)\}|\$(\d+)'), (m) {
+    return template.replaceAllMapped(_captureGroupRefRegex, (m) {
       final idxStr = m.group(1) ?? m.group(2)!;
       final groupIdx = int.tryParse(idxStr);
       if (groupIdx != null && groupIdx >= 0 && groupIdx <= match.groupCount) {
@@ -2309,7 +2497,7 @@ class LegadoSelectorEngine {
   }
 
   static String _escapeCssIdentIfNeeded(String className) {
-    if (RegExp(r'^[a-zA-Z_-][a-zA-Z0-9_-]*$').hasMatch(className)) {
+    if (_cssIdentRegex.hasMatch(className)) {
       return className;
     }
     return '[class~="${className.replaceAll('"', r'\"')}"]';
@@ -2659,4 +2847,103 @@ class _XPathPosPredParser {
 
   static bool _isIdentChar(int code) =>
       _isIdentStart(code) || (code >= 0x30 && code <= 0x39);
+}
+
+class _CachedHtmlContext {
+  final Document doc;
+  final bool hasHtmlTag;
+  final Element? fragmentRoot;
+  final int charLength;
+
+  const _CachedHtmlContext({
+    required this.doc,
+    required this.hasHtmlTag,
+    required this.fragmentRoot,
+    required this.charLength,
+  });
+}
+
+class _CachedJsonValue {
+  final bool valid;
+  final Object? value;
+  final int charLength;
+
+  const _CachedJsonValue({
+    required this.valid,
+    required this.value,
+    required this.charLength,
+  });
+}
+
+class _BoundedEngineLruCache<K extends Object, V> {
+  final int capacity;
+  final LinkedHashMap<K, V> _map = LinkedHashMap<K, V>();
+
+  _BoundedEngineLruCache(this.capacity) : assert(capacity > 0);
+
+  int get length => _map.length;
+
+  void clear() => _map.clear();
+
+  V getOrPut(K key, V Function() compute) {
+    if (_map.containsKey(key)) {
+      final existing = _map.remove(key) as V;
+      _map[key] = existing;
+      return existing;
+    }
+    final computed = compute();
+    if (_map.containsKey(key)) {
+      _map.remove(key);
+    } else if (_map.length >= capacity && _map.isNotEmpty) {
+      _map.remove(_map.keys.first);
+    }
+    _map[key] = computed;
+    return computed;
+  }
+}
+
+class _ByteBoundedEngineLruCache<K extends Object, V> {
+  final int maxEntries;
+  final int maxTotalChars;
+  final int Function(V value) sizeOf;
+  final LinkedHashMap<K, V> _map = LinkedHashMap<K, V>();
+  int _totalChars = 0;
+
+  _ByteBoundedEngineLruCache({
+    required this.maxEntries,
+    required this.maxTotalChars,
+    required this.sizeOf,
+  }) : assert(maxEntries > 0),
+       assert(maxTotalChars > 0);
+
+  int get length => _map.length;
+
+  void clear() {
+    _map.clear();
+    _totalChars = 0;
+  }
+
+  V getOrPut(K key, V Function() compute) {
+    if (_map.containsKey(key)) {
+      final existing = _map.remove(key) as V;
+      _map[key] = existing;
+      return existing;
+    }
+    final computed = compute();
+    final computedChars = sizeOf(computed);
+    if (_map.containsKey(key)) {
+      final prev = _map.remove(key) as V;
+      _totalChars -= sizeOf(prev);
+    }
+    while (_map.isNotEmpty &&
+        (_map.length >= maxEntries ||
+            _totalChars + computedChars > maxTotalChars)) {
+      final oldestKey = _map.keys.first;
+      final oldestVal = _map.remove(oldestKey) as V;
+      _totalChars -= sizeOf(oldestVal);
+    }
+    _map[key] = computed;
+    _totalChars += computedChars;
+    return computed;
+  }
 }
