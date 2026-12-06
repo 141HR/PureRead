@@ -625,28 +625,34 @@ void main() {
         ),
       );
       await tester.pump();
+      // While the async file image is still decoding (frame == null), cover art
+      // configures ResizeImage + gaplessPlayback without rendering duplicate text.
+      expect(find.text('缺失封面书籍'), findsOneWidget);
+      final gridImage = tester.widget<Image>(find.byType(Image).first);
+      expect(gridImage.gaplessPlayback, isTrue);
+      expect(gridImage.image, isA<ResizeImage>());
       await tester.runAsync(() async {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       });
       await tester.pump();
 
+      expect(find.byType(Image), findsNothing);
       expect(find.text('缺失封面书籍'), findsAtLeastNWidgets(1));
-      final gridImage = tester.widget<Image>(find.byType(Image).first);
-      expect(gridImage.gaplessPlayback, isTrue);
-      expect(gridImage.image, isA<ResizeImage>());
       expect(tester.takeException(), isNull);
 
       await tester.tap(find.byTooltip('切换列表视图'));
       await tester.pump();
+      expect(find.text('缺失封面书籍'), findsOneWidget);
+      final listImage = tester.widget<Image>(find.byType(Image).first);
+      expect(listImage.gaplessPlayback, isTrue);
+      expect(listImage.image, isA<ResizeImage>());
       await tester.runAsync(() async {
         await Future<void>.delayed(const Duration(milliseconds: 50));
       });
       await tester.pump();
 
+      expect(find.byType(Image), findsNothing);
       expect(find.text('缺失封面书籍'), findsOneWidget);
-      final listImage = tester.widget<Image>(find.byType(Image).first);
-      expect(listImage.gaplessPlayback, isTrue);
-      expect(listImage.image, isA<ResizeImage>());
       expect(tester.takeException(), isNull);
     },
   );
