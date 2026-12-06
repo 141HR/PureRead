@@ -1,4 +1,4 @@
-import '../../infrastructure/tts/tts.dart';
+import '../../domain/domain.dart';
 import 'tts_sentence_splitter.dart';
 
 /// Lifecycle status of the TTS playback session.

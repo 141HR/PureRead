@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/application/core_providers.dart';
 import 'package:pureread/application/reader/reader_theme_x.dart';
 import 'package:pureread/domain/domain.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/presentation/bookshelf/bookshelf_page.dart';
 
 class _TestBookRepo implements BookRepository {

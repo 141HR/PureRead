@@ -25,7 +25,6 @@ import 'package:pureread/infrastructure/database/drift_backup_repository.dart';
 import 'package:pureread/infrastructure/js/js_crypto_helpers.dart';
 import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/infrastructure/storage/chapter_cache_store.dart';
 import 'package:pureread/infrastructure/storage/storage.dart';
 import 'package:pureread/presentation/bookshelf/bookshelf_page.dart';
@@ -431,7 +430,10 @@ PureReadRuntime _createRuntime({
   final fontStorage = FontStorageService(pathResolver);
   final httpClient = SourceHttpClient();
   final cacheStore = ChapterCacheStore(pathResolver);
-  final providerFactory = BookProviderFactory(httpClient: httpClient);
+  final providerFactory = BookProviderFactory(
+    httpClient: httpClient,
+    jsRuntimeFactory: createQjsSandboxRuntime,
+  );
   const importExportService = SourceImportExportService();
   final backupRepo = DriftBackupRepository(database, pathResolver);
 
@@ -1149,7 +1151,10 @@ java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "f041c49714d39908", "01234567
           },
         });
 
-        final factory = BookProviderFactory(httpClient: httpClient);
+        final factory = BookProviderFactory(
+          httpClient: httpClient,
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
         final now = DateTime.utc(2026, 11, 25);
         final provider = factory.createProvider(
           BookSource(

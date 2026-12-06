@@ -6,11 +6,21 @@ import 'package:charset/charset.dart';
 import 'package:qjs/qjs.dart' as qjs;
 
 import '../../domain/domain.dart';
-import '../../engine/source_engine/parsing/chinese_t2s_converter.dart';
+import '../../shared/text/chinese_t2s_converter.dart';
 import 'js_crypto_helpers.dart';
 
-typedef HostSyncCallback = Object? Function(List<Object?> args);
-typedef HostAsyncCallback = Future<Object?> Function(List<Object?> args);
+typedef HostSyncCallback = JsHostSyncCallback;
+typedef HostAsyncCallback = JsHostAsyncCallback;
+
+/// Top-level [JsRuntimeFactory] producing a hardened [QjsSandboxRuntime].
+JsRuntime createQjsSandboxRuntime({
+  int memoryLimitBytes = kDefaultJsMemoryLimitBytes, int maxStackSizeBytes = kDefaultJsMaxStackSizeBytes,
+  bool enableEval = false, bool es6Proxy = false, String? sourceId,
+  Map<String, JsHostSyncCallback> syncHostFunctions = const {}, Map<String, JsHostAsyncCallback> asyncHostFunctions = const {},
+}) => QjsSandboxRuntime(
+  memoryLimitBytes: memoryLimitBytes, maxStackSizeBytes: maxStackSizeBytes, enableEval: enableEval,
+  es6Proxy: es6Proxy, sourceId: sourceId, syncHostFunctions: syncHostFunctions, asyncHostFunctions: asyncHostFunctions,
+);
 
 /// Sandboxed QuickJS runtime implementation backed by `package:qjs` (QuickJS-NG
 /// via Dart Native Assets + `dart:ffi`).
@@ -29,9 +39,9 @@ typedef HostAsyncCallback = Future<Object?> Function(List<Object?> args);
 ///   `btoa`/`atob`), and FIPS-197 AES / FIPS-46 DES symmetric crypto
 ///   (`host.aesEncodeBase64`, `host.aesDecodeBase64`, `host.symmetricCrypto`)
 ///   helpers
-class QjsSandboxRuntime implements JsRuntime {
-  static const int defaultMemoryLimitBytes = 64 * 1024 * 1024;
-  static const int defaultMaxStackSizeBytes = 512 * 1024;
+class QjsSandboxRuntime implements ManagedJsRuntime {
+  static const int defaultMemoryLimitBytes = kDefaultJsMemoryLimitBytes;
+  static const int defaultMaxStackSizeBytes = kDefaultJsMaxStackSizeBytes;
 
   /// Host-side log caps preventing scripts from growing the Dart heap without
   /// bound through `console.*` / `host.log`.
@@ -80,10 +90,10 @@ class QjsSandboxRuntime implements JsRuntime {
        _asyncHostFunctions = Map.of(asyncHostFunctions);
 
   /// Monotonically incremented whenever a fresh native QuickJS VM is created.
-  int get runtimeGeneration => _runtimeGeneration;
+  @override int get runtimeGeneration => _runtimeGeneration;
 
   /// Whether a native QuickJS VM is currently alive and ready for reuse.
-  bool get isRuntimeActive => !_disposed && _rt != null && !_rt!.isReleased;
+  @override bool get isRuntimeActive => !_disposed && _rt != null && !_rt!.isReleased;
 
   qjs.JSRuntime _ensureRuntime() {
     if (_disposed) {
@@ -93,17 +103,8 @@ class QjsSandboxRuntime implements JsRuntime {
       return _rt!;
     }
     final config = (!enableEval && !es6Proxy)
-        ? qjs.JSRuntimeConfig.hardened(
-            memoryLimit: memoryLimitBytes,
-            maxStackSize: maxStackSizeBytes,
-          )
-        : qjs.JSRuntimeConfig(
-            enableEval: enableEval,
-            es6Proxy: es6Proxy,
-            microtaskQueue: false,
-            memoryLimit: memoryLimitBytes,
-            maxStackSize: maxStackSizeBytes,
-          );
+        ? qjs.JSRuntimeConfig.hardened(memoryLimit: memoryLimitBytes, maxStackSize: maxStackSizeBytes)
+        : qjs.JSRuntimeConfig(enableEval: enableEval, es6Proxy: es6Proxy, microtaskQueue: false, memoryLimit: memoryLimitBytes, maxStackSize: maxStackSizeBytes);
     final rt = qjs.JSRuntime.create(config);
     _rt = rt;
     _runtimeGeneration++;
@@ -113,7 +114,7 @@ class QjsSandboxRuntime implements JsRuntime {
 
   /// Resets the underlying QuickJS VM (used after an unrecoverable fault or to
   /// drop stale JS state between untrusted scripts).
-  void resetRuntime() {
+  @override void resetRuntime() {
     final rt = _rt;
     _rt = null;
     _nativeStringify = null;
@@ -1164,8 +1165,7 @@ class QjsSandboxRuntime implements JsRuntime {
     );
   }
 
-  @override
-  Future<void> dispose() async {
+  @override Future<void> dispose() async {
     _disposed = true;
     _evaluateLock = null;
     _abortActiveEvalOnDispose?.call();

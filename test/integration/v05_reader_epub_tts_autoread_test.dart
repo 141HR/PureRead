@@ -26,11 +26,10 @@ import 'package:pureread/engine/source_engine/local_txt/local_txt.dart';
 import 'package:pureread/engine/source_engine/source_registry.dart';
 import 'package:pureread/infrastructure/database/database.dart';
 import 'package:pureread/infrastructure/database/drift_backup_repository.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/infrastructure/storage/chapter_cache_store.dart';
 import 'package:pureread/infrastructure/storage/storage.dart';
-import 'package:pureread/infrastructure/tts/tts.dart';
 import 'package:pureread/presentation/reader/epub_image_viewer_dialog.dart';
 import 'package:pureread/presentation/reader/reader_auto_read_bar.dart';
 import 'package:pureread/presentation/reader/reader_auto_read_overlay.dart';
@@ -436,7 +435,10 @@ Future<_V05Harness> _createHarness(WidgetTester tester) async {
   final fontStorage = FontStorageService(pathResolver);
   final httpClient = SourceHttpClient();
   final cacheStore = ChapterCacheStore(pathResolver);
-  final providerFactory = BookProviderFactory(httpClient: httpClient);
+  final providerFactory = BookProviderFactory(
+    httpClient: httpClient,
+    jsRuntimeFactory: createQjsSandboxRuntime,
+  );
   const importExportService = SourceImportExportService();
   final backupRepo = DriftBackupRepository(db, pathResolver);
 

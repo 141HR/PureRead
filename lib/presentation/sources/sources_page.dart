@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../app/providers.dart';
 import '../../application/source_lab/replace_rules_controller.dart';
 import '../../application/source_lab/replace_rules_state.dart';
 import '../../application/source_lab/source_debug_controller.dart';
@@ -13,6 +12,7 @@ import '../../application/source_lab/source_debug_state.dart';
 import '../../application/source_lab/sources_controller.dart';
 import '../../application/source_lab/sources_state.dart';
 import '../../domain/domain.dart';
+import '../theme/layout_breakpoints.dart';
 
 part 'widgets/replace_rule_dialogs.dart';
 part 'widgets/replace_rules_tab.dart';

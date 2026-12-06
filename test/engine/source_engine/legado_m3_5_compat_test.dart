@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/legado_compat/legado_compat.dart';
 import 'package:pureread/infrastructure/js/js_crypto_helpers.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 
 class _M35MockServer {
@@ -305,7 +306,10 @@ void main() {
           ]),
         );
 
-        const evaluator = LegadoRuleEvaluator(sourceId: 'jsoup-allowed');
+        const evaluator = LegadoRuleEvaluator(
+          sourceId: 'jsoup-allowed',
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
         expect(
           () => evaluator.guardUnsupportedRules(<String?>[
             parsed.legado.ruleSearch.bookList,
@@ -343,7 +347,10 @@ void main() {
           reason: snippet,
         );
 
-        const evaluator = LegadoRuleEvaluator(sourceId: 'safe-rhino');
+        const evaluator = LegadoRuleEvaluator(
+          sourceId: 'safe-rhino',
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
         evaluator.guardUnsupportedRules(<String?>[snippet]);
         final out = await evaluator.evaluateString(
           'seed',
@@ -384,7 +391,10 @@ void main() {
           reason: snippet,
         );
 
-        const evaluator = LegadoRuleEvaluator(sourceId: 'bad-rhino');
+        const evaluator = LegadoRuleEvaluator(
+          sourceId: 'bad-rhino',
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
         expect(
           () => evaluator.guardUnsupportedRules(<String?>[snippet]),
           throwsA(
@@ -401,7 +411,10 @@ void main() {
 
   group('M3.5 JS Runtime Bridges (Jsoup, Digest/HMAC, Time, URL, Book, Cache)', () {
     test('wires LegadoJsoupBridge, src binding, and elementBlocks in evaluateListBlocks', () async {
-      const evaluator = LegadoRuleEvaluator(sourceId: 'jsoup-blocks');
+      const evaluator = LegadoRuleEvaluator(
+        sourceId: 'jsoup-blocks',
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       const html = '''
       <html>
         <head><script>var marker = "use-data-x";</script></head>
@@ -449,7 +462,10 @@ if (src.match(/use-data-x/)) {
     });
 
     test('exposes digestHex, digestBase64, sha*, hexEncodeToString, HMacHex, createDigest, createHMac, randomUUID, timeFormatUTC, toURL, htmlFormat', () async {
-      const evaluator = LegadoRuleEvaluator(sourceId: 'js-apis');
+      const evaluator = LegadoRuleEvaluator(
+        sourceId: 'js-apis',
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       final out = await evaluator.evaluateString(
         '<div id="x"><p>第一行&nbsp;<b>加粗</b></p><p>第二行</p></div>',
         '''
@@ -543,7 +559,10 @@ JSON.stringify({
         bookUrl: 'https://example.com/b/1',
         tocUrl: 'https://example.com/t/1',
       );
-      const evaluator = LegadoRuleEvaluator(sourceId: 'book-cache');
+      const evaluator = LegadoRuleEvaluator(
+        sourceId: 'book-cache',
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
 
       final out1 = await evaluator.evaluateString(
         '',
@@ -637,6 +656,7 @@ JSON.stringify({ expired: expired, shadowed: book.name });
         sourceId: 'http-js',
         source: source,
         httpClient: httpClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
 
       final out = await evaluator.evaluateString(
@@ -727,6 +747,7 @@ if (src.match(/data-x/)) {
         providerId: 'm35-redirect',
         source: source,
         httpClient: httpClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
         rateLimitMsOverride: 0,
       );
 
@@ -781,6 +802,7 @@ if (src.match(/data-x/)) {
         providerId: 'm35-bare-json',
         source: source,
         httpClient: httpClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
         rateLimitMsOverride: 0,
       );
 
@@ -814,6 +836,7 @@ if (src.match(/data-x/)) {
         sourceId: 'hdr-regex-js',
         source: source,
         httpClient: httpClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
 
       final out = await evaluator.evaluateString(
@@ -888,6 +911,7 @@ result + ":" + pat.test("章节第1章");
         providerId: 'm35-mustache-js',
         source: source,
         httpClient: httpClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
         rateLimitMsOverride: 0,
       );
 

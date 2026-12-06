@@ -17,7 +17,6 @@ import 'package:pureread/application/source_lab/sources_state.dart';
 import 'package:pureread/application/update/update.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/infrastructure/js/js_crypto_helpers.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/presentation/bookshelf/bookshelf_page.dart';
 import 'package:pureread/presentation/explore/explore_page.dart';
 import 'package:pureread/presentation/search/online_book_detail_pane.dart';

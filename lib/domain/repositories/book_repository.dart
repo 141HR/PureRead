@@ -61,4 +61,6 @@ abstract interface class BookRepositoryExtension {
   Future<void> deleteBooks(List<String> bookIds);
 
   Future<void> moveBooksToGroup(List<String> bookIds, String? groupId);
+
+  Future<void> clearAllChapterCacheFlags();
 }

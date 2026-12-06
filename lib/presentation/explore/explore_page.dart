@@ -4,9 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../app/router.dart';
 import '../../application/explore/explore_controller.dart';
 import '../../domain/domain.dart';
+import '../navigation/app_routes.dart';
 import '../search/online_book_detail_pane.dart';
 
 part 'widgets/explore_cards.dart';

@@ -2,15 +2,15 @@ import 'dart:async';
 import 'dart:convert';
 
 import '../../../domain/domain.dart';
-import '../../../infrastructure/js/qjs_sandbox_runtime.dart';
-import '../../../infrastructure/network/source_http_client.dart';
+import '../../../shared/network/url_utils.dart';
+import '../disposable_book_provider.dart';
+import '../js_runtime_helpers.dart';
 import '../legado_compat/legado_explore_parser.dart';
 import '../parsing/legado_selector_engine.dart';
-import '../source_registry.dart' show DisposableBookProvider;
 
 /// Executes a JavaScript book-source plugin (`search`, `detail`, `toc`,
 /// `content`, and optional `exploreCategories` / `explore`) inside a reusable
-/// scoped [QjsSandboxRuntime].
+/// scoped [JsRuntime].
 class JsPluginProvider
     implements ExplorableBookProvider, DisposableBookProvider {
   @override
@@ -19,13 +19,14 @@ class JsPluginProvider
   final String sourceName;
   final String baseUrl;
   final String pluginScript;
-  final SourceHttpClient httpClient;
+  final SourceHttpGateway httpClient;
+  final JsRuntimeFactory? jsRuntimeFactory;
   final int rateLimitMs;
   final Duration scriptTimeout;
   final int memoryLimitBytes;
   final bool _supportsExplore;
 
-  QjsSandboxRuntime? _runtime;
+  JsRuntime? _runtime;
   int _loadedGeneration = -1;
   Future<void>? _evalLock;
   _JsPluginCallContext? _activeCall;
@@ -37,13 +38,14 @@ class JsPluginProvider
   bool get isDisposed => _disposed;
 
   /// Whether a live QuickJS runtime is currently retained by this provider.
-  bool get hasActiveJsRuntime => _runtime?.isRuntimeActive ?? false;
+  bool get hasActiveJsRuntime => _runtime != null && isJsRuntimeActive(_runtime!);
 
-  /// Generation counter of the underlying [QjsSandboxRuntime], or `-1` if none
-  /// has been initialized yet.
-  int get jsRuntimeGeneration => _runtime?.runtimeGeneration ?? -1;
+  /// Generation counter of the underlying [ManagedJsRuntime], or `-1` if none
+  /// has been initialized yet or the runtime does not expose generations.
+  int get jsRuntimeGeneration =>
+      _runtime is ManagedJsRuntime ? (_runtime! as ManagedJsRuntime).runtimeGeneration : -1;
 
-  /// Disposes the retained [QjsSandboxRuntime], deferring teardown cleanly until
+  /// Disposes the retained [JsRuntime], deferring teardown cleanly until
   /// any in-flight plugin call completes.
   @override
   Future<void> dispose() async {
@@ -88,9 +90,10 @@ class JsPluginProvider
     required this.baseUrl,
     required this.pluginScript,
     required this.httpClient,
+    this.jsRuntimeFactory,
     this.rateLimitMs = 500,
     this.scriptTimeout = const Duration(seconds: 5),
-    this.memoryLimitBytes = QjsSandboxRuntime.defaultMemoryLimitBytes,
+    this.memoryLimitBytes = kDefaultJsMemoryLimitBytes,
   }) : _supportsExplore = _detectExploreSupport(pluginScript);
 
   @override
@@ -507,13 +510,14 @@ class JsPluginProvider
 })();
 ''';
 
-  QjsSandboxRuntime _obtainRuntime() {
+  JsRuntime _obtainRuntime() {
     final existing = _runtime;
     if (existing != null) return existing;
-    final created = QjsSandboxRuntime(
+    final created = createJsRuntimeFromFactory(
+      jsRuntimeFactory,
       sourceId: providerId,
       memoryLimitBytes: memoryLimitBytes,
-      syncHostFunctions: <String, HostSyncCallback>{
+      syncHostFunctions: <String, JsHostSyncCallback>{
         'cssSelect': (callArgs) {
           final html =
               callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
@@ -550,7 +554,7 @@ class JsPluginProvider
           return LegadoSelectorEngine.selectJsonPath(jsonText, expr);
         },
       },
-      asyncHostFunctions: <String, HostAsyncCallback>{
+      asyncHostFunctions: <String, JsHostAsyncCallback>{
         'httpGet': (callArgs) async {
           final call = _activeCall;
           final rawUrl =
@@ -703,23 +707,18 @@ $pluginScript
       }
 
       final runtime = _obtainRuntime();
-      final resolvedBaseUrl =
-          SourceHttpClient.tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl;
+      final resolvedBaseUrl = tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl;
 
       final combinedLogs = <String>[];
-      if (_loadedGeneration != runtime.runtimeGeneration ||
-          !runtime.isRuntimeActive) {
+      if (_loadedGeneration != jsRuntimeGenerationOf(runtime) || !isJsRuntimeActive(runtime)) {
         final bootstrapResult = await runtime.evaluate(
           _buildBootstrapScript(),
-          bindings: <String, Object?>{
-            'baseUrl': resolvedBaseUrl,
-            'sourceName': sourceName,
-          },
+          bindings: <String, Object?>{'baseUrl': resolvedBaseUrl, 'sourceName': sourceName},
           timeout: scriptTimeout,
           cancelToken: cancelToken,
         );
         combinedLogs.addAll(bootstrapResult.logs);
-        _loadedGeneration = runtime.runtimeGeneration;
+        _loadedGeneration = jsRuntimeGenerationOf(runtime);
       }
 
       final result = await runtime.evaluate(
@@ -750,16 +749,15 @@ $pluginScript
         throw callContext.hostFailure!;
       }
       final rt = _runtime;
-      if (rt != null &&
-          (!rt.isRuntimeActive || _loadedGeneration != rt.runtimeGeneration)) {
+      if (rt != null && (!isJsRuntimeActive(rt) || _loadedGeneration != jsRuntimeGenerationOf(rt))) {
         _loadedGeneration = -1;
       } else if (_loadedGeneration == -1) {
-        _runtime?.resetRuntime();
+        resetOrDisposeJsRuntime(_runtime, () => _runtime = null);
       }
       rethrow;
     } catch (_) {
       _loadedGeneration = -1;
-      _runtime?.resetRuntime();
+      resetOrDisposeJsRuntime(_runtime, () => _runtime = null);
       rethrow;
     } finally {
       _activeCall = null;
@@ -774,7 +772,7 @@ $pluginScript
     }
   }
 
-  String _resolveUrl(String url) => SourceHttpClient.resolveUrl(url, baseUrl);
+  String _resolveUrl(String url) => resolveHttpUrl(url, baseUrl);
 
   String? _nullableResolvedUrl(String? url) {
     if (url == null || url.trim().isEmpty) return null;

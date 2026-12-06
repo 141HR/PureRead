@@ -4,7 +4,6 @@ import 'dart:ui';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/application/core_providers.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/reader/chapter_preload_scheduler.dart';
 import 'package:pureread/application/reader/reader_session_controller.dart';
 import 'package:pureread/application/reader/reader_theme_x.dart';
@@ -13,8 +12,6 @@ import 'package:pureread/application/reader/tts_state.dart';
 import 'package:pureread/application/search/change_source_state.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/sanitizer/regex_sandbox.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
-import 'package:pureread/infrastructure/tts/tts.dart';
 
 class _TestBookRepository implements BookRepository {
   Book? book;

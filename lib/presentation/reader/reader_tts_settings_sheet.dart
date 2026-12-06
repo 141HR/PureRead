@@ -3,7 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../application/reader/tts_controller.dart';
 import '../../application/reader/tts_state.dart';
-import '../../infrastructure/tts/tts.dart';
+import '../../domain/domain.dart';
 import 'reader_tts_bar.dart';
 
 /// Modal bottom sheet for configuring TTS speech rate, pitch, sleep timer,

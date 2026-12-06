@@ -6,7 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../application/reader/epub_image_cache.dart';
 import '../../domain/domain.dart';
-import '../../engine/reader_engine/inline_image_marker.dart';
+import '../../shared/reader/inline_image_marker.dart';
 
 /// Fullscreen dark-backdrop modal viewer for inline EPUB illustrations with
 /// pinch-to-zoom (`1.0x..5.0x`), double-tap zoom toggle, caption, and Esc/tap close.

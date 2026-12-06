@@ -13,6 +13,7 @@ import 'package:pureread/application/source_lab/sources_controller.dart';
 import 'package:pureread/application/source_lab/sources_state.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/source_registry.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 
 class _RecordingSourceRepo implements SourceRepository {
@@ -563,7 +564,10 @@ void main() {
       final repo = _RecordingSourceRepo();
       final checker = SourceHealthChecker(
         providerFactory: _RealBookProviderFactoryGateway(
-          BookProviderFactory(httpClient: httpClient),
+          BookProviderFactory(
+            httpClient: httpClient,
+            jsRuntimeFactory: createQjsSandboxRuntime,
+          ),
         ),
         sourceRepository: repo,
         concurrency: 2,

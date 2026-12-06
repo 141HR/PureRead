@@ -390,7 +390,7 @@ void main() {
           executablePath: exeFile.path,
           pid: 4242,
         ),
-        updatesCacheDir: updatesDir,
+        updatesDirPath: updatesDir.path,
         bridge: declinedBridge,
         onBeforeExit: () async {
           beforeExitCount++;
@@ -413,7 +413,7 @@ void main() {
           executablePath: exeFile.path,
           pid: 4242,
         ),
-        updatesCacheDir: updatesDir,
+        updatesDirPath: updatesDir.path,
         bridge: okBridge,
         onBeforeExit: () async {
           beforeExitCount++;
@@ -441,7 +441,7 @@ void main() {
           'error': 'File locked',
         }),
       );
-      final last = await installer.consumeLastUpdateResult(updatesDir);
+      final last = await installer.consumeLastUpdateResult(updatesDir.path);
       expect(last?.isRolledBack, isTrue);
       expect(last?.errorMessage, 'File locked');
       expect(
@@ -456,7 +456,7 @@ void main() {
       final partFile = File(p.join(updatesDir.path, 'v0.7.0.zip.part'))
         ..writeAsStringSync('partial');
       await installer.cleanupObsoleteUpdateFiles(
-        updatesDir,
+        updatesDir.path,
         AppVersion.parse('0.6.0'),
       );
       expect(oldFile.existsSync(), isFalse);

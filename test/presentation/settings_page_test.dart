@@ -10,7 +10,6 @@ import 'package:pureread/application/reader/reader_theme_x.dart';
 import 'package:pureread/application/update/update.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/infrastructure/js/js_crypto_helpers.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/presentation/settings/settings_page.dart';
 
 class _FakeBackupRepository implements BackupRepository {

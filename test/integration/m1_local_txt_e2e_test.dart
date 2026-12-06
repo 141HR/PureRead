@@ -17,7 +17,6 @@ import 'package:pureread/application/reader/reader_session_state.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/local_txt/local_txt.dart';
 import 'package:pureread/infrastructure/database/database.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/infrastructure/storage/storage.dart';
 import 'package:pureread/presentation/bookshelf/bookshelf_page.dart';
 import 'package:pureread/presentation/reader/reader_page.dart';

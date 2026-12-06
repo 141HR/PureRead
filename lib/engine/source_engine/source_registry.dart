@@ -4,28 +4,22 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../domain/domain.dart';
-import '../../infrastructure/js/qjs_sandbox_runtime.dart';
-import '../../infrastructure/network/source_http_client.dart';
+import 'disposable_book_provider.dart';
 import 'js_plugin/js_plugin_provider.dart';
 import 'legado_compat/legado_compat_provider.dart';
 import 'legado_compat/legado_source.dart';
 import 'parsing/pure_md5.dart';
 
+export 'disposable_book_provider.dart';
 export 'online_book_id.dart';
-
-/// Optional internal lifecycle interface implemented by [BookProvider]
-/// instances that retain reusable runtime resources (such as a scoped QuickJS
-/// VM) and need deterministic cleanup on cache eviction or shutdown.
-abstract interface class DisposableBookProvider implements BookProvider {
-  FutureOr<void> dispose();
-}
 
 /// Factory instantiating concrete online [BookProvider] implementations from
 /// persisted [BookSource] definitions, backed by a bounded LRU cache.
-class BookProviderFactory {
+class BookProviderFactory implements BookProviderFactoryGateway {
   static const int defaultMaxCachedProviders = 32;
 
-  final SourceHttpClient httpClient;
+  final SourceHttpGateway httpClient;
+  final JsRuntimeFactory? jsRuntimeFactory;
   final Duration defaultJsTimeout;
   final int defaultMemoryLimitBytes;
   final int maxCachedProviders;
@@ -35,8 +29,9 @@ class BookProviderFactory {
 
   BookProviderFactory({
     required this.httpClient,
+    this.jsRuntimeFactory,
     this.defaultJsTimeout = const Duration(seconds: 5),
-    this.defaultMemoryLimitBytes = QjsSandboxRuntime.defaultMemoryLimitBytes,
+    this.defaultMemoryLimitBytes = kDefaultJsMemoryLimitBytes,
     this.maxCachedProviders = defaultMaxCachedProviders,
   }) : assert(maxCachedProviders > 0);
 
@@ -47,6 +42,7 @@ class BookProviderFactory {
   /// rawDefinition)` cache key matches, or instantiates and caches a new one.
   ///
   /// Throws [SourceParseFailure] when [source.rawDefinition] cannot be decoded.
+  @override
   BookProvider createProvider(BookSource source) {
     final key = (
       source.id,
@@ -113,6 +109,7 @@ class BookProviderFactory {
           baseUrl: source.baseUrl,
           pluginScript: script,
           httpClient: httpClient,
+          jsRuntimeFactory: jsRuntimeFactory,
           rateLimitMs: source.rateLimitMs,
           scriptTimeout: defaultJsTimeout,
           memoryLimitBytes: defaultMemoryLimitBytes,
@@ -136,6 +133,7 @@ class BookProviderFactory {
           providerId: source.id,
           source: legado,
           httpClient: httpClient,
+          jsRuntimeFactory: jsRuntimeFactory,
           rateLimitMsOverride: source.rateLimitMs,
           jsTimeout: defaultJsTimeout,
           memoryLimitBytes: defaultMemoryLimitBytes,

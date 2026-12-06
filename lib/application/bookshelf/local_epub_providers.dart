@@ -5,12 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 
-/// Gateway signature for importing a local `.epub` file into a [Book] and its
-/// ordered [ChapterMeta] list (extracting and saving any cover image to disk).
-typedef EpubBookImporter =
-    Future<({Book book, List<ChapterMeta> chapters})> Function(
-      String filePath,
-    );
+export '../../domain/domain.dart' show EpubBookImporter;
 
 /// Provides the active [EpubBookImporter] implementation.
 ///

@@ -4,7 +4,6 @@ import 'dart:developer' as developer;
 import 'dart:math' as math;
 
 import '../../domain/domain.dart';
-import '../m2_providers.dart';
 
 /// Priority tiers for chapter fetching and background caching.
 ///

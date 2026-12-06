@@ -13,6 +13,7 @@ import 'package:pureread/application/reader/reader_session_controller.dart';
 import 'package:pureread/engine/source_engine/local_txt/local_txt.dart';
 import 'package:pureread/engine/source_engine/source_registry.dart';
 import 'package:pureread/infrastructure/database/database.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/infrastructure/storage/chapter_cache_store.dart';
@@ -303,7 +304,10 @@ void main() {
       final txtWorker = TxtIsolateWorker();
       final txtProvider = LocalTxtProvider(worker: txtWorker);
       final cacheStore = ChapterCacheStore(pathResolver);
-      final providerFactory = BookProviderFactory(httpClient: httpClient);
+      final providerFactory = BookProviderFactory(
+        httpClient: httpClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       const importService = SourceImportExportService();
 
       addTearDown(() async {

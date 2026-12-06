@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/js_plugin/js_plugin_provider.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 
 class _MockJsExploreServer {
@@ -93,6 +94,7 @@ void main() {
       baseUrl: server.baseUrl,
       pluginScript: script,
       httpClient: httpClient,
+      jsRuntimeFactory: createQjsSandboxRuntime,
       rateLimitMs: 0,
     );
   }

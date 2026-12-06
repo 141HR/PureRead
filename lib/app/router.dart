@@ -4,24 +4,14 @@ import 'package:go_router/go_router.dart';
 
 import '../presentation/bookshelf/bookshelf_page.dart';
 import '../presentation/explore/explore_page.dart';
+import '../presentation/navigation/app_routes.dart';
 import '../presentation/reader/reader_page.dart';
 import '../presentation/search/search_page.dart';
 import '../presentation/settings/settings_page.dart';
 import '../presentation/shells/adaptive_shell.dart';
 import '../presentation/sources/sources_page.dart';
 
-/// Named application route paths.
-abstract final class AppRoutes {
-  static const bookshelf = '/bookshelf';
-  static const explore = '/explore';
-  static const search = '/search';
-  static const sources = '/sources';
-  static const settings = '/settings';
-  static const reader = '/reader/:bookId';
-
-  static String readerForBook(String bookId) =>
-      '/reader/${Uri.encodeComponent(bookId)}';
-}
+export '../presentation/navigation/app_routes.dart';
 
 /// Top-level GoRouter configuration with a stateful adaptive shell for primary
 /// destinations and a dedicated full-screen route for the reader canvas.

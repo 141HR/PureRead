@@ -1,42 +1,15 @@
 import 'dart:async';
-import 'dart:io';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/painting.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path/path.dart' as p;
 
 import '../domain/domain.dart';
-import '../engine/reader_engine/platform_font_resolver.dart';
-import '../infrastructure/platform/method_channel_platform_bridge.dart';
-import '../infrastructure/platform/platform_bridge.dart';
+import '../shared/reader/platform_font_catalog.dart';
 import 'reader/reader_theme_x.dart';
 
-/// Gateway signature for importing a local `.txt` file into a [Book] and its
-/// indexed [ChapterMeta] list.
-typedef TxtBookImporter =
-    Future<({Book book, List<ChapterMeta> chapters})> Function(
-      String filePath, {
-      String? forcedEncoding,
-    });
-
-/// Gateway signature for reading a single chapter's raw text from a local TXT
-/// file.
-typedef LocalTxtChapterReader =
-    Future<String> Function(Book book, ChapterMeta chapter);
-
-/// Gateway abstraction for importing custom `.ttf` / `.otf` fonts and
-/// ensuring previously imported fonts are loaded into Flutter's font registry.
-abstract interface class FontLoaderGateway {
-  Future<({String fontFamily, String relativeFontPath})> importAndRegisterFont(
-    String sourcePath,
-  );
-
-  Future<void> ensureFontLoaded(
-    String fontFamily,
-    String? relativeFontPath,
-  );
-}
+final appTitleProvider = Provider<String>((ref) => 'PureRead');
 
 final bookRepositoryProvider = Provider<BookRepository>((ref) {
   final repo = _InMemoryBookRepository();
@@ -85,59 +58,33 @@ final localTxtChapterReaderProvider = Provider<LocalTxtChapterReader>((ref) {
 });
 
 final fontLoaderGatewayProvider = Provider<FontLoaderGateway>(
-  (ref) => _DefaultFontLoaderGateway(),
+  (ref) => const _NoopFontLoaderGateway(),
 );
 
-final platformBridgeProvider = Provider<PlatformBridge>((ref) {
-  final bridge = MethodChannelPlatformBridge();
-  ref.onDispose(() {
-    unawaited(bridge.dispose());
-  });
-  return bridge;
-});
+final platformBridgeProvider = Provider<PlatformBridge>(
+  (ref) => const _NoopPlatformBridge(),
+);
 
-class _DefaultFontLoaderGateway implements FontLoaderGateway {
-  final Set<String> _loadedFamilies = <String>{};
-
+class _NoopFontLoaderGateway implements FontLoaderGateway {
+  const _NoopFontLoaderGateway();
   @override
   Future<({String fontFamily, String relativeFontPath})> importAndRegisterFont(
     String sourcePath,
-  ) async {
-    final file = File(sourcePath);
-    if (!file.existsSync()) {
-      throw FileAccessFailure(
-        message: '字体文件不存在：$sourcePath',
-        filePath: sourcePath,
-      );
-    }
-    final baseName = p.basenameWithoutExtension(sourcePath);
-    final family = 'PureReadCustom_$baseName';
-    final bytes = await file.readAsBytes();
-    final loader = FontLoader(family)
-      ..addFont(Future<ByteData>.value(ByteData.sublistView(bytes)));
-    await loader.load();
-    _loadedFamilies.add(family);
-    return (fontFamily: family, relativeFontPath: sourcePath);
-  }
-
+  ) async => throw FileAccessFailure(message: '字体加载服务尚未装配：$sourcePath', filePath: sourcePath);
   @override
-  Future<void> ensureFontLoaded(
-    String fontFamily,
-    String? relativeFontPath,
-  ) async {
-    if (relativeFontPath == null ||
-        relativeFontPath.isEmpty ||
-        _loadedFamilies.contains(fontFamily)) {
-      return;
-    }
-    final file = File(relativeFontPath);
-    if (!file.existsSync()) return;
-    final bytes = await file.readAsBytes();
-    final loader = FontLoader(fontFamily)
-      ..addFont(Future<ByteData>.value(ByteData.sublistView(bytes)));
-    await loader.load();
-    _loadedFamilies.add(fontFamily);
-  }
+  Future<void> ensureFontLoaded(String fontFamily, String? relativeFontPath) async {}
+}
+
+class _NoopPlatformBridge implements PlatformBridge {
+  const _NoopPlatformBridge();
+  @override
+  Future<List<String>> pickFiles({required List<String> extensions, bool allowMultiple = false}) async =>
+      const <String>[];
+  @override Future<void> setKeepScreenOn(bool enabled) async {}
+  @override Future<void> setVolumeKeyPaging(bool enabled) async {}
+  @override Stream<VolumeKeyDirection> get volumeKeyEvents => const Stream<VolumeKeyDirection>.empty();
+  @override Future<void> setImmersiveMode(bool enabled) async {}
+  @override Future<void> bossKeyHide() async {}
 }
 
 class _InMemoryBookRepository
@@ -288,6 +235,32 @@ class _InMemoryBookRepository
               : ch,
         )
         .toList();
+  }
+
+  @override
+  Future<void> clearAllChapterCacheFlags() async {
+    for (final bookId in _chapters.keys.toList()) {
+      final list = _chapters[bookId];
+      if (list == null) continue;
+      _chapters[bookId] = list
+          .map(
+            (ch) => ChapterMeta(
+              id: ch.id,
+              bookId: ch.bookId,
+              chapterIndex: ch.chapterIndex,
+              title: ch.title,
+              url: ch.url,
+              byteStart: ch.byteStart,
+              byteEnd: ch.byteEnd,
+              epubHref: ch.epubHref,
+              isCached: false,
+              cacheKey: null,
+              wordCount: ch.wordCount,
+              updatedAt: ch.updatedAt,
+            ),
+          )
+          .toList();
+    }
   }
 
   @override
@@ -494,9 +467,16 @@ class _FallbackReaderPaginator implements ReaderPaginator {
       ];
     }
 
-    final fontFamily = resolvePlatformFontFamily(config.fontFamily);
-    final fontFamilyFallback = resolvePlatformFontFamilyFallback();
-    final fontWeight = resolveFontWeight(config.fontWeightValue);
+    final isWindows = defaultTargetPlatform == TargetPlatform.windows;
+    final fontFamily = resolveFontFamilyForPlatform(
+      config.fontFamily,
+      isWindows: isWindows,
+    );
+    final fontFamilyFallback = resolveFontFamilyFallbackForPlatform(
+      isWindows: isWindows,
+    );
+    final fontWeight =
+        FontWeight.values[resolveFontWeightIndex(config.fontWeightValue)];
     final baseStyle = TextStyle(
       fontFamily: fontFamily,
       fontFamilyFallback: fontFamilyFallback,

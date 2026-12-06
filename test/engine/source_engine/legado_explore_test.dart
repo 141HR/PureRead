@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/legado_compat/legado_compat.dart';
 import 'package:pureread/engine/source_engine/legado_compat/legado_explore_parser.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 
 class _ExploreMockServer {
@@ -374,6 +375,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
     test('getExploreCategories caches results and evaluates <js> and @JS: rules', () async {
       final disabledProvider = LegadoCompatProvider(
         providerId: 'disabled-explore',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'Disabled',
           'bookSourceUrl': server.baseUrl,
@@ -390,6 +392,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
 
       final jsAjaxProvider = LegadoCompatProvider(
         providerId: 'js-ajax-explore',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'JS Ajax Explore',
           'bookSourceUrl': server.baseUrl,
@@ -413,6 +416,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
       // Case-insensitive @JS: returning JSON array must preserve all items.
       final jsJsonProvider = LegadoCompatProvider(
         providerId: 'js-json-explore',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'JS JSON Explore',
           'bookSourceUrl': server.baseUrl,
@@ -431,6 +435,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
     test('explore merges ruleExplore with ruleSearch fallback, supports POST/headers/page conditionals, and handles pagination end', () async {
       final provider = LegadoCompatProvider(
         providerId: 'explore-merge',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'Explore Merge',
           'bookSourceUrl': server.baseUrl,
@@ -486,6 +491,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
       // Pure fallback to ruleSearch when ruleExplore is empty + POST request.
       final fallbackProvider = LegadoCompatProvider(
         providerId: 'explore-fallback',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'Explore Fallback',
           'bookSourceUrl': server.baseUrl,
@@ -520,6 +526,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
     test('explore guards empty URL, empty bookList/0 blocks on page 1, webView, Rhino APIs, and cancellation', () async {
       final provider = LegadoCompatProvider(
         providerId: 'explore-guards',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'Guards',
           'bookSourceUrl': server.baseUrl,
@@ -556,6 +563,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
       // Empty bookList on page 1 -> SourceParseFailure(step: 'explore')
       final noRuleProvider = LegadoCompatProvider(
         providerId: 'no-booklist',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'NoRule',
           'bookSourceUrl': server.baseUrl,
@@ -577,6 +585,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
       // ruleExplore.webView -> UnsupportedLegadoRuleFailure
       final webViewProvider = LegadoCompatProvider(
         providerId: 'wv-explore',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'WVExplore',
           'bookSourceUrl': server.baseUrl,
@@ -607,6 +616,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
       // Rhino Java API -> UnsupportedLegadoRuleFailure
       final rhinoProvider = LegadoCompatProvider(
         providerId: 'rhino-explore',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'RhinoExplore',
           'bookSourceUrl': server.baseUrl,
@@ -651,6 +661,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
     test('preserves per-category <js> URLs in mixed text and JSON exploreUrl and evaluates them per-page in explore()', () async {
       final mixedTextProvider = LegadoCompatProvider(
         providerId: 'mixed-per-category-js',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'MixedPerCategoryJs',
           'bookSourceUrl': server.baseUrl,
@@ -699,6 +710,7 @@ Reader's Pick::/pick&&脚本::<js>if(a&&b){"/1"}else{"/2"}</js>
 
       final jsonWithPerCatJsProvider = LegadoCompatProvider(
         providerId: 'json-per-category-js',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'JsonPerCategoryJs',
           'bookSourceUrl': server.baseUrl,

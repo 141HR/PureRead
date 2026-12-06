@@ -10,7 +10,6 @@ import 'package:pureread/application/reader/auto_read_controller.dart';
 import 'package:pureread/application/reader/epub_image_cache.dart';
 import 'package:pureread/application/reader/reader_theme_x.dart';
 import 'package:pureread/domain/domain.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/presentation/reader/reader_page.dart';
 
 class _SpyEpubImageCache extends EpubImageCache {

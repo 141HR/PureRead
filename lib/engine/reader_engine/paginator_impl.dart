@@ -15,45 +15,8 @@ import 'chinese_typesetting.dart';
 import 'inline_image_marker.dart';
 import 'platform_font_resolver.dart' as platform_fonts;
 
-/// Immediate first-screen payload emitted around `priorityCharOffset` before
-/// full-chapter incremental pagination completes.
-class FirstScreenResult {
-  const FirstScreenResult({
-    required this.anchorPageIndex,
-    required this.pages,
-    required this.elapsedMicros,
-    required this.isApproximateWindow,
-  });
-
-  final int anchorPageIndex;
-  final List<PageSlice> pages;
-  final int elapsedMicros;
-
-  /// True when [pages] came from a local anchored slice (deep offset > 1,200)
-  /// whose `pageIndex` values are relative to that local window rather than the
-  /// chapter start.
-  final bool isApproximateWindow;
-}
-
-/// Complete telemetry and slices returned by
-/// [IncrementalTextPaginator.paginateChapterIncremental].
-class IncrementalPaginationResult {
-  const IncrementalPaginationResult({
-    required this.firstScreen,
-    required this.allPages,
-    required this.firstScreenMicros,
-    required this.totalComputeMicros,
-    required this.maxSliceMicros,
-    required this.timeSliceCount,
-  });
-
-  final FirstScreenResult firstScreen;
-  final List<PageSlice> allPages;
-  final int firstScreenMicros;
-  final int totalComputeMicros;
-  final int maxSliceMicros;
-  final int timeSliceCount;
-}
+export '../../domain/services/reader_paginator.dart'
+    show FirstScreenResult, IncrementalPaginationResult;
 
 /// Root-isolate [TextPainter] glyph and ASCII token width cache for a single
 /// typography profile.
@@ -430,7 +393,7 @@ class _PagePacker {
 /// - `<= 4ms` frame-budgeted incremental slicing to complete full chapters
 /// - 避头尾禁则, CJK-ASCII micro-spacing, first-line indent (`LayoutLine.x`),
 ///   justification via `LayoutLine.charXOffsets`, and 100% char conservation.
-class IncrementalTextPaginator implements ReaderPaginator {
+class IncrementalTextPaginator implements IncrementalReaderPaginator {
   IncrementalTextPaginator({
     this.frameBudgetMicros = 4000,
     this.treatFirstLineAsTitle = false,
@@ -498,6 +461,7 @@ class IncrementalTextPaginator implements ReaderPaginator {
   /// Runs incremental pagination and emits [onFirstScreen] immediately once the
   /// pages surrounding [priorityCharOffset] are ready, before time-sliced
   /// completion of the full chapter.
+  @override
   Future<IncrementalPaginationResult> paginateChapterIncremental({
     required int chapterIndex,
     required String sanitizedText,

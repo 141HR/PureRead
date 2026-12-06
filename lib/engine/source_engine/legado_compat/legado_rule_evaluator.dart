@@ -6,11 +6,12 @@ import 'dart:math';
 import 'package:html/parser.dart' as html_parser;
 
 import '../../../domain/domain.dart';
-import '../../../infrastructure/js/js_crypto_helpers.dart';
-import '../../../infrastructure/js/qjs_sandbox_runtime.dart';
-import '../../../infrastructure/network/source_http_client.dart';
+import '../../../shared/crypto/pure_crypto.dart';
+import '../../../shared/network/url_utils.dart';
+import '../js_runtime_helpers.dart';
 import '../parsing/legado_jsoup_bridge.dart';
 import '../parsing/legado_selector_engine.dart';
+import '../parsing/source_charset_codec.dart';
 import 'legado_cryptojs_shim.dart';
 import 'legado_js_async_rewriter.dart';
 import 'legado_rhino_compat_prelude.dart';
@@ -151,22 +152,22 @@ class LegadoEvalSession {
   }
 
   Future<void> preloadCookies(
-    SourceHttpClient httpClient,
+    SourceHttpGateway httpClient,
     List<String> urls,
   ) async {
     for (final raw in urls) {
-      final uri = SourceHttpClient.tryNormalizeHttpUri(raw);
+      final uri = tryNormalizeHttpUri(raw);
       if (uri == null) continue;
-      final hostKey = HostIsolatedCookieJar.hostKeyForUri(uri);
+      final hostKey = hostKeyForUri(uri);
       if (cookieSnapshotByHost.containsKey(hostKey)) continue;
       cookieSnapshotByHost[hostKey] = await httpClient.getCookie(uri.toString());
     }
   }
 
   String getCookieSync(String urlOrDomain) {
-    final uri = SourceHttpClient.tryNormalizeHttpUri(urlOrDomain);
+    final uri = tryNormalizeHttpUri(urlOrDomain);
     if (uri == null) return '';
-    return cookieSnapshotByHost[HostIsolatedCookieJar.hostKeyForUri(uri)] ?? '';
+    return cookieSnapshotByHost[hostKeyForUri(uri)] ?? '';
   }
 
   String getCookieKeySync(String urlOrDomain, String key) {
@@ -184,9 +185,9 @@ class LegadoEvalSession {
   }
 
   void setCookieSync(String urlOrDomain, String cookieValue) {
-    final uri = SourceHttpClient.tryNormalizeHttpUri(urlOrDomain);
+    final uri = tryNormalizeHttpUri(urlOrDomain);
     if (uri == null) return;
-    final hostKey = HostIsolatedCookieJar.hostKeyForUri(uri);
+    final hostKey = hostKeyForUri(uri);
     final existing = cookieSnapshotByHost[hostKey] ?? '';
     cookieSnapshotByHost[hostKey] = existing.isEmpty
         ? cookieValue
@@ -199,14 +200,14 @@ class LegadoEvalSession {
   }
 
   void removeCookieSync(String urlOrDomain) {
-    final uri = SourceHttpClient.tryNormalizeHttpUri(urlOrDomain);
+    final uri = tryNormalizeHttpUri(urlOrDomain);
     if (uri == null) return;
-    final hostKey = HostIsolatedCookieJar.hostKeyForUri(uri);
+    final hostKey = hostKeyForUri(uri);
     cookieSnapshotByHost[hostKey] = '';
     _pendingCookieOps.add((type: 'remove', url: uri.toString(), value: ''));
   }
 
-  Future<void> flushCookies(SourceHttpClient httpClient) async {
+  Future<void> flushCookies(SourceHttpGateway httpClient) async {
     if (_pendingCookieOps.isEmpty) return;
     final ops = List.of(_pendingCookieOps);
     _pendingCookieOps.clear();
@@ -235,7 +236,7 @@ final class _JsStage extends _RuleStage {
 }
 
 /// Evaluates Legado v3 URL expressions, selectors, regex replacements, mustache
-/// templates, and embedded `<js>` / `@js:` scripts inside [QjsSandboxRuntime].
+/// templates, and embedded `<js>` / `@js:` scripts inside [JsRuntime].
 class LegadoRuleEvaluator {
   /// Upper bound for `java.ajaxAll` batches so a book source cannot fan out an
   /// unbounded number of concurrent requests.
@@ -255,7 +256,8 @@ class LegadoRuleEvaluator {
 
   final String sourceId;
   final LegadoBookSource? source;
-  final SourceHttpClient? httpClient;
+  final SourceHttpGateway? httpClient;
+  final JsRuntimeFactory? jsRuntimeFactory;
   final Duration jsTimeout;
   final int memoryLimitBytes;
 
@@ -263,19 +265,27 @@ class LegadoRuleEvaluator {
     required this.sourceId,
     this.source,
     this.httpClient,
+    this.jsRuntimeFactory,
     this.jsTimeout = const Duration(seconds: 5),
-    this.memoryLimitBytes = QjsSandboxRuntime.defaultMemoryLimitBytes,
+    this.memoryLimitBytes = kDefaultJsMemoryLimitBytes,
   });
 
-  /// Whether this evaluator currently retains an active QuickJS VM.
-  bool get hasActiveJsRuntime =>
-      _runtimeScopes[this]?.runtime?.isRuntimeActive ?? false;
+  /// Whether this evaluator currently retains an active JS VM.
+  bool get hasActiveJsRuntime {
+    final rt = _runtimeScopes[this]?.runtime;
+    if (rt is ManagedJsRuntime) return rt.isRuntimeActive;
+    return rt != null;
+  }
 
-  /// Generation counter of the scoped QuickJS VM, or `-1` if uninitialized.
-  int get jsRuntimeGeneration =>
-      _runtimeScopes[this]?.runtime?.runtimeGeneration ?? -1;
+  /// Generation counter of the scoped [ManagedJsRuntime], or `-1` if
+  /// uninitialized or not exposed by the runtime.
+  int get jsRuntimeGeneration {
+    final rt = _runtimeScopes[this]?.runtime;
+    if (rt is ManagedJsRuntime) return rt.runtimeGeneration;
+    return -1;
+  }
 
-  /// Disposes any scoped [QjsSandboxRuntime] held for this evaluator instance.
+  /// Disposes any scoped [JsRuntime] held for this evaluator instance.
   Future<void> dispose() async {
     final scope = _runtimeScopes[this];
     if (scope != null) {

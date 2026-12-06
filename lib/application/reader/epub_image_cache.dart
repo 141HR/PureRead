@@ -6,7 +6,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
-import '../../engine/source_engine/local_epub/local_epub.dart';
 import 'local_epub_reader_provider.dart';
 
 /// Optional custom decoder hook (defaults to bounded [ui.instantiateImageCodec]).
@@ -30,39 +29,23 @@ final epubImageCacheProvider = Provider.autoDispose<EpubImageCache>((ref) {
 class EpubImageCache extends ChangeNotifier {
   EpubImageCache({
     LocalEpubImageReader? imageReader,
-    this.epubWorker,
     int maxEntries = 12,
     int maxTargetWidth = 1600,
     int maxFailedEntries = 256,
     this.imageDecoder,
-  })  : imageReader = imageReader ?? _fallbackImageReader(epubWorker),
+  })  : imageReader = imageReader ?? _noopImageReader,
         maxEntries = maxEntries < 1 ? 1 : maxEntries,
         maxTargetWidth = maxTargetWidth < 1 ? 1 : maxTargetWidth,
         _maxFailedEntries = maxFailedEntries < 1 ? 1 : maxFailedEntries;
 
   final LocalEpubImageReader imageReader;
-  final EpubIsolateWorker? epubWorker;
   final int maxEntries;
   final int maxTargetWidth;
   final int _maxFailedEntries;
   final EpubImageDecoder? imageDecoder;
 
-  static LocalEpubImageReader _fallbackImageReader(EpubIsolateWorker? worker) {
-    if (worker == null) {
-      return (_, _) async => null;
-    }
-    return (Book book, String archivePath) async {
-      final path = book.localFilePath;
-      if (path == null || path.trim().isEmpty) {
-        return null;
-      }
-      final normalized = EpubPathUtils.normalizeArchivePath(archivePath);
-      if (normalized.isEmpty) {
-        return null;
-      }
-      return worker.readEntryBytes(filePath: path, archivePath: normalized);
-    };
-  }
+  static Future<Uint8List?> _noopImageReader(Book book, String archivePath) async =>
+      null;
 
   final LinkedHashMap<String, ui.Image> _cache =
       LinkedHashMap<String, ui.Image>();

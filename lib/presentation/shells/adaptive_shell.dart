@@ -4,9 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../app/providers.dart';
 import '../../application/update/update.dart';
 import '../settings/app_update_dialog.dart';
+import '../theme/layout_breakpoints.dart';
 import 'desktop_shell.dart';
 import 'mobile_shell.dart';
 

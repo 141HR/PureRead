@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/engine/source_engine/legado_compat/legado_compat.dart';
 import 'package:pureread/engine/source_engine/source_registry.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 
 const String _corpusFile1 = r'd:\QQ\Downloads\超级精品书源1031个10月10日.json';
@@ -45,7 +46,10 @@ void main() {
       // Verify BookProviderFactory instantiates every supported source cleanly.
       final httpClient = SourceHttpClient();
       try {
-        final factory = BookProviderFactory(httpClient: httpClient);
+        final factory = BookProviderFactory(
+        httpClient: httpClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
         final allSupported = <LegadoParsedSource>[
           ...res1.items.where((i) => i.isSupported),
           ...res2.items.where((i) => i.isSupported),

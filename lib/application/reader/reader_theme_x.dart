@@ -1,5 +1,4 @@
 import '../../domain/domain.dart';
-import '../../infrastructure/database/default_seeds.dart';
 
 /// Convenience `copyWith` extension on [ReaderTheme] without altering the
 /// frozen pure-Dart `lib/domain/` entity.
@@ -66,9 +65,9 @@ extension ReaderThemeCopyX on ReaderTheme {
 /// Default built-in reader themes used as initial/fallback presets when no
 /// persistent database themes are seeded yet.
 ///
-/// Delegates to [DefaultDatabaseSeeds.builtInThemes] so built-in theme IDs,
+/// Delegates to [DefaultBuiltinDefaults.builtInThemes] so built-in theme IDs,
 /// names, dark flags, and color palettes stay synchronized with database seeds.
 List<ReaderTheme> buildDefaultReaderThemes({DateTime? timestamp}) {
   final now = (timestamp ?? DateTime.utc(2026, 1, 1)).toUtc();
-  return DefaultDatabaseSeeds.builtInThemes(now);
+  return DefaultBuiltinDefaults.builtInThemes(now);
 }

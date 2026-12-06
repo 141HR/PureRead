@@ -17,7 +17,6 @@ import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/reader_engine/reader_engine.dart';
 import 'package:pureread/engine/source_engine/local_epub/local_epub.dart';
 import 'package:pureread/engine/source_engine/local_txt/local_txt.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/infrastructure/storage/app_path_resolver.dart';
 import 'package:pureread/infrastructure/storage/chapter_cache_store.dart';
 
@@ -491,7 +490,16 @@ void main() {
       );
       final statsBeforeSearch = await worker.debugStats();
 
-      final service = InBookSearchService(epubWorker: worker);
+      final service = InBookSearchService(
+        localEpubChapterReader: (book, chapter, {chapters}) async {
+          return epubProvider.readChapterText(
+            filePath: book.localFilePath!,
+            chapter: chapter,
+            chapters: chapters,
+            extractImages: false,
+          );
+        },
+      );
       final res = await service.searchBook(
         book: imported.book,
         chapters: imported.chapters,
@@ -543,7 +551,7 @@ void main() {
       await cacheStore.writeChapter(bookId, 0, '第一章 青莲剑歌在缓存中。');
       await cacheStore.writeChapter(bookId, 2, '第三章 青莲再现于缓存中。');
 
-      final service = InBookSearchService(chapterCacheStore: cacheStore);
+      final service = InBookSearchService(cacheGateway: cacheStore);
       final result = await service.searchBook(
         book: book,
         chapters: chapters,

@@ -4,13 +4,13 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, listEquals, visibleForTesting;
 import 'package:flutter/rendering.dart';
 
 import '../../application/reader/epub_image_cache.dart';
 import '../../domain/domain.dart';
-import '../../engine/reader_engine/inline_image_marker.dart';
-import '../../engine/reader_engine/platform_font_resolver.dart';
+import '../../shared/reader/inline_image_marker.dart';
+import '../../shared/reader/platform_font_catalog.dart';
 
 /// Hit-test payload returned by [ReaderPagePainter.hitTestImage] when a pointer
 /// tap intersects an inline EPUB illustration.
@@ -112,18 +112,15 @@ class ReaderPagePainter extends CustomPainter {
 
     _paintPaperGrain(canvas, size);
 
-    final effectiveFontFamily = resolvePlatformFontFamily(config.fontFamily);
-    final effectiveFontFallback = resolvePlatformFontFamilyFallback();
-    final regularWeight = resolveFontWeight(config.fontWeightValue);
+    final isWin = defaultTargetPlatform == TargetPlatform.windows;
+    final effectiveFontFamily = resolveFontFamilyForPlatform(config.fontFamily, isWindows: isWin);
+    final effectiveFontFallback = resolveFontFamilyFallbackForPlatform(isWindows: isWin);
+    final regularWeight = FontWeight.values[resolveFontWeightIndex(config.fontWeightValue)];
 
     final baseStyle = TextStyle(
-      fontFamily: effectiveFontFamily,
-      fontFamilyFallback: effectiveFontFallback,
-      fontSize: config.fontSize,
-      fontWeight: regularWeight,
-      height: config.lineHeightMultiplier,
-      letterSpacing: config.letterSpacing,
-      color: textColor,
+      fontFamily: effectiveFontFamily, fontFamilyFallback: effectiveFontFallback,
+      fontSize: config.fontSize, fontWeight: regularWeight,
+      height: config.lineHeightMultiplier, letterSpacing: config.letterSpacing, color: textColor,
     );
 
     if (headerText != null && headerText!.isNotEmpty) {

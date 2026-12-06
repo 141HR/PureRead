@@ -6,9 +6,7 @@ import 'package:flutter/painting.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
-import '../../engine/reader_engine/inline_image_marker.dart';
-import '../../engine/reader_engine/paginator_impl.dart';
-import '../../infrastructure/platform/platform_bridge.dart';
+import '../../shared/reader/inline_image_marker.dart';
 import '../bookshelf/local_epub_providers.dart';
 import '../core_providers.dart';
 import '../m2_providers.dart';
@@ -981,7 +979,7 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
 
     final paginator = ref.read(readerPaginatorProvider);
     final List<PageSlice> pages;
-    if (paginator is IncrementalTextPaginator) {
+    if (paginator is IncrementalReaderPaginator) {
       final token = CancellationToken();
       if (isPrewarm) {
         _prewarmCancelToken?.cancel();

@@ -1,3 +1,4 @@
+export 'defaults/builtin_defaults.dart';
 export 'entities/app_setting.dart';
 export 'entities/app_update.dart';
 export 'entities/book.dart';
@@ -11,6 +12,7 @@ export 'entities/reader_theme.dart';
 export 'entities/reading_progress.dart';
 export 'entities/replace_rule.dart';
 export 'failures/app_failure.dart';
+export 'ports/ports.dart';
 export 'repositories/backup_repository.dart';
 export 'repositories/book_repository.dart';
 export 'repositories/source_repository.dart';

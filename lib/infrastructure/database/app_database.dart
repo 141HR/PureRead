@@ -6,7 +6,6 @@ import 'package:drift/native.dart';
 import '../../domain/failures/app_failure.dart';
 import 'database_backup_guard.dart';
 import 'default_seeds.dart';
-import 'drift_mappers.dart';
 import 'tables.dart';
 
 export 'tables.dart';
@@ -164,13 +163,38 @@ class AppDatabase extends _$AppDatabase {
 
     await transaction(() async {
       await into(bookGroups).insert(
-        bookGroupToCompanion(defaultGroup),
+        BookGroupsCompanion(
+          id: Value(defaultGroup.id),
+          name: Value(defaultGroup.name),
+          sortOrder: Value(defaultGroup.sortOrder),
+          createdAt: Value(
+            defaultGroup.createdAt.toUtc().millisecondsSinceEpoch,
+          ),
+          updatedAt: Value(
+            defaultGroup.updatedAt.toUtc().millisecondsSinceEpoch,
+          ),
+        ),
         mode: InsertMode.insertOrIgnore,
       );
       await batch((b) {
         b.insertAll(
           readerThemes,
-          themes.map(readerThemeToCompanion).toList(growable: false),
+          themes
+              .map(
+                (theme) => ReaderThemesCompanion(
+                  id: Value(theme.id),
+                  name: Value(theme.name),
+                  isBuiltin: Value(theme.isBuiltin),
+                  isDark: Value(theme.isDark),
+                  bgColor: Value(theme.bgColor),
+                  textColor: Value(theme.textColor),
+                  secondaryTextColor: Value(theme.secondaryTextColor),
+                  updatedAt: Value(
+                    theme.updatedAt.toUtc().millisecondsSinceEpoch,
+                  ),
+                ),
+              )
+              .toList(growable: false),
           mode: InsertMode.insertOrIgnore,
         );
       });

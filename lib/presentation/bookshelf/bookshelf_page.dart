@@ -5,10 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../app/router.dart';
 import '../../application/bookshelf/bookshelf_controller.dart';
 import '../../application/bookshelf/bookshelf_state.dart';
 import '../../domain/domain.dart';
+import '../navigation/app_routes.dart';
 
 part 'widgets/book_cover_art.dart';
 part 'widgets/bookshelf_bars.dart';

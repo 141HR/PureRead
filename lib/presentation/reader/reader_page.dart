@@ -16,7 +16,6 @@ import '../../application/reader/reader_session_state.dart';
 import '../../application/reader/tts_controller.dart';
 import '../../application/reader/tts_state.dart';
 import '../../domain/domain.dart';
-import '../../infrastructure/platform/platform_bridge.dart';
 import '../search/change_source_sheet.dart';
 import 'epub_image_viewer_dialog.dart';
 import 'reader_auto_read_bar.dart';

@@ -4,11 +4,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../app/providers.dart';
-import '../../app/router.dart';
 import '../../application/search/book_detail_controller.dart';
 import '../../application/search/search_controller.dart';
 import '../../application/search/search_state.dart';
+import '../navigation/app_routes.dart';
+import '../theme/layout_breakpoints.dart';
 import 'online_book_detail_pane.dart';
 
 /// Adaptive multi-source aggregated search page.

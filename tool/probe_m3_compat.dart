@@ -6,6 +6,7 @@ import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/legado_compat/legado_compat.dart';
 import 'package:pureread/engine/source_engine/parsing/legado_selector_engine.dart';
 import 'package:pureread/engine/source_engine/source_registry.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 
 const String _file1Path = r'd:\QQ\Downloads\超级精品书源1031个10月10日.json';
@@ -358,6 +359,7 @@ Future<void> main(List<String> args) async {
   );
   final factory = BookProviderFactory(
     httpClient: httpClient,
+    jsRuntimeFactory: createQjsSandboxRuntime,
     defaultJsTimeout: const Duration(seconds: 4),
   );
 

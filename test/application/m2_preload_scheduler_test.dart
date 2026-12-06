@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/reader/chapter_preload_scheduler.dart';
 import 'package:pureread/domain/domain.dart';
 

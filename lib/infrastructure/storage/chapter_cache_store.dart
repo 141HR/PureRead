@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'dart:isolate';
 
-import '../../domain/failures/app_failure.dart';
+import '../../domain/domain.dart';
 import 'app_path_resolver.dart';
 
 /// Persistent cache manager for raw online chapter text stored under
@@ -10,10 +10,25 @@ import 'app_path_resolver.dart';
 /// Keeps large chapter bodies out of SQLite while letting users safely inspect
 /// and clear cached chapter bytes without disturbing bookshelf metadata or
 /// reading progress.
-class ChapterCacheStore {
+class ChapterCacheStore implements ChapterCacheGateway {
   final AppPathResolver _pathResolver;
 
   const ChapterCacheStore(this._pathResolver);
+
+  @override
+  String buildCacheKey(String bookId, int chapterIndex) =>
+      _pathResolver.chapterCacheKey(bookId, chapterIndex);
+
+  @override
+  Future<String?> readChapterText(String bookId, int chapterIndex) =>
+      readChapter(bookId, chapterIndex);
+
+  @override
+  Future<String> writeChapterText(
+    String bookId,
+    int chapterIndex,
+    String rawText,
+  ) => writeChapter(bookId, chapterIndex, rawText);
 
   /// Persists raw chapter text for [bookId] / [chapterIndex] and returns its
   /// canonical relative cache key (`{safeBookId}/{chapterIndex}.txt`).
@@ -120,6 +135,7 @@ class ChapterCacheStore {
   }
 
   /// Deletes all cached chapter files belonging to [bookId].
+  @override
   Future<void> deleteBookCache(String bookId) async {
     final sampleFile = _pathResolver.chapterCacheFile(bookId, 0);
     final bookDir = sampleFile.parent;
@@ -141,6 +157,7 @@ class ChapterCacheStore {
 
   /// Computes total bytes occupied by cached chapters under `cache/chapters/`
   /// inside a background [Isolate].
+  @override
   Future<int> getTotalCacheBytes() async {
     final rootPath = _pathResolver.chaptersCacheDir.path;
     try {
@@ -175,6 +192,7 @@ class ChapterCacheStore {
 
   /// Clears all cached chapter files under `cache/chapters/` and returns the
   /// number of bytes freed.
+  @override
   Future<int> clearAllCache() async {
     final root = _pathResolver.chaptersCacheDir;
     try {

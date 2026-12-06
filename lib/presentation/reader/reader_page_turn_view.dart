@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import '../../application/reader/auto_read_state.dart';
 import '../../application/reader/epub_image_cache.dart';
 import '../../domain/domain.dart';
-import '../../engine/reader_engine/inline_image_marker.dart';
+import '../../shared/reader/inline_image_marker.dart';
 import 'reader_auto_read_overlay.dart';
 import 'reader_page_painter.dart';
 import 'simulation_page_curl.dart';

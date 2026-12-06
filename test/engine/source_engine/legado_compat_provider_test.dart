@@ -7,6 +7,7 @@ import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/legado_compat/legado_compat.dart';
 import 'package:pureread/engine/source_engine/parsing/legado_selector_engine.dart';
 import 'package:pureread/engine/source_engine/source_registry.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 
 class _MockLegadoServer {
@@ -301,7 +302,10 @@ void main() {
       expect(batch.fragmentTaggedCount, 1);
       expect(batch.supportedCount, 1);
 
-      final factory = BookProviderFactory(httpClient: httpClient);
+      final factory = BookProviderFactory(
+        httpClient: httpClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       final provider = factory.createProvider(batch.items.first.domainSource);
       expect(provider, isA<LegadoCompatProvider>());
 
@@ -332,6 +336,7 @@ void main() {
     test('executes expanded java.*, cookie.*, and source.* host APIs inside <js>', () async {
       final evaluator = LegadoRuleEvaluator(
         sourceId: 'api-test',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'API测试源',
           'bookSourceUrl': '${server.baseUrl}#tag',
@@ -393,6 +398,7 @@ void main() {
     test('returns UnsupportedLegadoRuleFailure for webView, startBrowserAwait, and Rhino Packages', () async {
       final webViewProvider = LegadoCompatProvider(
         providerId: 'wv',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'WV',
           'bookSourceUrl': server.baseUrl,
@@ -411,6 +417,7 @@ void main() {
 
       final browserProvider = LegadoCompatProvider(
         providerId: 'browser',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'Browser',
           'bookSourceUrl': server.baseUrl,
@@ -428,6 +435,7 @@ void main() {
 
       final rhinoProvider = LegadoCompatProvider(
         providerId: 'rhino',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'Rhino',
           'bookSourceUrl': server.baseUrl,

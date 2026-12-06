@@ -4,7 +4,6 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/reader/chapter_preload_scheduler.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/js_plugin/js_plugin_provider.dart';
@@ -230,6 +229,7 @@ function content(chapterUrl) {
           baseUrl: 'https://p.test',
           pluginScript: pluginScript,
           httpClient: httpClient,
+          jsRuntimeFactory: createQjsSandboxRuntime,
         );
 
         try {
@@ -276,6 +276,7 @@ function content(chapterUrl) {
         pluginScript:
             'async function search(kw) { const r = await host.httpGet("/s"); return r.body; }',
         httpClient: httpClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
 
       final inFlight = provider.search('test');
@@ -302,7 +303,10 @@ function content(chapterUrl) {
     test(
       'const evaluator reuses one VM without bleed, preserves if/else & const blocks',
       () async {
-        const evaluator = LegadoRuleEvaluator(sourceId: 'legado-reuse');
+        const evaluator = LegadoRuleEvaluator(
+          sourceId: 'legado-reuse',
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
         final session = LegadoEvalSession();
 
         try {
@@ -400,6 +404,7 @@ function content(chapterUrl) {
           providerId: 'legado-provider-reuse',
           source: legadoSource,
           httpClient: httpClient,
+          jsRuntimeFactory: createQjsSandboxRuntime,
         );
 
         try {
@@ -456,7 +461,10 @@ function content(u) { return "c-${tag ?? index}"; }
       'caches by (id, updatedAt, rawDefinition.hashCode), evicts LRU at 32 & disposes',
       () async {
         final httpClient = SourceHttpClient();
-        final factory = BookProviderFactory(httpClient: httpClient);
+        final factory = BookProviderFactory(
+          httpClient: httpClient,
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
         try {
           final s0 = buildJsSource(0);
           final p0 = factory.createProvider(s0) as JsPluginProvider;
@@ -522,7 +530,10 @@ function content(u) { return "c-${tag ?? index}"; }
       'ChapterPreloadScheduler reuses cached provider across chapter fetches without leaking',
       () async {
         final httpClient = SourceHttpClient();
-        final factory = BookProviderFactory(httpClient: httpClient);
+        final factory = BookProviderFactory(
+          httpClient: httpClient,
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
         final legadoDef = jsonEncode(<String, Object?>{
           'bookSourceName': 'Preload Reuse Source',
           'bookSourceUrl': 'https://pre.test',

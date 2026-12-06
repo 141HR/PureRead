@@ -1,23 +1,9 @@
-import 'dart:typed_data';
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 
-/// Gateway signature for reading a single chapter's plain text from a local
-/// `.epub` book, optionally passing sibling [chapters] so `#fragment`
-/// multi-anchor slicing stops cleanly before the next chapter anchor.
-typedef LocalEpubChapterReader =
-    Future<String> Function(
-      Book book,
-      ChapterMeta chapter, {
-      List<ChapterMeta>? chapters,
-    });
-
-/// Gateway signature for reading raw bytes of an embedded EPUB resource (such as
-/// an inline illustration) identified by its normalized POSIX [archivePath].
-typedef LocalEpubImageReader =
-    Future<Uint8List?> Function(Book book, String archivePath);
+export '../../domain/domain.dart'
+    show LocalEpubChapterReader, LocalEpubImageReader;
 
 /// Provides the active [LocalEpubChapterReader] implementation.
 ///

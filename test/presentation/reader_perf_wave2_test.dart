@@ -14,8 +14,6 @@ import 'package:pureread/application/reader/tts_controller.dart';
 import 'package:pureread/application/reader/tts_state.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/reader_engine/paginator_impl.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
-import 'package:pureread/infrastructure/tts/tts.dart';
 import 'package:pureread/presentation/reader/reader_auto_read_overlay.dart';
 import 'package:pureread/presentation/reader/reader_page.dart';
 import 'package:pureread/presentation/reader/reader_page_painter.dart';

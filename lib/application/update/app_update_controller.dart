@@ -6,10 +6,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
 import '../../domain/domain.dart';
-import '../../infrastructure/update/update.dart';
 import '../core_providers.dart';
 import 'app_update_providers.dart';
 import 'app_update_state.dart';
+import 'update_file_hash.dart';
 
 const String kUpdateAutoCheckSettingKey = 'update_auto_check';
 const String kUpdateSkippedTagSettingKey = 'update_skipped_tag';
@@ -129,7 +129,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
         if (!_isAlive) return;
         if (runtimeInfo.platform == AppTargetPlatform.windows) {
           final lastResult = await installer.consumeLastUpdateResult(
-            updatesDir,
+            updatesDir.path,
           );
           if (lastResult != null && lastResult.isRolledBack) {
             final detail =
@@ -141,9 +141,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
                 '上次升级至 ${lastResult.targetVersion ?? '新版本'} 未完成，已自动回滚到当前版本$detail';
           }
         }
-        unawaited(
-          installer.cleanupObsoleteUpdateFiles(updatesDir, runtimeInfo.version),
-        );
+        unawaited(installer.cleanupObsoleteUpdateFiles(updatesDir.path, runtimeInfo.version));
       } catch (error, stackTrace) {
         // Best-effort cleanup and notice consumption.
         developer.log(
@@ -293,9 +291,8 @@ class AppUpdateController extends Notifier<AppUpdateState> {
             );
             final candidateFile = File(candidatePath);
             if (candidateFile.existsSync()) {
-              final actual = (await computeFileSha256Hex(
-                candidatePath,
-              )).toLowerCase();
+              final actual =
+                  (await computeLocalFileSha256Hex(candidatePath)).toLowerCase();
               if (actual == expectedSha256!.trim().toLowerCase()) {
                 cachedFilePath = candidatePath;
                 cachedSourceLabel = '本地已校验缓存';
@@ -635,7 +632,7 @@ class AppUpdateController extends Notifier<AppUpdateState> {
           zipPath: filePath,
           targetVersion: release.version,
           runtimeInfo: runtime,
-          updatesCacheDir: updatesDir,
+          updatesDirPath: updatesDir.path,
           bridge: bridge,
           onBeforeExit: beforeExit,
         );

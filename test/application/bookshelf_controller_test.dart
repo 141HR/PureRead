@@ -7,7 +7,6 @@ import 'package:pureread/application/bookshelf/bookshelf_state.dart';
 import 'package:pureread/application/core_providers.dart';
 import 'package:pureread/application/reader/reader_theme_x.dart';
 import 'package:pureread/domain/domain.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 
 class _FakeBookRepository implements BookRepository {
   final Map<String, Book> books = <String, Book>{};
@@ -544,4 +543,7 @@ class _SpyBatchBookRepository extends _FakeBookRepository
     }
     emit();
   }
+
+  @override
+  Future<void> clearAllChapterCacheFlags() async {}
 }

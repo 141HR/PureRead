@@ -4,8 +4,8 @@ import 'dart:developer' as developer;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
-import '../../infrastructure/tts/tts.dart';
 import '../core_providers.dart';
+import 'noop_tts_engine.dart';
 import 'tts_sentence_splitter.dart';
 import 'tts_state.dart';
 
@@ -14,15 +14,10 @@ const String _kTtsPitchKey = 'tts_pitch';
 const String _kTtsEngineIdKey = 'tts_engine_id';
 const String _kTtsVoiceIdKey = 'tts_voice_id';
 
-/// Provides the platform [TtsEngine] implementation and disposes its streams
-/// when the provider scope is torn down.
-final ttsEngineProvider = Provider<TtsEngine>((ref) {
-  final engine = MethodChannelTtsEngine();
-  ref.onDispose(() {
-    unawaited(engine.dispose());
-  });
-  return engine;
-});
+/// Provides the platform [TtsEngine] implementation.
+final ttsEngineProvider = Provider<TtsEngine>(
+  (ref) => const NoopTtsEngine(),
+);
 
 /// Reader session callbacks consumed by [TtsController] for chapter loading,
 /// auto-follow navigation, and jump-back restoration.

@@ -1,0 +1,11 @@
+export 'book_file_storage_gateway.dart';
+export 'book_provider_factory_gateway.dart';
+export 'chapter_cache_gateway.dart';
+export 'font_loader_gateway.dart';
+export 'js_sandbox_factory.dart';
+export 'local_book_gateway.dart';
+export 'platform_bridge.dart';
+export 'source_http_gateway.dart';
+export 'source_import_export_gateway.dart';
+export 'tts_engine.dart';
+export 'windows_update_installer_port.dart';

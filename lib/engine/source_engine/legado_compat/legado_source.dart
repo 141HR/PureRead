@@ -3,7 +3,7 @@ import 'dart:isolate';
 
 import '../../../domain/entities/book_source.dart';
 import '../../../domain/failures/app_failure.dart';
-import '../../../infrastructure/network/source_http_client.dart';
+import '../../../shared/network/url_utils.dart';
 import '../parsing/pure_md5.dart';
 
 /// Compatibility classification for a parsed Legado v3 source definition.
@@ -323,7 +323,7 @@ class LegadoBookSource {
     String? rawJsonOverride,
   }) {
     final rawUrl = (json['bookSourceUrl'] ?? '').toString().trim();
-    final normalizedUri = SourceHttpClient.tryNormalizeHttpUri(rawUrl);
+    final normalizedUri = tryNormalizeHttpUri(rawUrl);
     final normalizedBaseUrl = normalizedUri?.toString() ?? '';
     final hasFragmentTag = rawUrl.contains('#');
     final rawGroup = (json['bookSourceGroup'] ?? '').toString().trim();

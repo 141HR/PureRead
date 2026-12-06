@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/legado_compat/legado_compat.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 
 class _Stage1MockServer {
@@ -78,7 +79,10 @@ void main() {
     test(
       'skips {{...}} in // and /* ... */ comments while evaluating quoted/template URLs',
       () async {
-        const evaluator = LegadoRuleEvaluator(sourceId: 'js-comments');
+        const evaluator = LegadoRuleEvaluator(
+          sourceId: 'js-comments',
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
         const jsonInput = '{"id":42,"foo":"bar","path":"tail"}';
 
         final out = await evaluator.evaluateString(
@@ -116,7 +120,10 @@ JSON.stringify({s1, s2, s3, rxOk: rx1.test("'") && rx2.test("https://"), ratio, 
     test(
       'skips commented {{...}} and {{key}}/{{page}} inside parseUrlSpecAsync @js: while interpolating quoted URLs',
       () async {
-        const evaluator = LegadoRuleEvaluator(sourceId: 'url-js-comments');
+        const evaluator = LegadoRuleEvaluator(
+          sourceId: 'url-js-comments',
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
 
         final spec = await evaluator.parseUrlSpecAsync(
           r'''
@@ -138,7 +145,10 @@ target;
     test(
       'preserves {{...}} evaluation in non-JS URL templates and XPath rules containing //',
       () async {
-        const evaluator = LegadoRuleEvaluator(sourceId: 'non-js-mustache');
+        const evaluator = LegadoRuleEvaluator(
+          sourceId: 'non-js-mustache',
+          jsRuntimeFactory: createQjsSandboxRuntime,
+        );
 
         final urlVal = await evaluator.evaluateString(
           '{"id":88}',
@@ -205,6 +215,7 @@ JSON.parse(resp.body()).text + "|" + chapter.url;
             providerId: 'bare-id',
             source: source,
             httpClient: httpClient,
+            jsRuntimeFactory: createQjsSandboxRuntime,
             rateLimitMsOverride: 0,
           );
 
@@ -243,6 +254,7 @@ JSON.parse(resp.body()).text + "|" + chapter.url;
           providerId: 'http-js',
           source: jsSource,
           httpClient: httpClient,
+          jsRuntimeFactory: createQjsSandboxRuntime,
           rateLimitMsOverride: 0,
         );
 
@@ -277,6 +289,7 @@ JSON.parse(resp.body()).text + "|" + chapter.url;
           providerId: 'bare-selector',
           source: selectorSource,
           httpClient: httpClient,
+          jsRuntimeFactory: createQjsSandboxRuntime,
           rateLimitMsOverride: 0,
         );
 

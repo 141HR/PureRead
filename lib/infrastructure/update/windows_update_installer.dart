@@ -8,26 +8,9 @@ import 'package:path/path.dart' as p;
 
 import '../../domain/domain.dart';
 
-/// Persisted result written by `apply_update.ps1` after replacing Windows files.
-class WindowsUpdateLastResult {
-  final String status;
-  final String? targetVersion;
-  final String? errorMessage;
-  final DateTime? timestamp;
-
-  const WindowsUpdateLastResult({
-    required this.status,
-    this.targetVersion,
-    this.errorMessage,
-    this.timestamp,
-  });
-
-  bool get isRolledBack => status == 'rolled_back' || status == 'failed';
-}
-
 /// Coordinates safe background zip extraction, writable-directory / UAC probing,
 /// rollback-safe PowerShell script generation, and clean runtime shutdown on Windows.
-class WindowsUpdateInstaller {
+class WindowsUpdateInstaller implements WindowsUpdateInstallerPort {
   static const String lastResultFileName = 'last_update_result.json';
   static const String applyScriptFileName = 'apply_update.ps1';
   static const String planFileName = 'update_plan.json';
@@ -136,11 +119,12 @@ class WindowsUpdateInstaller {
   /// Stages [zipPath], writes `update_plan.json` + `apply_update.ps1`, spawns
   /// the detached PowerShell updater (elevating if needed), and only disposes
   /// runtime & exits AFTER the updater process has launched successfully.
+  @override
   Future<AppUpdateInstallResult> prepareAndLaunch({
     required String zipPath,
     required AppVersion targetVersion,
     required AppRuntimeInfo runtimeInfo,
-    required Directory updatesCacheDir,
+    required String updatesDirPath,
     required AppUpdatePlatformBridge bridge,
     Future<void> Function()? onBeforeExit,
   }) async {
@@ -171,7 +155,7 @@ class WindowsUpdateInstaller {
       RegExp(r'[^a-zA-Z0-9._-]'),
       '_',
     );
-    final workDir = Directory(p.join(updatesCacheDir.path, 'work_$safeTag'));
+    final workDir = Directory(p.join(updatesDirPath, 'work_$safeTag'));
     final stagingDir = Directory(p.join(workDir.path, 'staged'));
     final rollbackDir = Directory(p.join(workDir.path, 'rollback'));
     await workDir.create(recursive: true);
@@ -188,8 +172,8 @@ class WindowsUpdateInstaller {
 
     final configFile = File(p.join(workDir.path, planFileName));
     final scriptFile = File(p.join(workDir.path, applyScriptFileName));
-    final resultFile = File(p.join(updatesCacheDir.path, lastResultFileName));
-    final logFile = File(p.join(updatesCacheDir.path, 'update_$safeTag.log'));
+    final resultFile = File(p.join(updatesDirPath, lastResultFileName));
+    final logFile = File(p.join(updatesDirPath, 'update_$safeTag.log'));
 
     final planPayload = <String, Object>{
       'pid': pid,
@@ -234,10 +218,11 @@ class WindowsUpdateInstaller {
   }
 
   /// Reads and deletes [lastResultFileName] produced by the previous update run.
+  @override
   Future<WindowsUpdateLastResult?> consumeLastUpdateResult(
-    Directory updatesCacheDir,
+    String updatesDirPath,
   ) async {
-    final file = File(p.join(updatesCacheDir.path, lastResultFileName));
+    final file = File(p.join(updatesDirPath, lastResultFileName));
     if (!file.existsSync()) return null;
     try {
       final raw = file.readAsStringSync();
@@ -263,10 +248,12 @@ class WindowsUpdateInstaller {
 
   /// Removes downloaded installers and temporary staging folders belonging to
   /// versions equal to or older than [currentVersion].
+  @override
   Future<void> cleanupObsoleteUpdateFiles(
-    Directory updatesCacheDir,
+    String updatesDirPath,
     AppVersion currentVersion,
   ) async {
+    final updatesCacheDir = Directory(updatesDirPath);
     if (!updatesCacheDir.existsSync()) return;
     final entities = updatesCacheDir.listSync(followLinks: false);
     for (final entity in entities) {

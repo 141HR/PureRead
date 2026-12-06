@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
-import '../../domain/failures/app_failure.dart';
+import '../../domain/domain.dart';
 import 'app_path_resolver.dart';
 
 /// Factory creating a Flutter [FontLoader] for a given font family name.
@@ -12,7 +12,7 @@ typedef FontLoaderFactory = FontLoader Function(String family);
 
 /// Manages importing local `.ttf`/`.otf` font files into `fonts/` and lazily
 /// registering them with Flutter's [FontLoader].
-class FontStorageService {
+class FontStorageService implements FontLoaderGateway {
   static const Set<String> supportedExtensions = <String>{'.ttf', '.otf'};
 
   final AppPathResolver _pathResolver;
@@ -31,6 +31,7 @@ class FontStorageService {
   /// Imports a `.ttf` or `.otf` font from [sourcePath] into the app's `fonts/`
   /// directory, registers it with Flutter's [FontLoader], and returns the
   /// assigned [fontFamily] and POSIX [relativeFontPath].
+  @override
   Future<({String fontFamily, String relativeFontPath})> importAndRegisterFont(
     String sourcePath,
   ) async {
@@ -97,6 +98,7 @@ class FontStorageService {
   ///
   /// Built-in/system fonts (`fontFamily == 'system'` or null/empty
   /// [relativeFontPath]) return immediately without I/O.
+  @override
   Future<void> ensureFontLoaded(
     String fontFamily,
     String? relativeFontPath,

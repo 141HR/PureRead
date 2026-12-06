@@ -16,7 +16,6 @@ import 'package:pureread/application/source_lab/sources_controller.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/infrastructure/database/database.dart';
 import 'package:pureread/infrastructure/database/drift_backup_repository.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/infrastructure/storage/storage.dart';
 
 class _NoopPlatformBridge implements PlatformBridge {

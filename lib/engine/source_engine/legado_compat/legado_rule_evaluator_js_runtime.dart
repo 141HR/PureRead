@@ -4,7 +4,7 @@ final RegExp _cryptoJsWordRegex = RegExp(r'\bCryptoJS\b');
 
 class _LegadoJsEvalContext {
   final LegadoEvalSession session;
-  final Map<String, HostSyncCallback> jsoupHandlers;
+  final Map<String, JsHostSyncCallback> jsoupHandlers;
   final String rawSourceKey;
   final CancellationToken? cancelToken;
   String activeBaseUrl;
@@ -51,7 +51,7 @@ class _ScopedJsRuntimeState {
   final String _deviceId;
   final ({String sanitizedJsLib, bool requestsCryptoJs}) _parsedJsLib;
 
-  QjsSandboxRuntime? runtime;
+  JsRuntime? runtime;
   Future<void>? _evalLock;
   _LegadoJsEvalContext? _activeCtx;
   int _activeCalls = 0;
@@ -65,7 +65,7 @@ class _ScopedJsRuntimeState {
   int _loadedJsLibGen = -1;
 
   _ScopedJsRuntimeState({required this.evaluator})
-    : _deviceId = JsCryptoHelpers.digestHex(
+    : _deviceId = PureCrypto.digestHex(
         'PureRead:${evaluator.sourceId}',
         'SHA-256',
       ).substring(0, 16),
@@ -78,11 +78,11 @@ class _ScopedJsRuntimeState {
     return names;
   }();
 
-  QjsSandboxRuntime _obtainRuntime() {
+  JsRuntime _obtainRuntime() {
     final existing = runtime;
     if (existing != null) return existing;
 
-    final syncHost = <String, HostSyncCallback>{};
+    final syncHost = <String, JsHostSyncCallback>{};
     for (final name in _jsoupHostFunctionNames) {
       syncHost[name] = (args) {
         final handler = _activeCtx?.jsoupHandlers[name];
@@ -93,7 +93,7 @@ class _ScopedJsRuntimeState {
       };
     }
 
-    syncHost.addAll(<String, HostSyncCallback>{
+    syncHost.addAll(<String, JsHostSyncCallback>{
       'javaPut': (args) {
         final ctx = _activeCtx!;
         final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
@@ -124,13 +124,8 @@ class _ScopedJsRuntimeState {
         if (args.isNotEmpty && args[0] != null) {
           final nextUrl = args[0].toString().trim();
           if (nextUrl.isNotEmpty) {
-            final resolved = SourceHttpClient.resolveUrl(
-              nextUrl,
-              ctx.activeBaseUrl,
-            );
-            ctx.activeBaseUrl =
-                SourceHttpClient.tryNormalizeHttpUri(resolved)?.toString() ??
-                resolved;
+            final resolved = resolveHttpUrl(nextUrl, ctx.activeBaseUrl);
+            ctx.activeBaseUrl = tryNormalizeHttpUri(resolved)?.toString() ?? resolved;
           }
         }
         return ctx.activeBaseUrl;
@@ -161,7 +156,7 @@ class _ScopedJsRuntimeState {
           final nextBase = args[1].toString().trim();
           if (nextBase.isNotEmpty) {
             ctx.activeBaseUrl =
-                SourceHttpClient.tryNormalizeHttpUri(nextBase)?.toString() ??
+                tryNormalizeHttpUri(nextBase)?.toString() ??
                 nextBase;
           }
         }
@@ -260,8 +255,8 @@ class _ScopedJsRuntimeState {
       'javaDigestBytes': (args) {
         final dataArg = args.isNotEmpty ? args[0] : null;
         final alg = args.length > 1 ? (args[1]?.toString() ?? '') : '';
-        return JsCryptoHelpers.digestBytes(
-          JsCryptoHelpers.coerceBytes(dataArg, name: 'data'),
+        return PureCrypto.digestBytes(
+          PureCrypto.coerceBytes(dataArg, name: 'data'),
           alg,
         );
       },
@@ -269,9 +264,9 @@ class _ScopedJsRuntimeState {
         final dataArg = args.isNotEmpty ? args[0] : null;
         final keyArg = args.length > 1 ? args[1] : null;
         final alg = args.length > 2 ? (args[2]?.toString() ?? '') : '';
-        return JsCryptoHelpers.hmacBytes(
-          JsCryptoHelpers.coerceBytes(dataArg, name: 'data'),
-          JsCryptoHelpers.coerceBytes(keyArg, name: 'key'),
+        return PureCrypto.hmacBytes(
+          PureCrypto.coerceBytes(dataArg, name: 'data'),
+          PureCrypto.coerceBytes(keyArg, name: 'key'),
           alg,
         );
       },
@@ -280,7 +275,7 @@ class _ScopedJsRuntimeState {
         final ctx = _activeCtx!;
         final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
         final rawBase = args.length > 1 ? args[1]?.toString() : null;
-        final resolved = SourceHttpClient.resolveUrl(
+        final resolved = resolveHttpUrl(
           rawUrl,
           (rawBase != null && rawBase.trim().isNotEmpty)
               ? rawBase
@@ -321,7 +316,7 @@ class _ScopedJsRuntimeState {
       'javaEncodeURI': (args) {
         final str = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
         final enc = args.length > 1 ? args[1]?.toString() : null;
-        return SourceHttpClient.encodeQueryComponentForCharset(
+        return encodeQueryComponentForCharset(
           str,
           charset: enc,
         );
@@ -581,7 +576,7 @@ class _ScopedJsRuntimeState {
     });
 
     final bookSource = evaluator.source;
-    final asyncHost = <String, HostAsyncCallback>{
+    final asyncHost = <String, JsHostAsyncCallback>{
       '__safeSleep': (args) async {
         final ctx = _activeCtx!;
         final rawMs = _tryParseInt(args.isNotEmpty ? args[0] : 0) ?? 0;
@@ -626,10 +621,7 @@ class _ScopedJsRuntimeState {
             hdrs[e.key.toString()] = e.value.toString();
           }
         }
-        final resolved = SourceHttpClient.resolveUrl(
-          rawUrl,
-          ctx.activeBaseUrl,
-        );
+        final resolved = resolveHttpUrl(rawUrl, ctx.activeBaseUrl);
         final resp = await client.request(
           resolved,
           method: method,
@@ -669,10 +661,7 @@ class _ScopedJsRuntimeState {
             hdrs[e.key.toString()] = e.value.toString();
           }
         }
-        final resolved = SourceHttpClient.resolveUrl(
-          rawUrl,
-          ctx.activeBaseUrl,
-        );
+        final resolved = resolveHttpUrl(rawUrl, ctx.activeBaseUrl);
         final resp = await client.request(
           resolved,
           method: 'HEAD',
@@ -708,7 +697,7 @@ class _ScopedJsRuntimeState {
         }
         final resolved = rawUrl.trim().isEmpty
             ? ctx.activeBaseUrl
-            : SourceHttpClient.resolveUrl(rawUrl, ctx.activeBaseUrl);
+            : resolveHttpUrl(rawUrl, ctx.activeBaseUrl);
         final resp = await client.request(
           resolved,
           method: 'GET',
@@ -849,10 +838,7 @@ class _ScopedJsRuntimeState {
             hdrs[e.key.toString()] = e.value.toString();
           }
         }
-        final resolved = SourceHttpClient.resolveUrl(
-          rawUrl,
-          ctx.activeBaseUrl,
-        );
+        final resolved = resolveHttpUrl(rawUrl, ctx.activeBaseUrl);
         final resp = await client.request(
           resolved,
           method: 'GET',
@@ -884,10 +870,7 @@ class _ScopedJsRuntimeState {
             hdrs[e.key.toString()] = e.value.toString();
           }
         }
-        final resolved = SourceHttpClient.resolveUrl(
-          rawUrl,
-          ctx.activeBaseUrl,
-        );
+        final resolved = resolveHttpUrl(rawUrl, ctx.activeBaseUrl);
         final resp = await client.request(
           resolved,
           method: 'POST',
@@ -902,7 +885,8 @@ class _ScopedJsRuntimeState {
       },
     };
 
-    final created = QjsSandboxRuntime(
+    final created = createJsRuntimeFromFactory(
+      evaluator.jsRuntimeFactory,
       sourceId: evaluator.sourceId,
       memoryLimitBytes: evaluator.memoryLimitBytes,
       syncHostFunctions: syncHost,
@@ -943,7 +927,7 @@ class _ScopedJsRuntimeState {
     final bookSource = evaluator.source;
     final rawSourceKey = bookSource?.bookSourceUrl ?? baseUrl;
     final activeBaseUrl =
-        SourceHttpClient.tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl;
+        tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl;
     final resolvedGroups =
         regexGroups ?? LegadoSelectorEngine.decodeRegexMatch(result);
     final effectiveResult = (resolvedGroups != null && resolvedGroups.isNotEmpty)
@@ -986,13 +970,15 @@ class _ScopedJsRuntimeState {
           LegadoRhinoCompatPrelude.needsPrelude(jsLibSource);
 
       final rt = _obtainRuntime();
-      if (_loadedJsLibGen == rt.runtimeGeneration &&
+      final currentGen = jsRuntimeGenerationOf(rt);
+      if (_loadedJsLibGen == currentGen &&
           _loadedJsLib != null &&
           _loadedJsLib != jsLibSource) {
-        rt.resetRuntime();
+        resetOrDisposeJsRuntime(rt, () => runtime = null);
         _resetPreludeTracking();
       }
-      if (!rt.isRuntimeActive || _staticInstalledGen != rt.runtimeGeneration) {
+      if (!isJsRuntimeActive(rt) ||
+          _staticInstalledGen != jsRuntimeGenerationOf(rt)) {
         _resetPreludeTracking();
       }
 
@@ -1001,7 +987,7 @@ class _ScopedJsRuntimeState {
             ? session.ruleUrl
             : ctx.activeBaseUrl,
         'key': keyword ?? session.searchKeyword,
-        'webViewUA': SourceHttpClient.defaultUserAgent,
+        'webViewUA': kDefaultSourceUserAgent,
         'rawSourceKey': rawSourceKey,
         'bookSourceName': bookSource?.bookSourceName ?? '',
         'bookSourceType': bookSource?.bookSourceType ?? 0,
@@ -1041,7 +1027,7 @@ class _ScopedJsRuntimeState {
       ];
       cfg['keepKeys'] = transientKeys;
 
-      final gen = rt.runtimeGeneration;
+      final gen = jsRuntimeGenerationOf(rt);
       final needStatic = _staticInstalledGen != gen;
       final needRhino = needsRhino && _rhinoInstalledGen != gen;
       final needCrypto =
@@ -1086,7 +1072,7 @@ class _ScopedJsRuntimeState {
             cancelToken: cancelToken,
           );
           session.logs.addAll(bootRes.logs);
-          final activeGen = rt.runtimeGeneration;
+          final activeGen = jsRuntimeGenerationOf(rt);
           if (needStatic) _staticInstalledGen = activeGen;
           if (needRhino) _rhinoInstalledGen = activeGen;
           if (needCrypto) _cryptoJsInstalledGen = activeGen;
@@ -1098,14 +1084,14 @@ class _ScopedJsRuntimeState {
             _loadedJsLibGen = activeGen;
           }
         } catch (_) {
-          rt.resetRuntime();
+          resetOrDisposeJsRuntime(rt, () => runtime = null);
           _resetPreludeTracking();
           rethrow;
         }
       }
 
       final clearCryptoJs =
-          hasInlineCryptoJs && _cryptoJsInstalledGen == rt.runtimeGeneration;
+          hasInlineCryptoJs && _cryptoJsInstalledGen == jsRuntimeGenerationOf(rt);
       cfg['clearCryptoJs'] = clearCryptoJs;
       if (clearCryptoJs) {
         _cryptoJsInstalledGen = -1;
@@ -1125,7 +1111,8 @@ class _ScopedJsRuntimeState {
         timeout: evaluator.jsTimeout,
         cancelToken: cancelToken,
       );
-      if (!rt.isRuntimeActive || _staticInstalledGen != rt.runtimeGeneration) {
+      if (!isJsRuntimeActive(rt) ||
+          _staticInstalledGen != jsRuntimeGenerationOf(rt)) {
         _resetPreludeTracking();
       }
       session.logs.addAll(res.logs);

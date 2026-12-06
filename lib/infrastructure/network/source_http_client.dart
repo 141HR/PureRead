@@ -10,29 +10,9 @@ import 'package:dio/dio.dart';
 import 'package:dio_cookie_manager/dio_cookie_manager.dart';
 
 import '../../domain/domain.dart';
+import '../../shared/network/url_utils.dart' as shared_url;
 
-/// Result returned by [SourceHttpClient.request].
-class HttpFetchResult {
-  final String body;
-  final Uint8List rawBytes;
-  final int statusCode;
-  final String finalUrl;
-  final String detectedCharset;
-  final Map<String, String> headers;
-  final Map<String, String> cookies;
-  final String? redirectLocation;
-
-  HttpFetchResult({
-    required this.body,
-    required this.statusCode,
-    required this.finalUrl,
-    required this.detectedCharset,
-    required this.headers,
-    Uint8List? rawBytes,
-    this.cookies = const <String, String>{},
-    this.redirectLocation,
-  }) : rawBytes = rawBytes ?? Uint8List(0);
-}
+export '../../domain/ports/source_http_gateway.dart' show HttpFetchResult;
 
 /// Cookie container maintaining strictly isolated [CookieJar] instances per
 /// normalized HTTP host (`uri.host.toLowerCase()`).
@@ -52,10 +32,7 @@ class HostIsolatedCookieJar implements CookieJar {
   final LinkedHashMap<String, CookieJar> _hostJars =
       LinkedHashMap<String, CookieJar>();
 
-  static String hostKeyForUri(Uri uri) {
-    final host = uri.host.trim().toLowerCase();
-    return host.isEmpty ? '_default_' : host;
-  }
+  static String hostKeyForUri(Uri uri) => shared_url.hostKeyForUri(uri);
 
   static String _normalizeHostKey(String host) {
     final normalized = host.trim().toLowerCase();
@@ -236,10 +213,8 @@ class _HostRateLimiter {
 /// - Per-host isolated [CookieJar] with `getCookie`/`getKey`/`setCookie`/`removeCookie`
 /// - Cooperative [CancellationToken] bridging to Dio [CancelToken]
 /// - Deterministic charset decoding (`explicitCharset -> Content-Type -> <meta charset> -> UTF-8 -> GB18030/GBK`)
-class SourceHttpClient {
-  static const String defaultUserAgent =
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-      '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+class SourceHttpClient implements SourceHttpGateway {
+  static const String defaultUserAgent = shared_url.kDefaultSourceUserAgent;
 
   /// Hard upper bound for a single response body; larger downloads are aborted
   /// mid-stream instead of being buffered into memory.
@@ -248,9 +223,6 @@ class SourceHttpClient {
   /// Maximum number of redirects followed by [request].
   static const int maxRedirectHops = 5;
 
-  static final RegExp _schemelessHttpHostRegex = RegExp(
-    r'^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(:\d+)?(/.*)?$',
-  );
   static final RegExp _contentTypeCharsetRegex = RegExp(
     r'charset\s*=\s*([^\s;,]+)',
     caseSensitive: false,
@@ -314,65 +286,13 @@ class SourceHttpClient {
 
   /// Strips `#fragment` tags cleanly and returns a valid HTTP/HTTPS [Uri],
   /// or `null` when [raw] is malformed or non-HTTP.
-  static Uri? tryNormalizeHttpUri(String raw) {
-    var trimmed = raw.trim();
-    if (trimmed.isEmpty) return null;
-    final fragIdx = trimmed.indexOf('#');
-    if (fragIdx != -1) {
-      trimmed = trimmed.substring(0, fragIdx).trim();
-    }
-    if (trimmed.isEmpty) return null;
-
-    var parsed = Uri.tryParse(trimmed);
-    if (parsed == null || !parsed.hasScheme) {
-      if (!trimmed.contains('://') &&
-          _schemelessHttpHostRegex.hasMatch(trimmed)) {
-        parsed = Uri.tryParse('https://$trimmed');
-      }
-    }
-    if (parsed == null) return null;
-    final scheme = parsed.scheme.toLowerCase();
-    if (scheme != 'http' && scheme != 'https') return null;
-    if (parsed.host.trim().isEmpty) return null;
-    return parsed.removeFragment();
-  }
+  static Uri? tryNormalizeHttpUri(String raw) =>
+      shared_url.tryNormalizeHttpUri(raw);
 
   /// Resolves [targetUrl] against [baseUrl], stripping `#fragment` tags on
   /// [baseUrl] and gracefully handling malformed URLs without throwing.
-  static String resolveUrl(String targetUrl, String baseUrl) {
-    final trimmed = targetUrl.trim();
-    if (trimmed.isEmpty) {
-      return tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl.trim();
-    }
-    if (trimmed.length >= 5 &&
-        trimmed.substring(0, 5).toLowerCase() == 'data:') {
-      return trimmed;
-    }
-
-    final parsedTarget = Uri.tryParse(trimmed);
-    if (parsedTarget != null && parsedTarget.hasScheme) {
-      final scheme = parsedTarget.scheme.toLowerCase();
-      if (scheme == 'http' || scheme == 'https') {
-        return trimmed;
-      }
-      return trimmed;
-    }
-
-    final normalizedBase = tryNormalizeHttpUri(baseUrl);
-    if (normalizedBase == null) {
-      return trimmed;
-    }
-
-    if (trimmed.startsWith('//')) {
-      return '${normalizedBase.scheme}:$trimmed';
-    }
-
-    try {
-      return normalizedBase.resolve(trimmed).toString();
-    } on FormatException {
-      return trimmed;
-    }
-  }
+  static String resolveUrl(String targetUrl, String baseUrl) =>
+      shared_url.resolveHttpUrl(targetUrl, baseUrl);
 
   static const Set<String> _localHostNames = <String>{
     'localhost',
@@ -472,6 +392,7 @@ class SourceHttpClient {
   /// Sends an HTTP request with per-host rate limiting, per-host cookies,
   /// cooperative cancellation, deterministic charset decoding, a hard response
   /// body cap, and manual redirect following so every hop is validated.
+  @override
   Future<HttpFetchResult> request(
     String url, {
     String method = 'GET',
@@ -752,6 +673,7 @@ class SourceHttpClient {
 
   /// Returns all stored cookies for the host of [urlOrDomain] formatted as a
   /// `Cookie` header string (`name1=val1; name2=val2`).
+  @override
   Future<String> getCookie(String urlOrDomain) async {
     final uri = tryNormalizeHttpUri(urlOrDomain);
     if (uri == null) return '';
@@ -761,6 +683,7 @@ class SourceHttpClient {
   }
 
   /// Returns the value of cookie [key] for the host of [urlOrDomain], or `''`.
+  @override
   Future<String> getKey(String urlOrDomain, String key) async {
     final uri = tryNormalizeHttpUri(urlOrDomain);
     if (uri == null || key.trim().isEmpty) return '';
@@ -774,6 +697,7 @@ class SourceHttpClient {
   }
 
   /// Parses and stores [cookieHeaderOrSetCookie] for the host of [urlOrDomain].
+  @override
   Future<void> setCookie(
     String urlOrDomain,
     String cookieHeaderOrSetCookie,
@@ -819,6 +743,7 @@ class SourceHttpClient {
   }
 
   /// Removes all stored cookies for the host of [urlOrDomain].
+  @override
   Future<void> removeCookie(String urlOrDomain) async {
     final uri = tryNormalizeHttpUri(urlOrDomain);
     if (uri == null) return;
@@ -826,17 +751,33 @@ class SourceHttpClient {
   }
 
   /// Clears all stored cookies across every host.
+  @override
   Future<void> clearAllCookies() => cookieJar.deleteAll();
+
+  @override
+  ({String text, String charsetName}) decodeBytes(
+    Uint8List bytes, {
+    String? explicitCharset,
+    String? contentTypeHeader,
+  }) => decodeResponseBytes(
+    bytes,
+    explicitCharset: explicitCharset,
+    contentTypeHeader: contentTypeHeader,
+  );
+
+  @override
+  List<int> encodeText(String text, {String? charset}) =>
+      encodeTextBytes(text, charset: charset);
 
   /// Encodes a query parameter or form value according to [charset].
   static String encodeQueryComponentForCharset(
     String value, {
     String? charset,
   }) {
-    final norm = _normalizeCharsetName(charset);
+    final norm = shared_url.normalizeCharsetName(charset);
     if (norm == 'gbk' || norm == 'gb2312' || norm == 'gb18030') {
       final bytes = gbk.encode(value);
-      return _percentEncodeBytes(bytes);
+      return shared_url.percentEncodeFormBytes(bytes);
     }
     return Uri.encodeQueryComponent(value);
   }
@@ -844,7 +785,7 @@ class SourceHttpClient {
   /// Encodes [text] into bytes using [charset] (`gbk`/`gb2312`/`gb18030`,
   /// `latin1`/`iso-8859-1`, or UTF-8 by default).
   static List<int> encodeTextBytes(String text, {String? charset}) {
-    final norm = _normalizeCharsetName(charset);
+    final norm = shared_url.normalizeCharsetName(charset);
     if (norm == 'gbk' || norm == 'gb2312' || norm == 'gb18030') {
       return gbk.encode(text);
     }
@@ -856,27 +797,6 @@ class SourceHttpClient {
       }
     }
     return utf8.encode(text);
-  }
-
-  static String _percentEncodeBytes(List<int> bytes) {
-    final out = StringBuffer();
-    for (final byte in bytes) {
-      if ((byte >= 0x41 && byte <= 0x5A) ||
-          (byte >= 0x61 && byte <= 0x7A) ||
-          (byte >= 0x30 && byte <= 0x39) ||
-          byte == 0x2D ||
-          byte == 0x5F ||
-          byte == 0x2E ||
-          byte == 0x7E) {
-        out.writeCharCode(byte);
-      } else if (byte == 0x20) {
-        out.write('+');
-      } else {
-        out.write('%');
-        out.write(byte.toRadixString(16).toUpperCase().padLeft(2, '0'));
-      }
-    }
-    return out.toString();
   }
 
   /// Decodes raw HTTP response bytes in deterministic order:
@@ -893,7 +813,7 @@ class SourceHttpClient {
     }
 
     final targetName =
-        _normalizeCharsetName(explicitCharset) ??
+        shared_url.normalizeCharsetName(explicitCharset) ??
         _extractCharsetFromContentType(contentTypeHeader) ??
         _sniffMetaCharset(bytes);
 
@@ -1139,22 +1059,10 @@ class SourceHttpClient {
     return text;
   }
 
-  static String? _normalizeCharsetName(String? raw) {
-    if (raw == null) return null;
-    final trimmed = raw
-        .trim()
-        .toLowerCase()
-        .replaceAll('"', '')
-        .replaceAll("'", '');
-    if (trimmed.isEmpty) return null;
-    if (trimmed == 'utf8') return 'utf-8';
-    return trimmed;
-  }
-
   static String? _extractCharsetFromContentType(String? header) {
     if (header == null || header.isEmpty) return null;
     final match = _contentTypeCharsetRegex.firstMatch(header);
-    return _normalizeCharsetName(match?.group(1));
+    return shared_url.normalizeCharsetName(match?.group(1));
   }
 
   static String? _sniffMetaCharset(Uint8List bytes) {
@@ -1162,10 +1070,10 @@ class SourceHttpClient {
     final asciiHead = latin1.decode(bytes.sublist(0, headLen));
     final metaCharset = _metaCharsetRegex.firstMatch(asciiHead);
     if (metaCharset != null) {
-      return _normalizeCharsetName(metaCharset.group(1));
+      return shared_url.normalizeCharsetName(metaCharset.group(1));
     }
     final xmlEncoding = _xmlEncodingRegex.firstMatch(asciiHead);
-    return _normalizeCharsetName(xmlEncoding?.group(1));
+    return shared_url.normalizeCharsetName(xmlEncoding?.group(1));
   }
 
   void close() {

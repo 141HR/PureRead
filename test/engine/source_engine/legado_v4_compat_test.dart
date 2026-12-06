@@ -9,6 +9,7 @@ import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/legado_compat/legado_compat.dart';
 import 'package:pureread/engine/source_engine/parsing/parsing.dart';
 import 'package:pureread/infrastructure/js/js_crypto_helpers.dart';
+import 'package:pureread/infrastructure/js/qjs_sandbox_runtime.dart';
 import 'package:pureread/infrastructure/network/source_http_client.dart';
 
 class _V4LoopbackServer {
@@ -326,7 +327,11 @@ void main() {
       addTearDown(server.close);
 
       final client = SourceHttpClient();
-      final evalr = LegadoRuleEvaluator(sourceId: 'v4-jsoup', httpClient: client);
+      final evalr = LegadoRuleEvaluator(
+        sourceId: 'v4-jsoup',
+        httpClient: client,
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       const html = '<div class="wrap"><div class="a">A<script>x</script></div><div class="b" data-x="1">B<b>Sub</b>C</div></div>';
       final res = await evalr.evaluateString(
         html,
@@ -410,7 +415,11 @@ void main() {
         'searchUrl': '/s',
         'ruleSearch': <String, Object?>{'bookList': 'li', 'name': 'a@text', 'bookUrl': 'a@href'},
       });
-      final evalr = LegadoRuleEvaluator(sourceId: 'v4-cryptojs', source: src);
+      final evalr = LegadoRuleEvaluator(
+        sourceId: 'v4-cryptojs',
+        source: src,
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       final out = await evalr.evaluateString(
         'seed',
         '''<js>
@@ -441,7 +450,10 @@ void main() {
 
   group('Component 3: LegadoRuleEvaluator Hardening', () {
     test('evaluateInitRule preserves DOM outerHtml, JSON, regex captures, and @put', () async {
-      const evalr = LegadoRuleEvaluator(sourceId: 'v4-init');
+      const evalr = LegadoRuleEvaluator(
+        sourceId: 'v4-init',
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       final session = LegadoEvalSession();
       const html = '<div class="a">ignored</div><div class="box"><span>Hello</span></div>';
       final domOut = await evalr.evaluateInitRule(
@@ -470,7 +482,11 @@ void main() {
         'header': jsonEncode(<String, String>{'x-kw': '{{key}}', 'x-pg': '{{page}}'}),
         'ruleSearch': <String, Object?>{'bookList': 'li', 'name': 'a@text', 'bookUrl': 'a@href'},
       });
-      final evalr = LegadoRuleEvaluator(sourceId: 'v4-hard', source: src);
+      final evalr = LegadoRuleEvaluator(
+        sourceId: 'v4-hard',
+        source: src,
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       final hdrs = await evalr.evaluateHeaders(
         baseUrl: 'https://example.com',
         keyword: '凡人',
@@ -518,7 +534,10 @@ void main() {
     });
 
     test('preserveRawHtml enables automatically for @html followed by tag-regex or JS and keeps brace @put intact', () async {
-      const evalr = LegadoRuleEvaluator(sourceId: 'v4-rawhtml');
+      const evalr = LegadoRuleEvaluator(
+        sourceId: 'v4-rawhtml',
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       final session = LegadoEvalSession();
       final out = await evalr.evaluateString(
         '<div class="cnt"><span class="k">V9</span>Line1<br/>Line2<script>nope()</script></div>',
@@ -590,7 +609,12 @@ void main() {
         'bookSourceType': 0,
         'variableComment': 'v-hint',
       });
-      final evalr = LegadoRuleEvaluator(sourceId: 'v4-bridges', source: src, httpClient: client);
+      final evalr = LegadoRuleEvaluator(
+        sourceId: 'v4-bridges',
+        source: src,
+        httpClient: client,
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       final session = LegadoEvalSession(
         chapterVars: <String, String>{'chKey': 'chVal'},
         bookVars: <String, String>{'bkKey': 'bkVal'},
@@ -720,6 +744,7 @@ void main() {
         providerId: 'v4-full',
         source: src,
         httpClient: client,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
 
       final searchRes = await provider.search('fanren');
@@ -771,6 +796,7 @@ void main() {
         providerId: 'v4-data',
         source: dataSrc,
         httpClient: client,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
       final dataSearch = await dataProvider.search('ignored');
       expect(dataSearch.items.single.title, 'DataBook');
@@ -907,6 +933,7 @@ with (imp) { "ok"; }''';
       final evaluator = LegadoRuleEvaluator(
         sourceId: 'rhino-ext',
         source: src,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
       final key24 = utf8.encode('123456789012345678901234');
       final iv8 = utf8.encode('12345678');
@@ -950,6 +977,7 @@ with (imp) {
     test('CryptoJS inline bundle bypasses shim & shim respects cfg.format (Hex)', () async {
       final evaluator = LegadoRuleEvaluator(
         sourceId: 'cryptojs-cfg',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'CryptoCfg',
           'bookSourceUrl': 'https://example.invalid',
@@ -1008,6 +1036,7 @@ CryptoJS.lib.BlockCipherMode.extend().marker;
       addTearDown(client.close);
       final evaluator = LegadoRuleEvaluator(
         sourceId: 'jsoup-list',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'JsoupList',
           'bookSourceUrl': base,
@@ -1057,6 +1086,7 @@ var domEls = java.getElements('tr.row td');
       addTearDown(client.close);
       final evaluator = LegadoRuleEvaluator(
         sourceId: 'eval-fixes',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'EvalFixes',
           'bookSourceUrl': base,
@@ -1179,6 +1209,7 @@ prefix;
         providerId: 'no-cookie',
         source: noCookieSrc,
         httpClient: noCookieClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
       await noCookieProvider.getToc('$base/setcookie');
       await noCookieProvider.getChapterContent(
@@ -1211,6 +1242,7 @@ prefix;
         providerId: 'shared-vars',
         source: sharedSrc,
         httpClient: sharedClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
       final toc = await sharedProvider.getToc('$base/setcookie');
       expect(toc.chapters.length, 2);
@@ -1237,6 +1269,7 @@ prefix;
         providerId: 'gbk-data',
         source: gbkDataSrc,
         httpClient: sharedClient,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
       final gbkSearch = await gbkProvider.search('ignored');
       expect(gbkSearch.items.single.title, '中文书');
@@ -1286,6 +1319,7 @@ prefix;
       );
       final evaluator = LegadoRuleEvaluator(
         sourceId: 'book-meta-eval',
+        jsRuntimeFactory: createQjsSandboxRuntime,
         source: LegadoBookSource.fromJson(<String, Object?>{
           'bookSourceName': 'BookMetaSource',
           'bookSourceUrl': 'https://example.invalid',
@@ -1498,6 +1532,7 @@ if (book.name === "云帆测试书A") {
         providerId: 'book-meta-e2e',
         source: src,
         httpClient: client,
+        jsRuntimeFactory: createQjsSandboxRuntime,
         rateLimitMsOverride: 0,
       );
 
@@ -1597,6 +1632,7 @@ result;
         providerId: 'init-book-meta',
         source: initDataSrc,
         httpClient: client,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
       final initDetail = await initProvider.getBookDetail(
         'data:text/html;charset=utf-8,<div>stub</div>',
@@ -1624,7 +1660,10 @@ result;
         bookCustomIntro: '自定义##保留',
         bookVariable: '{"tag":"v1"}',
       );
-      const evalr = LegadoRuleEvaluator(sourceId: 'book-edge');
+      const evalr = LegadoRuleEvaluator(
+        sourceId: 'book-edge',
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       expect(
         await evalr.evaluateString(
           '',
@@ -1706,6 +1745,7 @@ JSON.stringify({ initialTag, mergedVar });
       final hdrEvaluator = LegadoRuleEvaluator(
         sourceId: 'book-hdr-url',
         source: hdrUrlSrc,
+        jsRuntimeFactory: createQjsSandboxRuntime,
       );
       final urlSession = LegadoEvalSession(
         bookAuthor: 'Author Alpha',
@@ -1815,6 +1855,7 @@ if (book.name === "" || book.name === "书名一") {
         providerId: 'edge-provider',
         source: edgeSrc,
         httpClient: client,
+        jsRuntimeFactory: createQjsSandboxRuntime,
         rateLimitMsOverride: 0,
       );
 

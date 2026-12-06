@@ -6,74 +6,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
 import '../domain/domain.dart';
-import '../engine/source_engine/online_book_id.dart';
+import '../shared/ids/stable_id.dart';
 import 'core_providers.dart';
 import 'reader/chapter_preload_scheduler.dart';
-
-/// Factory gateway creating a [BookProvider] instance for an online [BookSource].
-///
-/// Stage 1 provides a safe unconfigured stub; Stage 2 overrides this provider
-/// with the production `BookProviderFactory` from `source_registry.dart`.
-abstract interface class BookProviderFactoryGateway {
-  FutureOr<BookProvider> createProvider(BookSource source);
-}
-
-/// Summary returned when importing `.json` / `.js` sources or pasted text.
-class SourceImportResult {
-  final List<BookSource> sources;
-  final int skippedNonTextCount;
-  final int invalidCount;
-  final List<String> messages;
-
-  const SourceImportResult({
-    this.sources = const <BookSource>[],
-    this.skippedNonTextCount = 0,
-    this.invalidCount = 0,
-    this.messages = const <String>[],
-  });
-}
-
-/// Gateway handling auto-detected import and serialization export for
-/// Legado JSON and JS plugin book sources.
-abstract interface class SourceImportExportGateway {
-  Future<SourceImportResult> parseImportText(
-    String rawText, {
-    String? fileName,
-  });
-
-  Future<SourceImportResult> parseImportFile(String filePath);
-
-  Future<String> exportSources(List<BookSource> sources);
-}
-
-/// Gateway abstracting raw online chapter cache storage on disk
-/// (`cache/chapters/{bookId}/{chapterIndex}.txt`).
-abstract interface class ChapterCacheGateway {
-  String buildCacheKey(String bookId, int chapterIndex);
-
-  Future<String?> readChapterText(String bookId, int chapterIndex);
-
-  Future<String> writeChapterText(
-    String bookId,
-    int chapterIndex,
-    String rawText,
-  );
-
-  Future<void> deleteBookCache(String bookId);
-
-  Future<int> getTotalCacheBytes();
-
-  Future<void> clearAllCache();
-}
-
-/// Gateway removing app-managed local book files (`imports/`) and cover
-/// images (`covers/`) that are no longer referenced after book deletion.
-abstract interface class BookFileStorageGateway {
-  Future<void> cleanupDeletedBookFiles({
-    required List<Book> deletedBooks,
-    required Set<String> referencedPaths,
-  });
-}
 
 final bookProviderFactoryProvider = Provider<BookProviderFactoryGateway>(
   (ref) => const _StubBookProviderFactoryGateway(),

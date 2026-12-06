@@ -3,10 +3,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import '../../../domain/domain.dart';
-import '../../../infrastructure/js/qjs_sandbox_runtime.dart';
-import '../../../infrastructure/network/source_http_client.dart';
+import '../../../shared/network/url_utils.dart';
+import '../disposable_book_provider.dart';
 import '../parsing/parsing.dart';
-import '../source_registry.dart' show DisposableBookProvider;
 import 'legado_explore_parser.dart';
 import 'legado_rule_evaluator.dart';
 import 'legado_source.dart';
@@ -29,7 +28,7 @@ class LegadoCompatProvider
   @override
   final String providerId;
   final LegadoBookSource source;
-  final SourceHttpClient httpClient;
+  final SourceHttpGateway httpClient;
   final LegadoRuleEvaluator evaluator;
   final int? rateLimitMsOverride;
   final int maxTocPages;
@@ -169,15 +168,15 @@ class LegadoCompatProvider
     required this.providerId,
     required this.source,
     required this.httpClient,
+    JsRuntimeFactory? jsRuntimeFactory,
     this.rateLimitMsOverride,
     Duration jsTimeout = const Duration(seconds: 5),
-    int memoryLimitBytes = QjsSandboxRuntime.defaultMemoryLimitBytes,
+    int memoryLimitBytes = kDefaultJsMemoryLimitBytes,
     this.maxTocPages = 20,
     this.maxContentPages = 25,
   }) : evaluator = LegadoRuleEvaluator(
-         sourceId: providerId,
-         source: source,
-         httpClient: httpClient,
+         sourceId: providerId, source: source, httpClient: httpClient,
+         jsRuntimeFactory: jsRuntimeFactory,
          jsTimeout: jsTimeout,
          memoryLimitBytes: memoryLimitBytes,
        );
@@ -1502,7 +1501,7 @@ class LegadoCompatProvider
           ? replaceRegexRaw
           : '##$replaceRegexRaw';
       final replaceBaseUrl =
-          SourceHttpClient.tryNormalizeHttpUri(firstFinalUrl) != null
+          tryNormalizeHttpUri(firstFinalUrl) != null
           ? firstFinalUrl
           : source.effectiveBaseUrl;
       text = await evaluator.evaluateString(
@@ -1729,14 +1728,14 @@ class LegadoCompatProvider
   }
 
   static String _canonicalUrlKey(String url) {
-    final normalized = SourceHttpClient.tryNormalizeHttpUri(url);
+    final normalized = tryNormalizeHttpUri(url);
     if (normalized == null) return url.trim();
     return normalized.toString();
   }
 
   static String? _resolveOptional(String rawUrl, String baseUrl) {
     if (rawUrl.trim().isEmpty) return null;
-    return SourceHttpClient.resolveUrl(rawUrl, baseUrl);
+    return resolveHttpUrl(rawUrl, baseUrl);
   }
 
   static String? _nullableTrimmed(String raw) {
@@ -1782,7 +1781,7 @@ class LegadoCompatProvider
     if (_relativeWebFileExtPattern.hasMatch(trimmed)) {
       return false;
     }
-    if (SourceHttpClient.tryNormalizeHttpUri(trimmed) != null) {
+    if (tryNormalizeHttpUri(trimmed) != null) {
       return false;
     }
     return true;
@@ -1897,7 +1896,7 @@ class LegadoCompatProvider
           final low = payload.codeUnitAt(i + 1);
           if (low >= 0xDC00 && low <= 0xDFFF) {
             builder.add(
-              SourceHttpClient.encodeTextBytes(
+              httpClient.encodeText(
                 payload.substring(i, i + 2),
                 charset: effectiveCharset,
               ),
@@ -1910,7 +1909,7 @@ class LegadoCompatProvider
           builder.addByte(cu);
         } else {
           builder.add(
-            SourceHttpClient.encodeTextBytes(
+            httpClient.encodeText(
               payload.substring(i, i + 1),
               charset: effectiveCharset,
             ),
@@ -1921,7 +1920,7 @@ class LegadoCompatProvider
       rawBytes = builder.toBytes();
     }
 
-    final decoded = SourceHttpClient.decodeResponseBytes(
+    final decoded = httpClient.decodeBytes(
       rawBytes,
       explicitCharset: explicitCharset ?? urlCharset,
       contentTypeHeader: mediaType,

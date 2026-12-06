@@ -207,7 +207,7 @@ LegadoRequestSpec _parseUrlSpecImpl(
   int? page,
 }) {
   final normalizedBase =
-      SourceHttpClient.tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl;
+      tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl;
 
   var interpolated = rawSpec.trim();
   if (page != null) {
@@ -308,7 +308,7 @@ LegadoRequestSpec _parseUrlSpecImpl(
     );
   }
 
-  final resolvedUrl = SourceHttpClient.resolveUrl(urlPart, normalizedBase);
+  final resolvedUrl = resolveHttpUrl(urlPart, normalizedBase);
 
   return LegadoRequestSpec(
     url: resolvedUrl,
@@ -325,9 +325,9 @@ String _resolveUrlSpecImpl(String rawSpec, String baseUrl) {
   if (trimmed.isEmpty) return '';
   final split = _splitUrlAndOptions(trimmed);
   if (split == null) {
-    return SourceHttpClient.resolveUrl(trimmed, baseUrl);
+    return resolveHttpUrl(trimmed, baseUrl);
   }
-  final resolvedUrl = SourceHttpClient.resolveUrl(split.urlPart, baseUrl);
+  final resolvedUrl = resolveHttpUrl(split.urlPart, baseUrl);
   return '$resolvedUrl,${split.optionsPart}';
 }
 
@@ -386,7 +386,7 @@ String _interpolateUrlString(
   if (keyword != null) {
     final encodedKey = isJsonContext
         ? keyword
-        : SourceHttpClient.encodeQueryComponentForCharset(
+        : encodeQueryComponentForCharset(
             keyword,
             charset: charset,
           );

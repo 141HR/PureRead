@@ -1,9 +1,6 @@
 import 'dart:async';
 import 'dart:developer' as developer;
-import 'dart:io';
 
-import 'package:drift/drift.dart' show Value;
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/misc.dart';
 import 'package:path/path.dart' as p;
 
@@ -23,19 +20,18 @@ import '../engine/source_engine/sanitizer/sanitizer.dart';
 import '../engine/source_engine/source_registry.dart';
 import '../infrastructure/database/database.dart';
 import '../infrastructure/database/drift_backup_repository.dart';
+import '../infrastructure/js/qjs_sandbox_runtime.dart';
 import '../infrastructure/network/source_http_client.dart';
-import '../infrastructure/platform/platform_bridge.dart';
+import '../infrastructure/platform/method_channel_platform_bridge.dart';
 import '../infrastructure/storage/chapter_cache_store.dart';
 import '../infrastructure/storage/storage.dart';
 import '../infrastructure/tts/tts.dart';
 import '../infrastructure/update/update.dart';
+import 'runtime_adapters.dart';
 
-/// Viewport width breakpoint separating mobile bottom-tab layout from desktop
-/// side-rail layout.
-const double kDesktopLayoutBreakpoint = 720.0;
-
-/// Application metadata exposed to the presentation layer.
-final appTitleProvider = Provider<String>((ref) => 'PureRead');
+export '../application/core_providers.dart' show appTitleProvider;
+export '../presentation/theme/layout_breakpoints.dart'
+    show kDesktopLayoutBreakpoint;
 
 /// Long-lived runtime services owning the SQLite database, storage resolver,
 /// background TXT isolate worker, local TXT & EPUB providers, font storage
@@ -76,7 +72,10 @@ class PureReadRuntime {
       chapterCacheStore: chapterCacheStore ?? ChapterCacheStore(pathResolver),
       bookProviderFactory:
           bookProviderFactory ??
-          BookProviderFactory(httpClient: resolvedHttpClient),
+          BookProviderFactory(
+            httpClient: resolvedHttpClient,
+            jsRuntimeFactory: createQjsSandboxRuntime,
+          ),
       sourceImportExportService:
           sourceImportExportService ?? const SourceImportExportService(),
       backupRepository:
@@ -186,7 +185,10 @@ Future<PureReadRuntime> bootstrapPureReadRuntime({
   final fontStorage = FontStorageService(resolver);
   final sourceHttpClient = SourceHttpClient(blockPrivateHosts: true);
   final chapterCacheStore = ChapterCacheStore(resolver);
-  final bookProviderFactory = BookProviderFactory(httpClient: sourceHttpClient);
+  final bookProviderFactory = BookProviderFactory(
+    httpClient: sourceHttpClient,
+    jsRuntimeFactory: createQjsSandboxRuntime,
+  );
   const sourceImportExportService = SourceImportExportService();
   final backupRepository = DriftBackupRepository(
     database,
@@ -229,163 +231,6 @@ Future<PureReadRuntime> bootstrapPureReadRuntime({
   );
 }
 
-class _FontStorageGatewayAdapter implements FontLoaderGateway {
-  const _FontStorageGatewayAdapter(this._storage);
-
-  final FontStorageService _storage;
-
-  @override
-  Future<({String fontFamily, String relativeFontPath})> importAndRegisterFont(
-    String sourcePath,
-  ) {
-    return _storage.importAndRegisterFont(sourcePath);
-  }
-
-  @override
-  Future<void> ensureFontLoaded(
-    String fontFamily,
-    String? relativeFontPath,
-  ) {
-    return _storage.ensureFontLoaded(fontFamily, relativeFontPath);
-  }
-}
-
-class _BookProviderFactoryGatewayAdapter implements BookProviderFactoryGateway {
-  const _BookProviderFactoryGatewayAdapter(this._factory);
-
-  final BookProviderFactory _factory;
-
-  @override
-  BookProvider createProvider(BookSource source) =>
-      _factory.createProvider(source);
-}
-
-class _SourceImportExportGatewayAdapter implements SourceImportExportGateway {
-  const _SourceImportExportGatewayAdapter(this._service);
-
-  final SourceImportExportService _service;
-
-  @override
-  Future<SourceImportResult> parseImportText(
-    String rawText, {
-    String? fileName,
-  }) async {
-    final batch = await _service.importFromText(rawText, fileName: fileName);
-    return _mapBatch(batch);
-  }
-
-  @override
-  Future<SourceImportResult> parseImportFile(String filePath) async {
-    final batch = await _service.importFromFile(filePath);
-    return _mapBatch(batch);
-  }
-
-  @override
-  Future<String> exportSources(List<BookSource> sources) async =>
-      _service.exportSources(sources);
-
-  static SourceImportResult _mapBatch(SourceImportBatch batch) {
-    return SourceImportResult(
-      sources: batch.sources,
-      skippedNonTextCount: batch.skippedNonTextCount,
-      invalidCount: batch.invalidCount,
-      messages: batch.messages,
-    );
-  }
-}
-
-class _ChapterCacheGatewayAdapter implements ChapterCacheGateway {
-  const _ChapterCacheGatewayAdapter(this._store, this._pathResolver);
-
-  final ChapterCacheStore _store;
-  final AppPathResolver _pathResolver;
-
-  @override
-  String buildCacheKey(String bookId, int chapterIndex) =>
-      _pathResolver.chapterCacheKey(bookId, chapterIndex);
-
-  @override
-  Future<String?> readChapterText(String bookId, int chapterIndex) =>
-      _store.readChapter(bookId, chapterIndex);
-
-  @override
-  Future<String> writeChapterText(
-    String bookId,
-    int chapterIndex,
-    String rawText,
-  ) => _store.writeChapter(bookId, chapterIndex, rawText);
-
-  @override
-  Future<void> deleteBookCache(String bookId) => _store.deleteBookCache(bookId);
-
-  @override
-  Future<int> getTotalCacheBytes() => _store.getTotalCacheBytes();
-
-  @override
-  Future<void> clearAllCache() async {
-    await _store.clearAllCache();
-  }
-}
-
-class _BookFileStorageGatewayAdapter implements BookFileStorageGateway {
-  const _BookFileStorageGatewayAdapter(this._pathResolver);
-
-  final AppPathResolver _pathResolver;
-
-  @override
-  Future<void> cleanupDeletedBookFiles({
-    required List<Book> deletedBooks,
-    required Set<String> referencedPaths,
-  }) async {
-    final importsRoot = p.canonicalize(_pathResolver.importsDir.path);
-    final coversRoot = p.canonicalize(_pathResolver.coversDir.path);
-    final referenced = referencedPaths.map(p.canonicalize).toSet();
-
-    final candidates = <String>{};
-    for (final book in deletedBooks) {
-      final localPath = book.localFilePath?.trim();
-      if (localPath != null && localPath.isNotEmpty) {
-        candidates.add(localPath);
-      }
-      final coverPath = book.coverPath?.trim();
-      if (coverPath != null && coverPath.isNotEmpty) {
-        candidates.add(coverPath);
-      }
-    }
-
-    for (final rawPath in candidates) {
-      final canonical = p.canonicalize(rawPath);
-      if (referenced.contains(canonical)) continue;
-      final inImports = p.isWithin(importsRoot, canonical);
-      final inCovers = p.isWithin(coversRoot, canonical);
-      // Never touch files outside app-managed storage (e.g. the user's
-      // original document picked on desktop).
-      if (!inImports && !inCovers) continue;
-      try {
-        final file = File(canonical);
-        if (await file.exists()) {
-          await file.delete();
-        }
-        if (inImports) {
-          final parent = file.parent;
-          if (p.equals(p.dirname(parent.path), importsRoot) &&
-              await parent.exists() &&
-              await parent.list().isEmpty) {
-            await parent.delete();
-          }
-        }
-      } catch (error, stackTrace) {
-        developer.log(
-          'Failed to clean up deleted book file: $rawPath',
-          name: 'bookshelf',
-          error: error,
-          stackTrace: stackTrace,
-        );
-      }
-    }
-  }
-}
-
 /// Builds production Riverpod [Override]s connecting the presentation and
 /// application layers to Drift repositories, [IncrementalTextPaginator],
 /// [ContentSanitizerImpl], [LocalTxtProvider], [LocalEpubProvider],
@@ -405,7 +250,7 @@ List<Override> buildPureReadOverrides({
   DriftBackupRepository? backupRepository,
   AppUpdateRepository? appUpdateRepository,
   AppUpdatePlatformBridge? appUpdateBridge,
-  WindowsUpdateInstaller? windowsUpdateInstaller,
+  WindowsUpdateInstallerPort? windowsUpdateInstaller,
   AppBeforeExitCallback? onBeforeAppExit,
   String appVersion = kFallbackAppVersion,
 }) {
@@ -417,7 +262,6 @@ List<Override> buildPureReadOverrides({
   final epubProvider =
       localEpubProvider ?? LocalEpubProvider(worker: ownedEpubWorker);
   final fontStorage = fontStorageService ?? FontStorageService(pathResolver);
-  final fontGateway = _FontStorageGatewayAdapter(fontStorage);
   final cacheStore = chapterCacheStore ?? ChapterCacheStore(pathResolver);
   final importExportService =
       sourceImportExportService ?? const SourceImportExportService();
@@ -566,35 +410,32 @@ List<Override> buildPureReadOverrides({
             extractImages: false,
           );
         },
-        epubWorker: epubProvider.worker,
         contentSanitizer: ref.watch(contentSanitizerProvider),
       );
     }),
-    fontLoaderGatewayProvider.overrideWithValue(fontGateway),
+    fontLoaderGatewayProvider.overrideWithValue(fontStorage),
     bookProviderFactoryProvider.overrideWith((ref) {
       // Only build (and own) an HTTP client when the factory actually needs
       // one, so no spare client is created and left unclosed.
-      final BookProviderFactory factory;
       if (bookProviderFactory != null) {
-        factory = bookProviderFactory;
-      } else {
-        final client =
-            sourceHttpClient ?? SourceHttpClient(blockPrivateHosts: true);
-        if (sourceHttpClient == null) {
-          ref.onDispose(client.close);
-        }
-        factory = BookProviderFactory(httpClient: client);
+        return bookProviderFactory;
       }
-      return _BookProviderFactoryGatewayAdapter(factory);
+      final client =
+          sourceHttpClient ?? SourceHttpClient(blockPrivateHosts: true);
+      if (sourceHttpClient == null) {
+        ref.onDispose(client.close);
+      }
+      return BookProviderFactory(
+        httpClient: client,
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
     }),
     sourceImportExportGatewayProvider.overrideWithValue(
-      _SourceImportExportGatewayAdapter(importExportService),
+      SourceImportExportGatewayAdapter(importExportService),
     ),
-    chapterCacheGatewayProvider.overrideWithValue(
-      _ChapterCacheGatewayAdapter(cacheStore, pathResolver),
-    ),
+    chapterCacheGatewayProvider.overrideWithValue(cacheStore),
     bookFileStorageGatewayProvider.overrideWithValue(
-      _BookFileStorageGatewayAdapter(pathResolver),
+      AppBookFileStorageGateway(pathResolver),
     ),
     backupRepositoryProvider.overrideWithValue(backupRepo),
     cacheManagementGatewayProvider.overrideWithValue(
@@ -602,14 +443,7 @@ List<Override> buildPureReadOverrides({
         chaptersCacheDir: pathResolver.chaptersCacheDir,
         tmpCacheDir: pathResolver.tmpCacheDir,
         onChapterCacheCleared: () async {
-          await database
-              .update(database.chapters)
-              .write(
-                const ChaptersCompanion(
-                  isCached: Value(false),
-                  cacheKey: Value(null),
-                ),
-              );
+          await DriftBookRepository(database).clearAllChapterCacheFlags();
         },
       ),
     ),
@@ -629,12 +463,29 @@ List<Override> buildPureReadOverrides({
     windowsUpdateInstallerProvider.overrideWithValue(
       windowsUpdateInstaller ?? const WindowsUpdateInstaller(),
     ),
-    if (appUpdateRepository != null)
-      appUpdateRepositoryProvider.overrideWithValue(appUpdateRepository),
+    appUpdateRepositoryProvider.overrideWith((ref) {
+      if (appUpdateRepository != null) return appUpdateRepository;
+      final client = MultiSourceUpdateClient();
+      ref.onDispose(client.close);
+      return client;
+    }),
     if (onBeforeAppExit != null)
       appBeforeExitCallbackProvider.overrideWithValue(onBeforeAppExit),
-    if (platformBridge != null)
-      platformBridgeProvider.overrideWithValue(platformBridge),
-    if (ttsEngine != null) ttsEngineProvider.overrideWithValue(ttsEngine),
+    platformBridgeProvider.overrideWith((ref) {
+      if (platformBridge != null) return platformBridge;
+      final bridge = MethodChannelPlatformBridge();
+      ref.onDispose(() {
+        unawaited(bridge.dispose());
+      });
+      return bridge;
+    }),
+    ttsEngineProvider.overrideWith((ref) {
+      if (ttsEngine != null) return ttsEngine;
+      final engine = MethodChannelTtsEngine();
+      ref.onDispose(() {
+        unawaited(engine.dispose());
+      });
+      return engine;
+    }),
   ];
 }

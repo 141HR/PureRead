@@ -13,7 +13,6 @@ import 'package:pureread/application/reader/reader_theme_x.dart';
 import 'package:pureread/application/update/update.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/infrastructure/database/drift_backup_repository.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 import 'package:pureread/infrastructure/storage/storage.dart';
 import 'package:pureread/presentation/bookshelf/bookshelf_page.dart';
 import 'package:pureread/presentation/explore/explore_page.dart';

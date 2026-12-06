@@ -239,6 +239,18 @@ class DriftBookRepository implements BookRepository, BookRepositoryExtension {
   }
 
   @override
+  Future<void> clearAllChapterCacheFlags() {
+    return guardDbCall('clearAllChapterCacheFlags', () async {
+      await _db.update(_db.chapters).write(
+        const ChaptersCompanion(
+          isCached: Value(false),
+          cacheKey: Value(null),
+        ),
+      );
+    });
+  }
+
+  @override
   Future<ReadingProgress?> getProgress(String bookId) {
     return guardDbCall('getProgress', () async {
       final row = await (_db.select(

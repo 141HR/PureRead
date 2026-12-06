@@ -463,7 +463,10 @@ void main() {
     });
 
     test('supports java.aes* and java.createSymmetricCrypto for AES/DES with String & Array<int> keys/IVs', () async {
-      const evaluator = LegadoRuleEvaluator(sourceId: 'legado-crypto-js');
+      const evaluator = LegadoRuleEvaluator(
+        sourceId: 'legado-crypto-js',
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
       final out = await evaluator.evaluateString(
         '',
         '''
@@ -562,7 +565,10 @@ Line</A>
     });
 
     test('propagates capture groups across ##regex##, @js:, {{...}}, and CSS/XPath/JSONPath unchanged', () async {
-      const evaluator = LegadoRuleEvaluator(sourceId: 'regex-eval');
+      const evaluator = LegadoRuleEvaluator(
+        sourceId: 'regex-eval',
+        jsRuntimeFactory: createQjsSandboxRuntime,
+      );
 
       const tocHtml = '''
       <a href="/c/10" class="isvip name">第十二章 破境【VIP】</a>
@@ -677,6 +683,7 @@ java.createSymmetricCrypto("AES/CBC/PKCS5Padding", "f041c49714d39908", "01234567
           providerId: 'm3-e2e',
           source: source,
           httpClient: httpClient,
+          jsRuntimeFactory: createQjsSandboxRuntime,
           rateLimitMsOverride: 0,
         );
 

@@ -7,7 +7,6 @@ import 'package:pureread/application/core_providers.dart';
 import 'package:pureread/application/reader/reader_session_controller.dart';
 import 'package:pureread/application/reader/reader_theme_x.dart';
 import 'package:pureread/domain/domain.dart';
-import 'package:pureread/infrastructure/platform/platform_bridge.dart';
 
 class _FakeReaderBookRepo implements BookRepository {
   Book? book;
