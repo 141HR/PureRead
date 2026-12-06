@@ -20,30 +20,11 @@ namespace {
 constexpr char kTtsMethodChannelName[] = "com.pureread.app/tts";
 constexpr char kTtsEventChannelName[] = "com.pureread.app/tts/events";
 constexpr char kEngineId[] = "windows_sapi";
-// "Windows 系统语音 (SAPI/OneCore)" in UTF-8 without non-ASCII source bytes.
+// "Windows system speech (SAPI/OneCore)" in UTF-8 escapes (ASCII source).
 constexpr char kEngineLabel[] =
     "Windows \xE7\xB3\xBB\xE7\xBB\x9F\xE8\xAF\xAD\xE9\x9F\xB3 (SAPI/OneCore)";
 constexpr wchar_t kOneCoreVoicesCategory[] =
     L"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices";
-
-std::wstring Utf16FromUtf8(const std::string& utf8) {
-  if (utf8.empty()) {
-    return std::wstring();
-  }
-  const int input_length = static_cast<int>(utf8.size());
-  const int target_length = ::MultiByteToWideChar(
-      CP_UTF8, 0, utf8.data(), input_length, nullptr, 0);
-  if (target_length <= 0) {
-    return std::wstring();
-  }
-  std::wstring result(static_cast<size_t>(target_length), L'\0');
-  const int converted = ::MultiByteToWideChar(
-      CP_UTF8, 0, utf8.data(), input_length, result.data(), target_length);
-  if (converted <= 0) {
-    return std::wstring();
-  }
-  return result;
-}
 
 std::wstring ToLowerAscii(const std::wstring& input) {
   std::wstring out = input;

@@ -1,4 +1,5 @@
 import '../../domain/domain.dart';
+import '../../infrastructure/database/default_seeds.dart';
 
 /// Convenience `copyWith` extension on [ReaderTheme] without altering the
 /// frozen pure-Dart `lib/domain/` entity.
@@ -64,48 +65,10 @@ extension ReaderThemeCopyX on ReaderTheme {
 
 /// Default built-in reader themes used as initial/fallback presets when no
 /// persistent database themes are seeded yet.
+///
+/// Delegates to [DefaultDatabaseSeeds.builtInThemes] so built-in theme IDs,
+/// names, dark flags, and color palettes stay synchronized with database seeds.
 List<ReaderTheme> buildDefaultReaderThemes({DateTime? timestamp}) {
-  final now = timestamp ?? DateTime.utc(2026, 1, 1);
-  return <ReaderTheme>[
-    ReaderTheme(
-      id: 'eye_care_ivory',
-      name: '米白护眼',
-      isBuiltin: true,
-      isDark: false,
-      bgColor: 0xFFF7F4EC,
-      textColor: 0xFF2C2A26,
-      secondaryTextColor: 0xFF78736A,
-      updatedAt: now,
-    ),
-    ReaderTheme(
-      id: 'parchment_warm',
-      name: '羊皮纸感',
-      isBuiltin: true,
-      isDark: false,
-      bgColor: 0xFFF2E6CE,
-      textColor: 0xFF3A2F23,
-      secondaryTextColor: 0xFF7D6E5C,
-      updatedAt: now,
-    ),
-    ReaderTheme(
-      id: 'slate_night',
-      name: '静谧暗灰',
-      isBuiltin: true,
-      isDark: true,
-      bgColor: 0xFF1E2022,
-      textColor: 0xFFCFCFCF,
-      secondaryTextColor: 0xFF8C9299,
-      updatedAt: now,
-    ),
-    ReaderTheme(
-      id: 'oled_pure_black',
-      name: 'OLED 纯黑',
-      isBuiltin: true,
-      isDark: true,
-      bgColor: 0xFF000000,
-      textColor: 0xFFB8B8B8,
-      secondaryTextColor: 0xFF6E6E6E,
-      updatedAt: now,
-    ),
-  ];
+  final now = (timestamp ?? DateTime.utc(2026, 1, 1)).toUtc();
+  return DefaultDatabaseSeeds.builtInThemes(now);
 }

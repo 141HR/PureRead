@@ -17,26 +17,6 @@ namespace {
 
 constexpr char kPlatformChannelName[] = "com.pureread.app/platform";
 
-std::wstring Utf16FromUtf8(const std::string& utf8) {
-  if (utf8.empty()) {
-    return std::wstring();
-  }
-  const int input_length = static_cast<int>(utf8.size());
-  const int target_length = ::MultiByteToWideChar(
-      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), input_length, nullptr, 0);
-  if (target_length <= 0) {
-    return std::wstring();
-  }
-  std::wstring result(static_cast<size_t>(target_length), L'\0');
-  const int converted = ::MultiByteToWideChar(
-      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), input_length, result.data(),
-      target_length);
-  if (converted <= 0) {
-    return std::wstring();
-  }
-  return result;
-}
-
 std::wstring BuildOpenFileFilter(const std::vector<std::wstring>& extensions) {
   std::wstring filter;
   if (!extensions.empty()) {

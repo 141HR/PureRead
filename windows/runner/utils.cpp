@@ -6,6 +6,7 @@
 #include <windows.h>
 
 #include <iostream>
+#include <limits>
 
 void CreateAndAttachConsole() {
   if (::AllocConsole()) {
@@ -66,4 +67,25 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string) {
     return std::string();
   }
   return utf8_string;
+}
+
+std::wstring Utf16FromUtf8(const std::string& utf8) {
+  if (utf8.empty() ||
+      utf8.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+    return std::wstring();
+  }
+  const int input_length = static_cast<int>(utf8.size());
+  const int target_length = ::MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), input_length, nullptr, 0);
+  if (target_length <= 0) {
+    return std::wstring();
+  }
+  std::wstring utf16_string(static_cast<size_t>(target_length), L'\0');
+  const int converted_length = ::MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), input_length,
+      utf16_string.data(), target_length);
+  if (converted_length <= 0) {
+    return std::wstring();
+  }
+  return utf16_string;
 }

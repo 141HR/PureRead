@@ -59,6 +59,33 @@ jobs:
       - name: Build Windows release
         run: flutter build windows --release
 
+      - name: Verify Windows release bundle
+        shell: pwsh
+        run: |
+          $winReleaseDir = "build\windows\x64\runner\Release"
+          $requiredFiles = @(
+            'pureread.exe',
+            'flutter_windows.dll',
+            'qjs_dart.dll',
+            'sqlite3.dll',
+            'dartjni.dll',
+            'data\app.so',
+            'data\icudtl.dat'
+          )
+          foreach ($rel in $requiredFiles) {
+            $path = Join-Path $winReleaseDir $rel
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing required Windows release artifact: $path"
+            }
+          }
+          $assetsDir = Join-Path $winReleaseDir 'data\flutter_assets'
+          if (-not (Test-Path -LiteralPath $assetsDir -PathType Container)) {
+            throw "Missing Windows flutter_assets directory: $assetsDir"
+          }
+          if ((Get-ChildItem -LiteralPath $assetsDir -Recurse -File | Measure-Object).Count -eq 0) {
+            throw "Windows flutter_assets directory is empty: $assetsDir"
+          }
+
       - name: Package Windows bundle as zip
         shell: pwsh
         run: |
@@ -99,15 +126,43 @@ jobs:
       - name: Build Android split APKs
         run: flutter build apk --release --split-per-abi
 
-      - name: Verify Android split APKs
+      - name: Verify Android split APKs & R8 mapping
         run: |
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            apk="build/app/outputs/flutter-apk/app-${abi}-release.apk"
-            if [ ! -f "$apk" ]; then
-              echo "Missing expected split APK: $apk" >&2
-              exit 1
-            fi
-          done
+          python3 - <<'PY'
+          import os
+          import re
+          import zipfile
+
+          mapping_path = "build/app/outputs/mapping/release/mapping.txt"
+          if not os.path.isfile(mapping_path) or os.path.getsize(mapping_path) <= 0:
+              raise SystemExit(f"Missing or empty R8 mapping file: {mapping_path}")
+
+          required_so = ("libflutter.so", "libapp.so", "libsqlite3.so", "libqjs_dart.so")
+          for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
+              apk = f"build/app/outputs/flutter-apk/app-{abi}-release.apk"
+              if not os.path.isfile(apk):
+                  raise SystemExit(f"Missing expected split APK: {apk}")
+              with zipfile.ZipFile(apk, "r") as zf:
+                  names = set(zf.namelist())
+              if "AndroidManifest.xml" not in names:
+                  raise SystemExit(f"{apk} missing AndroidManifest.xml")
+              if not any(re.match(r"^classes\d*\.dex$", n) for n in names):
+                  raise SystemExit(f"{apk} missing classes*.dex")
+              found_abis = {
+                  m.group(1)
+                  for n in names
+                  for m in [re.match(r"^lib/([^/]+)/[^/]+\.so$", n)]
+                  if m
+              }
+              if found_abis != {abi}:
+                  raise SystemExit(f"{apk} expected ABI {{{abi}}}, found {sorted(found_abis)}")
+              for so in required_so:
+                  entry = f"lib/{abi}/{so}"
+                  if entry not in names:
+                      raise SystemExit(f"{apk} missing required native library {entry}")
+              print(f"Verified {apk}: ABIs={sorted(found_abis)}, required .so present")
+          print(f"Verified {mapping_path}: {os.path.getsize(mapping_path)} bytes")
+          PY
 
       - name: Upload Android split APK artifacts
         uses: actions/upload-artifact@v7
