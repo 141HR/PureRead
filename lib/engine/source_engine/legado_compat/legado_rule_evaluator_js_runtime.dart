@@ -20,32 +20,6 @@ class _LegadoJsEvalContext {
   });
 }
 
-class _AsyncRewriteLruCache {
-  final int capacity;
-  final LinkedHashMap<(String, String), ({String jsLib, String body, bool isAsync})>
-  _map =
-      LinkedHashMap<(String, String), ({String jsLib, String body, bool isAsync})>();
-
-  _AsyncRewriteLruCache(this.capacity);
-
-  ({String jsLib, String body, bool isAsync}) getOrPut(
-    (String, String) key,
-    ({String jsLib, String body, bool isAsync}) Function() compute,
-  ) {
-    if (_map.containsKey(key)) {
-      final existing = _map.remove(key)!;
-      _map[key] = existing;
-      return existing;
-    }
-    final computed = compute();
-    if (_map.length >= capacity && _map.isNotEmpty) {
-      _map.remove(_map.keys.first);
-    }
-    _map[key] = computed;
-    return computed;
-  }
-}
-
 class _ScopedJsRuntimeState {
   final LegadoRuleEvaluator evaluator;
   final String _deviceId;
@@ -168,10 +142,10 @@ class _ScopedJsRuntimeState {
         final targetArg = args.length > 1 ? args[1] : null;
         if (targetArg is List) {
           for (final item in targetArg) {
-            final itemStr = _coerceJsTargetToString(item);
+            final itemStr = LegadoJsHostHelpers.coerceJsTargetToString(item);
             final val = LegadoSelectorEngine.selectOne(
               itemStr,
-              _normalizeRuleForInput(itemStr, rule),
+              LegadoRulePreprocessing.normalizeRuleForInput(itemStr, rule),
               preserveRawHtml: true,
             );
             if (val.isNotEmpty) return val;
@@ -179,11 +153,11 @@ class _ScopedJsRuntimeState {
           return '';
         }
         final target = targetArg != null
-            ? _coerceJsTargetToString(targetArg)
+            ? LegadoJsHostHelpers.coerceJsTargetToString(targetArg)
             : ctx.currentContent;
         return LegadoSelectorEngine.selectOne(
           target,
-          _normalizeRuleForInput(target, rule),
+          LegadoRulePreprocessing.normalizeRuleForInput(target, rule),
           preserveRawHtml: true,
         );
       },
@@ -194,11 +168,11 @@ class _ScopedJsRuntimeState {
         if (targetArg is List) {
           final out = <String>[];
           for (final item in targetArg) {
-            final itemStr = _coerceJsTargetToString(item);
+            final itemStr = LegadoJsHostHelpers.coerceJsTargetToString(item);
             out.addAll(
               LegadoSelectorEngine.selectValues(
                 itemStr,
-                _normalizeRuleForInput(itemStr, rule),
+                LegadoRulePreprocessing.normalizeRuleForInput(itemStr, rule),
                 preserveRawHtml: true,
               ),
             );
@@ -206,11 +180,11 @@ class _ScopedJsRuntimeState {
           return out;
         }
         final target = targetArg != null
-            ? _coerceJsTargetToString(targetArg)
+            ? LegadoJsHostHelpers.coerceJsTargetToString(targetArg)
             : ctx.currentContent;
         return LegadoSelectorEngine.selectValues(
           target,
-          _normalizeRuleForInput(target, rule),
+          LegadoRulePreprocessing.normalizeRuleForInput(target, rule),
           preserveRawHtml: true,
         );
       },
@@ -221,22 +195,22 @@ class _ScopedJsRuntimeState {
         if (targetArg is List) {
           final out = <String>[];
           for (final item in targetArg) {
-            final itemStr = _coerceJsTargetToString(item);
+            final itemStr = LegadoJsHostHelpers.coerceJsTargetToString(item);
             out.addAll(
               LegadoSelectorEngine.selectElements(
                 itemStr,
-                _normalizeRuleForInput(itemStr, rule),
+                LegadoRulePreprocessing.normalizeRuleForInput(itemStr, rule),
               ),
             );
           }
           return out;
         }
         final target = targetArg != null
-            ? _coerceJsTargetToString(targetArg)
+            ? LegadoJsHostHelpers.coerceJsTargetToString(targetArg)
             : ctx.currentContent;
         return LegadoSelectorEngine.selectElements(
           target,
-          _normalizeRuleForInput(target, rule),
+          LegadoRulePreprocessing.normalizeRuleForInput(target, rule),
         );
       },
       'javaGetElement': (args) {
@@ -244,11 +218,11 @@ class _ScopedJsRuntimeState {
         final rule = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
         final targetArg = args.length > 1 ? args[1] : null;
         final target = targetArg != null
-            ? _coerceJsTargetToString(targetArg)
+            ? LegadoJsHostHelpers.coerceJsTargetToString(targetArg)
             : ctx.currentContent;
         final list = LegadoSelectorEngine.selectElements(
           target,
-          _normalizeRuleForInput(target, rule),
+          LegadoRulePreprocessing.normalizeRuleForInput(target, rule),
         );
         return list.isEmpty ? const <String>[] : <String>[list.first];
       },
@@ -270,7 +244,7 @@ class _ScopedJsRuntimeState {
           alg,
         );
       },
-      'javaRandomUUID': (_) => _generateUuidV4(),
+      'javaRandomUUID': (_) => LegadoJsHostHelpers.generateUuidV4(),
       'javaToURL': (args) {
         final ctx = _activeCtx!;
         final rawUrl = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
@@ -311,7 +285,7 @@ class _ScopedJsRuntimeState {
       },
       'javaHexDecodeToString': (args) {
         final hex = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
-        return _hexDecodeToUtf8(hex);
+        return LegadoJsHostHelpers.hexDecodeToUtf8(hex);
       },
       'javaEncodeURI': (args) {
         final str = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
@@ -330,10 +304,12 @@ class _ScopedJsRuntimeState {
         }
       },
       'javaTimeFormat': (args) {
-        final ms = _coerceTimestampMs(args.isNotEmpty ? args[0] : null);
-        return _formatTimestamp(ms, utc: false);
+        final ms = LegadoJsHostHelpers.coerceTimestampMs(
+          args.isNotEmpty ? args[0] : null,
+        );
+        return LegadoJsHostHelpers.formatTimestamp(ms, utc: false);
       },
-      'javaTimeFormatUTC': _formatTimeUTCFromArgs,
+      'javaTimeFormatUTC': LegadoJsHostHelpers.formatTimeUTCFromArgs,
       'javaToNumChapter': (args) {
         final s = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
         return LegadoRuleEvaluator.toNumChapter(s);
@@ -523,7 +499,7 @@ class _ScopedJsRuntimeState {
         final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
         final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
         final saveSeconds = args.length > 2
-            ? _tryParseInt(args[2])
+            ? LegadoJsHostHelpers.tryParseInt(args[2])
             : null;
         final expiresAtMs = (saveSeconds != null && saveSeconds > 0)
             ? DateTime.now().millisecondsSinceEpoch + saveSeconds * 1000
@@ -553,7 +529,7 @@ class _ScopedJsRuntimeState {
         final k = args.isNotEmpty ? (args[0]?.toString() ?? '') : '';
         final v = args.length > 1 ? (args[1]?.toString() ?? '') : '';
         final saveSeconds = args.length > 2
-            ? _tryParseInt(args[2])
+            ? LegadoJsHostHelpers.tryParseInt(args[2])
             : null;
         session.cachedFiles[k] = v;
         if (saveSeconds != null && saveSeconds > 0) {
@@ -579,10 +555,11 @@ class _ScopedJsRuntimeState {
     final asyncHost = <String, JsHostAsyncCallback>{
       '__safeSleep': (args) async {
         final ctx = _activeCtx!;
-        final rawMs = _tryParseInt(args.isNotEmpty ? args[0] : 0) ?? 0;
+        final rawMs =
+            LegadoJsHostHelpers.tryParseInt(args.isNotEmpty ? args[0] : 0) ?? 0;
         final clampedMs = rawMs.clamp(0, 2000);
         if (clampedMs > 0) {
-          await _cancellableSleep(
+          await LegadoJsHostHelpers.cancellableSleep(
             Duration(milliseconds: clampedMs),
             cancelToken: ctx.cancelToken,
           );
@@ -611,7 +588,7 @@ class _ScopedJsRuntimeState {
         final rawUrl = spec['url']?.toString() ?? '';
         final method = (spec['method']?.toString() ?? 'GET').toUpperCase();
         final body = spec['body']?.toString();
-        final timeoutMs = _tryParseInt(spec['timeoutMs']);
+        final timeoutMs = LegadoJsHostHelpers.tryParseInt(spec['timeoutMs']);
         final ignoreHttpErrors = spec['ignoreHttpErrors'] == true;
         final followRedirects = spec['followRedirects'] != false;
         final rawHeaders = spec['headers'];
@@ -637,7 +614,10 @@ class _ScopedJsRuntimeState {
           useCookieJar: bookSource?.enabledCookieJar ?? true,
           cancelToken: ctx.cancelToken,
         );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
+        return LegadoJsHostHelpers.buildJsHttpResponseMap(
+          resp,
+          requestedUrl: resolved,
+        );
       },
       'legadoHttpHead': (args) async {
         final ctx = _activeCtx!;
@@ -671,7 +651,10 @@ class _ScopedJsRuntimeState {
           ignoreHttpErrors: true,
           cancelToken: ctx.cancelToken,
         );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
+        return LegadoJsHostHelpers.buildJsHttpResponseMap(
+          resp,
+          requestedUrl: resolved,
+        );
       },
       'legadoHttpGetStrResponse': (args) async {
         final ctx = _activeCtx!;
@@ -707,7 +690,10 @@ class _ScopedJsRuntimeState {
           useCookieJar: bookSource?.enabledCookieJar ?? true,
           cancelToken: ctx.cancelToken,
         );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
+        return LegadoJsHostHelpers.buildJsHttpResponseMap(
+          resp,
+          requestedUrl: resolved,
+        );
       },
       'legadoAjax': (args) async {
         final ctx = _activeCtx!;
@@ -805,7 +791,7 @@ class _ScopedJsRuntimeState {
               useCookieJar: bookSource?.enabledCookieJar ?? true,
               cancelToken: ctx.cancelToken,
             );
-            results[idx] = _buildJsHttpResponseMap(
+            results[idx] = LegadoJsHostHelpers.buildJsHttpResponseMap(
               resp,
               requestedUrl: req.url,
             );
@@ -848,7 +834,10 @@ class _ScopedJsRuntimeState {
           useCookieJar: bookSource?.enabledCookieJar ?? true,
           cancelToken: ctx.cancelToken,
         );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
+        return LegadoJsHostHelpers.buildJsHttpResponseMap(
+          resp,
+          requestedUrl: resolved,
+        );
       },
       'legadoHttpPost': (args) async {
         final ctx = _activeCtx!;
@@ -881,7 +870,10 @@ class _ScopedJsRuntimeState {
           useCookieJar: bookSource?.enabledCookieJar ?? true,
           cancelToken: ctx.cancelToken,
         );
-        return _buildJsHttpResponseMap(resp, requestedUrl: resolved);
+        return LegadoJsHostHelpers.buildJsHttpResponseMap(
+          resp,
+          requestedUrl: resolved,
+        );
       },
     };
 
