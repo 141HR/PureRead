@@ -265,51 +265,32 @@ void main() {
 
 const int _defaultMaxLines = 650;
 
-/// Shrink-only line-count ceiling for existing legacy files > 650 lines (plus
-/// a tight +20 tolerance ONLY on files that Wave 1 composition-root / port
-/// extraction may touch before Waves 3-4 decompose them).
+/// Shrink-only line-count ceiling for existing legacy files > 650 lines.
 const Map<String, int> _legacyMaxLines = <String, int>{
-  'lib/engine/source_engine/parsing/legado_selector_engine.dart': 2949,
-  'lib/engine/source_engine/local_epub/epub_container_parser.dart': 2263,
-  // +20 Wave 1 port-wiring headroom ONLY on legacy files touched by Wave 1
-  // port extraction before Waves 3-4 decompose them.
-  'lib/application/reader/reader_session_controller.dart': 2019,
-  'lib/engine/source_engine/legado_compat/legado_js_async_rewriter.dart': 1980,
-  'lib/engine/source_engine/legado_compat/legado_rule_evaluator_pipeline.dart':
-      1961,
-  'lib/engine/source_engine/legado_compat/legado_compat_provider.dart': 1965,
-  'lib/infrastructure/js/js_crypto_helpers.dart': 1730,
   'lib/engine/source_engine/parsing/legado_jsoup_bridge.dart': 1574,
-  'lib/presentation/reader/reader_page_painter.dart': 1304,
   'lib/engine/source_engine/parsing/jsoup_css_selector.dart': 1298,
   'lib/presentation/reader/simulation_page_curl.dart': 1273,
-  'lib/presentation/reader/reader_page.dart': 1252,
-  'lib/infrastructure/network/source_http_client.dart': 1237,
-  'lib/infrastructure/js/qjs_sandbox_runtime.dart': 1214,
-  'lib/engine/source_engine/legado_compat/legado_rule_evaluator_js_runtime.dart':
-      1179,
+  'lib/infrastructure/js/qjs_sandbox_runtime.dart': 1194,
   'lib/engine/source_engine/legado_compat/legado_source.dart': 1160,
-  'lib/engine/reader_engine/paginator_impl.dart': 1163,
-  'lib/application/reader/tts_controller.dart': 1132,
-  'lib/application/bookshelf/bookshelf_controller.dart': 970,
+  'lib/engine/source_engine/legado_compat/legado_rule_evaluator_js_runtime.dart':
+      1158,
+  'lib/infrastructure/network/source_http_client.dart': 1125,
+  'lib/engine/reader_engine/paginator_impl.dart': 1107,
+  'lib/application/reader/tts_controller.dart': 1103,
+  'lib/application/bookshelf/bookshelf_controller.dart': 968,
   'lib/engine/source_engine/local_txt/txt_chapter_scanner.dart': 947,
   'lib/engine/source_engine/legado_compat/legado_rule_evaluator_url.dart': 930,
-  'lib/engine/source_engine/local_epub/epub_isolate_worker.dart': 899,
   'lib/infrastructure/database/backup_archive_codec.dart': 885,
-  'lib/presentation/reader/reader_page_turn_view.dart': 880,
-  'lib/engine/source_engine/js_plugin/js_plugin_provider.dart': 893,
-  'lib/application/update/app_update_controller.dart': 879,
-  'lib/application/reader/chapter_preload_scheduler.dart': 808,
-  'lib/application/source_lab/sources_controller.dart': 780,
-  'lib/infrastructure/update/windows_update_installer.dart': 797,
-  'lib/application/reader/in_book_search_service.dart': 794,
-  'lib/engine/source_engine/local_epub/local_epub_provider.dart': 735,
-  'lib/application/explore/explore_controller.dart': 697,
-  'lib/application/core_providers.dart': 699,
+  'lib/presentation/reader/reader_page_turn_view.dart': 874,
+  'lib/engine/source_engine/js_plugin/js_plugin_provider.dart': 871,
+  'lib/application/update/app_update_controller.dart': 855,
+  'lib/application/reader/chapter_preload_scheduler.dart': 807,
+  'lib/application/source_lab/sources_controller.dart': 779,
+  'lib/infrastructure/update/windows_update_installer.dart': 764,
+  'lib/application/reader/in_book_search_service.dart': 728,
+  'lib/application/explore/explore_controller.dart': 696,
   'lib/infrastructure/update/multi_source_update_client.dart': 672,
   'lib/engine/source_engine/local_epub/epub_xhtml_extractor.dart': 666,
-  'lib/engine/source_engine/source_registry.dart': 665,
-  'lib/app/providers.dart': 660,
 };
 
 const Set<String> _knownLayers = <String>{
@@ -357,6 +338,8 @@ const Set<String> _infrastructureForbiddenFlutterLibraries = <String>{
   'package:flutter/widgets.dart',
   'package:flutter/cupertino.dart',
 };
+
+const Set<String> _appForbiddenPackages = <String>{'drift'};
 
 const Set<String> _forbiddenInfraAndDiPackages = <String>{
   'drift',
@@ -452,6 +435,9 @@ String? _checkExternalPackageRule({
       }
       return null;
     case 'app':
+      if (_appForbiddenPackages.contains(externalPkg)) {
+        return 'app -> package:$externalPkg';
+      }
       return null;
     default:
       return null;
