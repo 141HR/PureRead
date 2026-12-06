@@ -38,13 +38,21 @@ abstract interface class FontLoaderGateway {
   );
 }
 
-final bookRepositoryProvider = Provider<BookRepository>(
-  (ref) => _InMemoryBookRepository(),
-);
+final bookRepositoryProvider = Provider<BookRepository>((ref) {
+  final repo = _InMemoryBookRepository();
+  ref.onDispose(() {
+    unawaited(repo.dispose());
+  });
+  return repo;
+});
 
-final themeRepositoryProvider = Provider<ThemeRepository>(
-  (ref) => _InMemoryThemeRepository(),
-);
+final themeRepositoryProvider = Provider<ThemeRepository>((ref) {
+  final repo = _InMemoryThemeRepository();
+  ref.onDispose(() {
+    unawaited(repo.dispose());
+  });
+  return repo;
+});
 
 final sourceRepositoryProvider = Provider<SourceRepository>(
   (ref) => _InMemorySourceRepository(),
@@ -132,7 +140,8 @@ class _DefaultFontLoaderGateway implements FontLoaderGateway {
   }
 }
 
-class _InMemoryBookRepository implements BookRepository {
+class _InMemoryBookRepository
+    implements BookRepository, BookRepositoryExtension {
   final Map<String, Book> _books = <String, Book>{};
   final Map<String, BookGroup> _groups = <String, BookGroup>{};
   final Map<String, List<ChapterMeta>> _chapters = <String, List<ChapterMeta>>{};
@@ -195,6 +204,38 @@ class _InMemoryBookRepository implements BookRepository {
   }
 
   @override
+  Future<void> deleteBooks(List<String> bookIds) async {
+    final ids = bookIds.toSet();
+    if (ids.isEmpty) return;
+    for (final bookId in ids) {
+      _books.remove(bookId);
+      _chapters.remove(bookId);
+      _progress.remove(bookId);
+      _bookmarks.remove(bookId);
+    }
+    _emitBooks();
+  }
+
+  @override
+  Future<void> moveBooksToGroup(List<String> bookIds, String? groupId) async {
+    final ids = bookIds.toSet();
+    if (ids.isEmpty) return;
+    final now = DateTime.now().toUtc();
+    var changed = false;
+    for (final bookId in ids) {
+      final existing = _books[bookId];
+      if (existing == null) continue;
+      _books[bookId] = groupId == null
+          ? existing.copyWith(clearGroupId: true, updatedAt: now)
+          : existing.copyWith(groupId: groupId, updatedAt: now);
+      changed = true;
+    }
+    if (changed) {
+      _emitBooks();
+    }
+  }
+
+  @override
   Future<List<BookGroup>> listGroups() async =>
       _groups.values.toList(growable: false);
 
@@ -253,6 +294,10 @@ class _InMemoryBookRepository implements BookRepository {
   Future<ReadingProgress?> getProgress(String bookId) async => _progress[bookId];
 
   @override
+  Future<Map<String, ReadingProgress>> listAllProgress() async =>
+      Map<String, ReadingProgress>.from(_progress);
+
+  @override
   Future<void> saveProgress(ReadingProgress progress) async {
     _progress[progress.bookId] = progress;
   }
@@ -278,6 +323,8 @@ class _InMemoryBookRepository implements BookRepository {
       list.removeWhere((b) => b.id == bookmarkId);
     }
   }
+
+  Future<void> dispose() => _booksController.close();
 }
 
 class _InMemoryThemeRepository implements ThemeRepository {
@@ -334,6 +381,8 @@ class _InMemoryThemeRepository implements ThemeRepository {
   Future<void> saveSetting(AppSetting setting) async {
     _settings[setting.key] = setting;
   }
+
+  Future<void> dispose() => _controller.close();
 }
 
 class _InMemorySourceRepository implements SourceRepository {

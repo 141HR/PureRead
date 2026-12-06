@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 import '../../engine/reader_engine/inline_image_marker.dart';
+import '../../engine/source_engine/local_epub/local_epub.dart';
 import '../../infrastructure/storage/chapter_cache_store.dart';
 import '../core_providers.dart';
 import '../m2_providers.dart';
@@ -126,6 +127,7 @@ class InBookSearchService {
     this.chapterCacheStore,
     this.localTxtChapterReader,
     this.localEpubChapterReader,
+    this.epubWorker,
     this.contentSanitizer,
   });
 
@@ -133,6 +135,7 @@ class InBookSearchService {
   final ChapterCacheStore? chapterCacheStore;
   final LocalTxtChapterReader? localTxtChapterReader;
   final LocalEpubChapterReader? localEpubChapterReader;
+  final EpubIsolateWorker? epubWorker;
   final ContentSanitizer? contentSanitizer;
 
   static bool isOnlineBook(Book book) =>
@@ -367,17 +370,51 @@ class InBookSearchService {
         rawText = await reader(book, chapter);
       case ProviderType.localEpub:
         final reader = localEpubChapterReader;
-        if (reader == null) {
+        if (reader != null) {
+          try {
+            rawText = await reader(book, chapter, chapters: chapters);
+          } on SourceParseFailure {
+            if (tolerateChapterParseFailure) return null;
+            rethrow;
+          }
+        } else if (epubWorker != null) {
+          final filePath = book.localFilePath?.trim();
+          final epubHref = chapter.epubHref?.trim();
+          if (filePath == null || filePath.isEmpty) {
+            throw FileAccessFailure(
+              message: '本地书籍《${book.title}》缺少本地文件路径',
+              filePath: book.localFilePath,
+            );
+          }
+          if (epubHref == null || epubHref.isEmpty) {
+            if (tolerateChapterParseFailure) return null;
+            throw SourceParseFailure(
+              message: 'EPUB chapter "${chapter.title}" is missing epubHref',
+              step: 'content',
+            );
+          }
+          final stopFragments =
+              LocalEpubProvider.resolveStopFragmentsFromChapters(
+            chapters: chapters,
+            chapter: chapter,
+            epubHref: epubHref,
+          );
+          try {
+            rawText = await epubWorker!.readChapterText(
+              filePath: filePath,
+              epubHref: epubHref,
+              stopFragments: stopFragments,
+              extractImages: false,
+            );
+          } on SourceParseFailure {
+            if (tolerateChapterParseFailure) return null;
+            rethrow;
+          }
+        } else {
           throw FileAccessFailure(
             message: '本地 EPUB 读取器未配置，无法搜索《${book.title}》',
             filePath: book.localFilePath,
           );
-        }
-        try {
-          rawText = await reader(book, chapter, chapters: chapters);
-        } on SourceParseFailure {
-          if (tolerateChapterParseFailure) return null;
-          rethrow;
         }
       case ProviderType.jsPlugin:
       case ProviderType.legado:

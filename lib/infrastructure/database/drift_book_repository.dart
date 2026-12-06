@@ -9,8 +9,9 @@ import '../../domain/repositories/book_repository.dart';
 import 'app_database.dart';
 import 'drift_mappers.dart';
 
-/// Drift-backed implementation of [BookRepository].
-class DriftBookRepository implements BookRepository {
+/// Drift-backed implementation of [BookRepository] and
+/// [BookRepositoryExtension].
+class DriftBookRepository implements BookRepository, BookRepositoryExtension {
   final AppDatabase _db;
 
   const DriftBookRepository(this._db);
@@ -84,6 +85,52 @@ class DriftBookRepository implements BookRepository {
   Future<void> deleteBook(String bookId) {
     return guardDbCall('deleteBook', () async {
       await (_db.delete(_db.books)..where((b) => b.id.equals(bookId))).go();
+    });
+  }
+
+  @override
+  Future<void> deleteBooks(List<String> bookIds) {
+    final uniqueIds = bookIds.toSet().toList(growable: false);
+    if (uniqueIds.isEmpty) {
+      return Future<void>.value();
+    }
+    return guardDbCall('deleteBooks', () async {
+      await _db.transaction(() async {
+        const chunkSize = 500;
+        for (var i = 0; i < uniqueIds.length; i += chunkSize) {
+          final end = i + chunkSize < uniqueIds.length
+              ? i + chunkSize
+              : uniqueIds.length;
+          final chunk = uniqueIds.sublist(i, end);
+          await (_db.delete(_db.books)..where((b) => b.id.isIn(chunk))).go();
+        }
+      });
+    });
+  }
+
+  @override
+  Future<void> moveBooksToGroup(List<String> bookIds, String? groupId) {
+    final uniqueIds = bookIds.toSet().toList(growable: false);
+    if (uniqueIds.isEmpty) {
+      return Future<void>.value();
+    }
+    return guardDbCall('moveBooksToGroup', () async {
+      final nowMs = toEpochMs(DateTime.now());
+      await _db.transaction(() async {
+        const chunkSize = 500;
+        for (var i = 0; i < uniqueIds.length; i += chunkSize) {
+          final end = i + chunkSize < uniqueIds.length
+              ? i + chunkSize
+              : uniqueIds.length;
+          final chunk = uniqueIds.sublist(i, end);
+          await (_db.update(_db.books)..where((b) => b.id.isIn(chunk))).write(
+            BooksCompanion(
+              groupId: Value(groupId),
+              updatedAt: Value(nowMs),
+            ),
+          );
+        }
+      });
     });
   }
 
@@ -198,6 +245,16 @@ class DriftBookRepository implements BookRepository {
         _db.readingProgressRecords,
       )..where((p) => p.bookId.equals(bookId))).getSingleOrNull();
       return row == null ? null : readingProgressFromRow(row);
+    });
+  }
+
+  @override
+  Future<Map<String, ReadingProgress>> listAllProgress() {
+    return guardDbCall('listAllProgress', () async {
+      final rows = await _db.select(_db.readingProgressRecords).get();
+      return <String, ReadingProgress>{
+        for (final row in rows) row.bookId: readingProgressFromRow(row),
+      };
     });
   }
 
