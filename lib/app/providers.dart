@@ -55,6 +55,7 @@ class PureReadRuntime {
     BookProviderFactory? bookProviderFactory,
     SourceImportExportService? sourceImportExportService,
     DriftBackupRepository? backupRepository,
+    String appVersion = kFallbackAppVersion,
   }) {
     final resolvedHttpClient =
         sourceHttpClient ?? SourceHttpClient(blockPrivateHosts: true);
@@ -79,7 +80,12 @@ class PureReadRuntime {
       sourceImportExportService:
           sourceImportExportService ?? const SourceImportExportService(),
       backupRepository:
-          backupRepository ?? DriftBackupRepository(database, pathResolver),
+          backupRepository ??
+          DriftBackupRepository(
+            database,
+            pathResolver,
+            appVersion: appVersion,
+          ),
     );
   }
 
@@ -132,13 +138,42 @@ class PureReadRuntime {
   }
 }
 
+/// Resolves runtime `appVersion` via [AppUpdatePlatformBridge.getRuntimeInfo],
+/// falling back cleanly to [kFallbackAppVersion] if native metadata is empty
+/// or unavailable.
+Future<String> resolveRuntimeAppVersion(AppUpdatePlatformBridge bridge) async {
+  try {
+    final runtimeInfo = await bridge.getRuntimeInfo();
+    final raw = runtimeInfo.rawVersion.trim();
+    if (raw.isNotEmpty) {
+      return raw;
+    }
+    final canonical = runtimeInfo.version.canonical.trim();
+    if (canonical.isNotEmpty) {
+      return canonical;
+    }
+  } catch (error, stackTrace) {
+    developer.log(
+      'Failed to resolve runtime appVersion via AppUpdatePlatformBridge; falling back to $kFallbackAppVersion',
+      name: 'bootstrap',
+      error: error,
+      stackTrace: stackTrace,
+    );
+  }
+  return kFallbackAppVersion;
+}
+
 /// Resolves application directories, opens the SQLite database with backup
 /// protection, and initializes production M1/M2/M3 runtime services.
 Future<PureReadRuntime> bootstrapPureReadRuntime({
   AppPathResolver? pathResolver,
   bool useBackgroundDatabaseIsolate = true,
+  AppUpdatePlatformBridge? appUpdateBridge,
 }) async {
   final resolver = pathResolver ?? await AppPathResolver.resolve();
+  final resolvedAppVersion = await resolveRuntimeAppVersion(
+    appUpdateBridge ?? MethodChannelAppUpdateBridge(),
+  );
   final database = AppDatabase.forFile(
     resolver.databaseFile,
     backupsDirPath: resolver.dbBackupsDir.path,
@@ -153,7 +188,11 @@ Future<PureReadRuntime> bootstrapPureReadRuntime({
   final chapterCacheStore = ChapterCacheStore(resolver);
   final bookProviderFactory = BookProviderFactory(httpClient: sourceHttpClient);
   const sourceImportExportService = SourceImportExportService();
-  final backupRepository = DriftBackupRepository(database, resolver);
+  final backupRepository = DriftBackupRepository(
+    database,
+    resolver,
+    appVersion: resolvedAppVersion,
+  );
 
   try {
     // Trigger initial database opening, PRAGMA setup, and seed population
@@ -368,6 +407,7 @@ List<Override> buildPureReadOverrides({
   AppUpdatePlatformBridge? appUpdateBridge,
   WindowsUpdateInstaller? windowsUpdateInstaller,
   AppBeforeExitCallback? onBeforeAppExit,
+  String appVersion = kFallbackAppVersion,
 }) {
   final ownsTxtProvider = localTxtProvider == null;
   final txtProvider = localTxtProvider ?? LocalTxtProvider();
@@ -382,7 +422,12 @@ List<Override> buildPureReadOverrides({
   final importExportService =
       sourceImportExportService ?? const SourceImportExportService();
   final backupRepo =
-      backupRepository ?? DriftBackupRepository(database, pathResolver);
+      backupRepository ??
+      DriftBackupRepository(
+        database,
+        pathResolver,
+        appVersion: appVersion,
+      );
 
   return <Override>[
     bookRepositoryProvider.overrideWithValue(DriftBookRepository(database)),
