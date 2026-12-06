@@ -1,100 +1,124 @@
-# PureRead（净读）系统架构与核心接口契约（Phase 2）
+# PureRead（净读）系统架构与核心接口契约
 
-> **文档状态**：Draft（待评审）  
-> **关联文档**：[项目章程](./00-charter.md) | [PRD v1.0](./01-prd.md) | [数据库 Schema](./03-database-schema.md) | [ADR-0003](./adr/0003-storage-and-state.md)
+> **文档状态**：Active（v0.7+ 七层无环六边形架构，已接入 CI 强制守卫）  
+> **关联文档**：[项目章程](./00-charter.md) | [PRD v1.0](./01-prd.md) | [数据库 Schema](./03-database-schema.md) | [ADR-0003](./adr/0003-storage-and-state.md) | [ADR-0004](./adr/0004-hexagonal-clean-architecture-and-fitness-guards.md) | [开发规范](../AGENTS.md)
 
 ---
 
-## 1. 宏观分层架构与依赖规则
+## 1. 宏观分层架构与依赖规则（七层单向无环 DAG）
 
-PureRead 采用 **严格单向依赖的分层架构**，确保“极致排版引擎”“多驱动书源引擎”“持久化存储”与“双端自适应 UI”彻底解耦：
+PureRead 采用 **严格七层单向无环六边形架构（Hexagonal Clean Architecture）**，确保“零依赖纯算法内核”“领域契约与端口”“排版与多驱动书源引擎”“持久化与原生适配”“状态编排”“双端自适应 UI”彻底解耦，并由 `test/architecture/` 在 CI 中自动强制执行：
 
 ```text
-┌─────────────────────────────────────────────────────────────────────┐
-│ Presentation Layer (lib/presentation/)                              │
-│  - 自适应壳层: DesktopShell (侧边栏+分屏) / MobileShell (底部Tab)    │
-│  - 阅读画布: ReaderCanvas (CustomPainter / 翻页手势 / 键鼠快捷键)    │
-├─────────────────────────────────────────────────────────────────────┤
-│ Application Layer (lib/application/)                                │
-│  - Riverpod Controllers & UseCases                                  │
-│  - 阅读会话控制器 / 书架管理 / 预加载调度器 / 调试台 / 备份恢复服务  │
-├─────────────────────────────────────────────────────────────────────┤
-│ Domain Layer (lib/domain/)  【纯 Dart，零 Flutter/DB/HTTP 依赖】     │
-│  - 核心实体与值对象: Book, ChapterMeta, ReadingAnchor, PageSlice     │
-│  - 抽象契约: BookProvider, ReaderPaginator, ContentSanitizer, Repos  │
-│  - 密封错误体系: AppFailure                                          │
-├──────────────────────────────┬──────────────────────────────────────┤
-│ Engine Layer (lib/engine/)   │ Infrastructure Layer (lib/infra...)  │
-│  - reader_engine/            │  - Drift SQLite DB & DAOs            │
-│    分页器 / 中文禁则 /       │  - 文件存储 (Cache/Fonts/Backups)    │
-│    锚点映射 / 三章页缓存环   │  - Dio 限流客户端 & CookieJar         │
-│  - source_engine/            │  - QuickJS 沙箱适配器                │
-│    local_txt / local_epub /  │  - Platform Bridges                  │
-│    js_plugin / legado_compat │    (音量键 / 屏幕常亮 / 窗口控制)     │
-│    sanitizer (正文净化管道)  │                                      │
-└──────────────────────────────┴──────────────────────────────────────┘
+                       ┌───────────────────────────────────────┐
+                       │    App Composition Root (lib/app/)    │
+                       │  main.dart / router.dart / app/di/    │
+                       └───────────────────┬───────────────────┘
+                                           ▼
+                       ┌───────────────────────────────────────┐
+                       │   Presentation (lib/presentation/)    │
+                       │  UI 页面 / 导航常量 / 断点 / 自绘视图  │
+                       └───────────────────┬───────────────────┘
+                                           ▼
+                       ┌───────────────────────────────────────┐
+                       │    Application (lib/application/)     │
+                       │  Riverpod 状态 / 协作者 / 端口槽位 di/ │
+                       └───────────────────┬───────────────────┘
+                                           ▼
+┌──────────────────────────────────────────┴──────────────────────────────────────────┐
+│                 Domain Layer (lib/domain/) 【纯 Dart，零框架 / IO / UI 依赖】          │
+│     entities / value_objects / failures / defaults / repositories / services / ports│
+└──────────────────┬───────────────────────────────────────────────┬──────────────────┘
+                   ▲                                               ▲
+┌──────────────────┴──────────────────┐         ┌──────────────────┴──────────────────┐
+│     Engine Layer (lib/engine/)      │         │Infrastructure Layer (infrastructure/)│
+│  reader_engine (纯排版计算)         │         │ Drift SQLite + sqlite3 Native Assets │
+│  source_engine (Legado/EPUB/TXT/净化)│         │ Dio(SSRF阻断) / QuickJS / 原生通道  │
+└──────────────────┬──────────────────┘         └──────────────────┬──────────────────┘
+                   │                                               │
+                   └───────────────────────┬───────────────────────┘
+                                           ▼
+                       ┌───────────────────────────────────────┐
+                       │    Shared Kernel (lib/shared/)        │
+                       │  零 Flutter / 零三方包 纯 Dart 算法   │
+                       │  PureCrypto / 简繁 / 内嵌图 / 稳定 ID │
+                       └───────────────────────────────────────┘
 ```
 
-### 硬性依赖边界规则
-1. `domain/` **禁止**引入 `package:flutter/*`、`drift`、`dio` 等任何框架或基础设施库（仅允许纯 Dart 核心库与不可变模型）。
-2. `presentation/` **禁止**直接访问数据库 DAO、文件系统 `File`、HTTP 客户端或编写爬虫/分页算法，所有动作通过 `application/` 层状态控制器发起。
-3. `engine/source_engine/` 各驱动彼此隔离，统一实现 `BookProvider` 契约并向上层返回标准的 `AppFailure` 或领域对象。
+### 硬性依赖边界规则（CI 自动校验）
+1. `lib/shared/`：**只允许** `dart:*`（不含 `dart:ui`）与同层模块，**零**任何外部包或其它内部层导入。
+2. `lib/domain/`：只允许引用 `lib/shared/` 与纯 Dart 库（禁止 `package:*`、`dart:io`、`dart:ui`），所有外部 I/O、网络、JS 沙箱、平台通道、TTS 与安装包安装能力统一收口于 `lib/domain/ports/`。
+3. `lib/engine/`：只允许依赖 `shared/` 与 `domain/`，禁止导入 `infrastructure/`、`application/`、`presentation/`、`app/`；其中 `engine/source_engine/` **零** `package:flutter/*` 与 `dart:ui`，`engine/reader_engine/` 仅允许排版所需的 `foundation.dart` 与 `painting.dart`。
+4. `lib/infrastructure/`：只允许依赖 `shared/` 与 `domain/`，禁止导入 `engine/`、`application/`、`presentation/`、`app/` 或 Flutter UI 组件库。
+5. `lib/application/`：只允许依赖 `shared/` 与 `domain/`，禁止直连 `infrastructure/`、`engine/`、`presentation/`、`app/`，以及 `drift`、`dio`、`cookie_jar`、`qjs` 与 `flutter/{material,widgets,cupertino,services}.dart`。
+6. `lib/presentation/`：只允许依赖 `shared/`、`domain/` 与 `application/`，**零** `app/`、`engine/`、`infrastructure/` 及底层三方库依赖。
+7. `lib/app/` + `lib/main.dart`：作为唯一组合根装配全层实现，且禁止直接引入 `package:drift/*`（所有持久化动作经由仓储端口完成）。
+8. **全库零环路（Tarjan SCC = 0）**：所有 `lib/**/*.dart` 导入图不允许存在任何双向或强连通环路。
 
 ---
 
-## 2. 推荐仓库目录结构
+## 2. 仓库目录结构
 
 ```text
 lib/
-├── main.dart
-├── app/
-│   ├── app.dart                      # MaterialApp.router + 主题响应
-│   ├── router.dart                   # GoRouter 声明式路由与双端 ShellRoute
-│   └── providers.dart                # 顶层 DI 容器装配
-├── domain/
-│   ├── entities/                     # Book, ChapterMeta, BookSource, ReplaceRule, ReaderTheme...
-│   ├── value_objects/                # ReadingAnchor, PaginationConfig, PageSlice, ProviderCapabilities
-│   ├── failures/                     # AppFailure 密封类体系
-│   ├── repositories/                 # BookRepository, SourceRepository, ThemeRepository, BackupRepository
-│   └── services/                     # BookProvider, ReaderPaginator, ContentSanitizer, JsRuntime
-├── application/
-│   ├── bookshelf/                    # 书架列表、导入本地书、批量更新检查
-│   ├── reader/                       # ReaderSessionController、三章缓存协调、预加载队列调度
-│   ├── search/                       # 多源聚合搜索与一键换源比对
-│   ├── source_lab/                   # 书源管理与可视化调试工作台状态
-│   └── backup/                       # .pureread.zip 导入导出用例
-├── engine/
-│   ├── reader_engine/
-│   │   ├── chinese_typesetting.dart  # 中文避头尾禁则、中英混排间距计算
-│   │   ├── paginator_impl.dart       # 增量分页与双栏逻辑页切片
-│   │   ├── anchor_mapper.dart        # charOffset <-> PageSlice 双向映射
-│   │   └── page_cache_ring.dart      # 上一章/当前章/下一章三章滑动页缓存环
-│   └── source_engine/
-│       ├── local_txt/                # 编码识别、流式分章扫描、RandomAccessFile 分片读
-│       ├── local_epub/               # (v0.3) EPUB 容器、OPF/NCX/XHTML 抽取
-│       ├── js_plugin/                # 轻量化 JS 插件书源驱动
-│       ├── legado_compat/            # 渐进式 Legado JSON 书源解析与规则引擎
-│       └── sanitizer/                # ContentSanitizer 正则净化管道（含防超时守卫）
-├── infrastructure/
-│   ├── database/                     # Drift 数据库定义、DAOs、Migration 与升级前自动备份
-│   ├── storage/                      # AppPathResolver（标准/便携模式）、字体与缓存文件管理
-│   ├── network/                      # Dio 实例、域名令牌桶限流器、CookieJar
-│   ├── js/                           # QuickJS Runtime 具体适配实现
-│   └── platform/                     # Windows 窗口/快捷键/老板键；Android 音量键/沉浸/常亮
-└── presentation/
-    ├── shells/                       # DesktopShell / MobileShell 自适应布局壳
-    ├── bookshelf/                    # 书架页
-    ├── reader/                       # 阅读页、CustomPainter 画布、覆盖/平移/滚动/双栏组件、设置面板
-    ├── search/                       # 搜索与详情页
-    ├── sources/                      # 书源列表、净化规则与调试工作台 UI
-    └── settings/                     # 备份恢复与系统设置页
+├── main.dart                         # 应用启动入口、生命周期观察者与启动错误兜底
+├── shared/                           # 零 Flutter / 零三方依赖纯 Dart 算法内核
+│   ├── crypto/                       # PureCrypto (MD5/SHA/HMAC/AES/DES/Base64/Hex) 与 Sha256Digest
+│   ├── text/                         # 中文简繁转换
+│   ├── reader/                       # 内嵌图片标记与平台字体回退清单
+│   ├── ids/                          # 稳定确定性 ID 生成
+│   └── network/                      # 纯 Dart URL 处理工具
+├── domain/                           # 纯领域模型与端口契约（经 domain.dart 导出）
+│   ├── defaults/                     # 内置默认分组与 4 套内置主题预设
+│   ├── entities/                     # Book, ChapterMeta, BookSource, ReplaceRule, ReaderTheme, AppUpdate...
+│   ├── value_objects/                # ReadingAnchor, PaginationConfig, PageSlice, AppVersion...
+│   ├── failures/                     # AppFailure 密封错误体系
+│   ├── repositories/                 # BookRepository(+Extension), SourceRepository, ThemeRepository, BackupRepository
+│   ├── services/                     # BookProvider, ReaderPaginator, ContentSanitizer, JsRuntime, AppUpdateRepository...
+│   └── ports/                        # PlatformBridge, TtsEngine, SourceHttpGateway, JsRuntimeFactory, Cache/Storage/LocalBook/Installer 端口
+├── engine/                           # 纯计算引擎（仅依赖 domain + shared）
+│   ├── reader_engine/                # 增量分页器、中文禁则、锚点映射、三章页缓存环
+│   └── source_engine/                # local_txt / local_epub(模块化子解析) / js_plugin / legado_compat(selector/js_rewriter/pipeline/provider) / sanitizer
+├── infrastructure/                   # 外部驱动与宿主适配器
+│   ├── database/                     # Drift SQLite、流式备份还原、Migration 与升级前自动快照备份
+│   ├── storage/                      # AppPathResolver（标准/便携模式）、章节磁盘缓存、字体与删书文件清理
+│   ├── network/                      # SourceHttpClient（Dio + SSRF 私有网段拦截 + 按域名隔离 CookieJar 与限流）
+│   ├── js/                           # QjsSandboxRuntime（QuickJS-NG 沙箱实现）
+│   ├── tts/                          # MethodChannelTtsEngine 原生 TTS 适配器
+│   ├── update/                       # MultiSourceUpdateClient、WindowsUpdateInstaller、MethodChannelAppUpdateBridge
+│   └── platform/                     # channel_contracts.dart（三端通道常量单真相）与 MethodChannelPlatformBridge
+├── application/                      # Riverpod 控制器、协调器与端口槽位
+│   ├── di/                           # repository / reader_port / source_port / update_port 默认测试桩槽位
+│   ├── bookshelf/                    # 书架状态、导入本地书、批量更新检查
+│   ├── reader/                       # ReaderSessionController 门面 + coordinators/（6 大正交协作者）、TTS、全书搜索、预加载调度
+│   ├── search/                       # 多源聚合搜索、详情与一键换源
+│   ├── explore/                      # 书源发现分类与分页浏览
+│   ├── source_lab/                   # 书源管理、批量测活、净化规则与调试台状态
+│   ├── update/                       # 应用内多源检查更新、校验、下载安装状态机
+│   └── backup/                       # .pureread.zip 备份导出导入用例
+├── presentation/                     # 纯 UI 页面与自适应渲染视图
+│   ├── navigation/                   # AppRoutes 路由常量
+│   ├── theme/                        # 响应式断点 (kDesktopLayoutBreakpoint) 与主题扩展
+│   ├── shells/                       # DesktopShell / MobileShell 自适应布局壳
+│   ├── bookshelf/                    # 书架页
+│   ├── reader/                       # ReaderPage 门面 + widgets/（输入与浮层）+ painting/（3 层纯画布绘制）+ 仿真翻页
+│   ├── search/                       # 搜索与详情页
+│   ├── sources/                      # 书源、替换规则与调试工作台 UI
+│   └── settings/                     # 更新弹窗、缓存统计、备份恢复与系统设置页
+└── app/                              # 唯一组合根
+    ├── app.dart                      # MaterialApp.router 与自适应主题壳
+    ├── router.dart                   # GoRouter 声明式路由装配
+    ├── providers.dart                # 向后兼容的薄门面导出
+    └── di/                           # PureReadRuntime 资源容器与 database/engine/platform/update 生产覆写装配
 test/
-├── domain/
-├── engine/
-│   ├── reader_engine/                # 字数守恒、标点避头尾、charOffset 重排一致性单测
-│   └── source_engine/                # TXT 编码与分章、EPUB、JS 源、Legado 规则单测
-├── infrastructure/                   # Drift Migration 与备份恢复集成测试
-└── fixtures/                         # 离线 TXT 语料、EPUB 样本、HTML/JSON 书源快照
+├── architecture/                     # CI 架构适应度测试（分层矩阵、Tarjan 环路、行数棘轮、C++ ASCII）与三端通道契约测试
+├── domain/                           # 实体、值对象与纯业务规则单测
+├── engine/                           # reader_engine 与 source_engine（含 selector / epub 子模块与 Legado 合成/语料测试）
+├── application/                      # 控制器、协作者（reader_coordinators_test）、更新/TTS/搜索单测
+├── infrastructure/                   # Drift 迁移、流式备份、网络 SSRF、QuickJS 沙箱与桥接测试
+├── presentation/                     # 页面组件、性能重建与手势/渲染测试
+├── app/                              # 组合根 DI 与路由测试
+└── integration/                      # TXT/EPUB/在线书源/发现与备份端到端测试
 ```
 
 ---
@@ -275,6 +299,7 @@ PureRead 不为双栏单独编写两套折行逻辑，而是采用 **逻辑单�
 | **持久化数据区** | `covers/` | 书籍封面图片本地缓存 | 删除书籍时联动清理对应封面 |
 | **可重建缓存区** (`AppCacheDir`) | `chapters/{bookId}/{chapterIndex}.txt` | 在线书源抓取后的**原始正文文本**（按需持久化） | 用户“清理缓存”时可安全清除，不影响书架与进度 |
 | **可重建缓存区** | `tmp/` | 解包 EPUB 或导入备份包时的临时工作区 | 任务结束或启动时自动清理 |
+| **可重建缓存区** | `updates/` | 应用内更新 `.part`/安装包与 SHA-256 校验暂存区 | 安装完成或过期时隔离清理（与章节缓存互不干扰） |
 
 > **Windows 便携模式预留**：`AppPathResolver` 在启动时若检测到可执行文件同级存在 `portable/` 目录或 `.portable` 标记文件，自动将数据区与缓存区重定向至程序同级 `portable/data/`，否则使用系统标准 `ApplicationSupport` 目录。
 
@@ -293,3 +318,17 @@ PureRead 不为双栏单独编写两套折行逻辑，而是采用 **逻辑单�
 | `EncodingFailure` | 未知本地 TXT 编码或文件损坏无法解码 | 回退尝试常见编码并提示用户手动指定编码重新导入 |
 | `FileAccessFailure` | 原本地 TXT/EPUB 文件被用户移动或删除 | 提示“源文件不存在”并允许重新定位关联本地文件路径 |
 | `DatabaseFailure` | 数据库写入/迁移失败 | 触发回滚并提示从 `db/backups/` 恢复最近安全快照 |
+
+---
+
+## 7. 架构即代码护栏（Architecture-as-Code）
+
+为了防止随着功能迭代出现边界渗漏、依赖成环或巨型单文件回潮，仓库内置了两套零网络、`< 1s` 运行的自动化守卫测试，并作为 [ci.yml](../.github/workflows/ci.yml) 与 [release.yml](../.github/workflows/release.yml) 的前置 Fast-Fail 门禁：
+
+1. **[architecture_fitness_test.dart](../test/architecture/architecture_fitness_test.dart)**：
+   - **分层依赖白名单矩阵**：逐条解析 `lib/**/*.dart`（排除 `*.g.dart`）的全部 `import`/`export`，强制拦截跨层导入及越权三方包引用（含禁止 `lib/app/**` 直接导入 `package:drift`）。
+   - **Tarjan 强连通分量检测**：构造 `lib/` 全量有向依赖图，断言模块环路数量 `== 0`。
+   - **文件体积棘轮（Ratchet）**：新增非生成文件硬上限 `650` 行；对历史遗留的 23 个大文件维护只减不增的 `_legacyMaxLines` 精确基线。
+   - **Windows C++ 7-bit ASCII 守卫**：校验 `windows/runner/**/*.{h,cpp}` 全字节 `< 0x80`，避免 MSVC CP936 `/W4 /WX` 编译失败。
+2. **[native_channel_contract_test.dart](../test/architecture/native_channel_contract_test.dart)**：
+   - 以 [channel_contracts.dart](../lib/infrastructure/platform/channel_contracts.dart) 为单一真相源，跨语言扫描 Dart 适配器、Windows Win32 C++ 与 Android Kotlin 源码，确保 5 条通道与方法/事件名严格对齐，并显式审计单端特有方法白名单。

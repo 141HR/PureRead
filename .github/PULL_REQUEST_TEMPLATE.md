@@ -22,7 +22,10 @@
 
 ## 提交前自检清单
 
-- [ ] 已运行 `flutter analyze --fatal-infos --fatal-warnings` 且零错误零警告
-- [ ] 已运行 `flutter test` 且全量测试通过，新增逻辑已附带对应测试
+- [ ] 已运行 `flutter test --no-pub test/architecture/ --reporter expanded`（分层边界、零环路、文件棘轮、C++ ASCII 与三端通道契约全部通过）
+- [ ] 已运行 `flutter analyze --no-pub --fatal-infos --fatal-warnings` 且零错误零警告
+- [ ] 已运行 `flutter test --no-pub --reporter compact` 且全量测试通过，新增逻辑已附带对应测试
+- [ ] 若改动原生代码或依赖：已更新 `channel_contracts.dart`（如适用）、确认 Windows C++ 保持纯 7-bit ASCII，并验证 Windows/Android 调试构建
+- [ ] 若改动 SQLite 表结构：已接入 `DatabaseBackupGuard` 并补充 Migration 回归测试
 - [ ] 已确认未包含密钥（`key.properties`、`*.jks`）、受版权保护的小说文本或盗版书源合集
 - [ ] 如变更影响用户可见行为，已同步更新 `README.md` 或 `CHANGELOG.md`
