@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 import 'dart:math' as math;
 
 import 'package:flutter/painting.dart';
@@ -6,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 import '../../engine/reader_engine/inline_image_marker.dart';
+import '../../engine/reader_engine/paginator_impl.dart';
 import '../../infrastructure/platform/platform_bridge.dart';
 import '../bookshelf/local_epub_providers.dart';
 import '../core_providers.dart';
@@ -20,6 +22,7 @@ const String _kActiveThemeKey = 'active_theme_id';
 const String _kKeepScreenOnKey = 'reader_keep_screen_on';
 const String _kVolumeKeyPagingKey = 'reader_volume_key_paging';
 const String _kSafeAreaEnabledKey = 'reader_safe_area_enabled';
+const Duration _kBookLastReadThrottle = Duration(seconds: 8);
 
 const double kDualColumnBreakpoint = 840.0;
 const double kReaderColumnGap = 32.0;
@@ -50,9 +53,13 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
   int _sessionEpoch = 0;
   int _layoutEpoch = 0;
   int _sourceEpoch = 0;
+  bool _isLoadingChapterInFlight = false;
   late ReaderSessionState _snapshot;
   ChapterPreloadScheduler? _preloadScheduler;
   CancellationToken? _batchCacheCancelToken;
+  CancellationToken? _activePaginationCancelToken;
+  CancellationToken? _prewarmCancelToken;
+  DateTime? _lastBookMetaPersistedAt;
 
   final Map<int, String> _chapterTextCache = <int, String>{};
   final Map<int, Future<String>> _inFlightChapterLoads = <int, Future<String>>{};
@@ -166,10 +173,16 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     _sessionEpoch = 0;
     _layoutEpoch = 0;
     _sourceEpoch = 0;
+    _isLoadingChapterInFlight = false;
     _viewportSize = null;
     _preloadScheduler = null;
     _batchCacheCancelToken?.cancel();
     _batchCacheCancelToken = null;
+    _activePaginationCancelToken?.cancel();
+    _activePaginationCancelToken = null;
+    _prewarmCancelToken?.cancel();
+    _prewarmCancelToken = null;
+    _lastBookMetaPersistedAt = null;
     _chapterTextCache.clear();
     _inFlightChapterLoads.clear();
     _chapterPagesCache.clear();
@@ -194,6 +207,10 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
       _resizeDebounceTimer = null;
       _batchCacheCancelToken?.cancel();
       _batchCacheCancelToken = null;
+      _activePaginationCancelToken?.cancel();
+      _activePaginationCancelToken = null;
+      _prewarmCancelToken?.cancel();
+      _prewarmCancelToken = null;
       unawaited(_volumeSub?.cancel());
       _volumeSub = null;
       _inFlightChapterLoads.clear();
@@ -213,6 +230,7 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
             charOffset: snap.anchorOffset,
             chapterTitle: snap.currentChapterTitle,
             progressPercent: snap.overallProgressPercent,
+            updateBookLastRead: true,
           ),
         );
       }
@@ -360,8 +378,13 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
         );
         try {
           await bookRepo.saveBook(effectiveBook);
-        } catch (_) {
-          // Non-critical unread count reset failure.
+        } catch (error, stackTrace) {
+          developer.log(
+            'Failed to persist unreadCount reset for book $bookId',
+            name: 'ReaderSessionController',
+            error: error,
+            stackTrace: stackTrace,
+          );
         }
         if (!_isAlive) return;
       }
@@ -447,8 +470,12 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     }
 
     _viewportSize = size;
-    if (state.isPaginating) {
+    if (_isLoadingChapterInFlight || state.isPaginating) {
       _layoutEpoch++;
+      _activePaginationCancelToken?.cancel();
+      _activePaginationCancelToken = null;
+      _prewarmCancelToken?.cancel();
+      _prewarmCancelToken = null;
     }
     if (previous == null || !debounce || state.paginationConfig == null) {
       _resizeDebounceTimer?.cancel();
@@ -507,19 +534,24 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     if (state.chapters.isEmpty) return;
     // If a chapter load/pagination is already in flight, let `_loadChapterAndPaginate`
     // pick up the updated `_viewportSize` / `activeTheme` via `_layoutEpoch`.
-    if (state.isPaginating) return;
+    if (_isLoadingChapterInFlight) return;
 
     final resolved = resolveLayoutConfig(_viewportSize!, state.activeTheme);
     final newConfig = resolved.config;
     if (newConfig == state.paginationConfig &&
         state.currentPages.isNotEmpty &&
-        state.currentChapterText.isNotEmpty) {
+        state.currentChapterText.isNotEmpty &&
+        !state.isPaginating) {
       return;
     }
 
     final sessionEpoch = _sessionEpoch;
     final sourceEpoch = _sourceEpoch;
     final layoutEpoch = ++_layoutEpoch;
+    _activePaginationCancelToken?.cancel();
+    _activePaginationCancelToken = null;
+    _prewarmCancelToken?.cancel();
+    _prewarmCancelToken = null;
     if (_cachedPagesConfig != newConfig) {
       _chapterPagesCache.clear();
       _cachedPagesConfig = newConfig;
@@ -547,6 +579,30 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
         config: newConfig,
         priorityCharOffset: anchor,
         layoutEpoch: layoutEpoch,
+        sessionEpoch: sessionEpoch,
+        sourceEpoch: sourceEpoch,
+        onFirstScreen: (firstScreen) {
+          if (firstScreen.pages.isEmpty) return;
+          final firstPageIdx = findPageIndexByCharOffset(
+            firstScreen.pages,
+            state.anchorOffset,
+          );
+          final firstDisplayIdx = _alignPageIndex(
+            firstPageIdx,
+            resolved.columnCount,
+          );
+          _commit(
+            state.copyWith(
+              currentChapterText: text,
+              currentPages: firstScreen.pages,
+              currentPageIndex: firstDisplayIdx,
+              columnCount: resolved.columnCount,
+              paginationConfig: newConfig,
+              isPaginating: true,
+              clearError: true,
+            ),
+          );
+        },
       );
       if (!_isAlive ||
           layoutEpoch != _layoutEpoch ||
@@ -555,7 +611,7 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
         return;
       }
 
-      final pageIdx = findPageIndexByCharOffset(pages, anchor);
+      final pageIdx = findPageIndexByCharOffset(pages, state.anchorOffset);
       final displayIdx = _alignPageIndex(pageIdx, resolved.columnCount);
 
       _commit(
@@ -570,7 +626,17 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
         ),
       );
 
-      unawaited(_prewarmAdjacentChapters(chapterIdx, newConfig, layoutEpoch));
+      unawaited(
+        _prewarmAdjacentChapters(
+          chapterIdx,
+          newConfig,
+          layoutEpoch,
+          sessionEpoch,
+          sourceEpoch,
+        ),
+      );
+    } on CancelledFailure {
+      return;
     } catch (error) {
       if (!_isAlive ||
           layoutEpoch != _layoutEpoch ||
@@ -600,6 +666,12 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     if (sessionEpoch != _sessionEpoch) return false;
     final sourceEpoch = _sourceEpoch;
 
+    _activePaginationCancelToken?.cancel();
+    _activePaginationCancelToken = null;
+    _prewarmCancelToken?.cancel();
+    _prewarmCancelToken = null;
+
+    _isLoadingChapterInFlight = true;
     _commit(state.copyWith(isPaginating: true, clearError: true));
 
     try {
@@ -631,6 +703,7 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
       late PaginationConfig config;
       late List<PageSlice> pages;
       late int layoutEpoch;
+      var firstScreenApplied = false;
 
       while (true) {
         layoutEpoch = _layoutEpoch;
@@ -653,13 +726,59 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
           _cachedPagesConfig = config;
         }
 
-        pages = await _paginateChapterCached(
-          chapterIndex: clampedChapter,
-          sanitizedText: text,
-          config: config,
-          priorityCharOffset: landAtEnd ? null : clampedOffset,
-          layoutEpoch: layoutEpoch,
-        );
+        try {
+          pages = await _paginateChapterCached(
+            chapterIndex: clampedChapter,
+            sanitizedText: text,
+            config: config,
+            priorityCharOffset: landAtEnd ? null : clampedOffset,
+            layoutEpoch: layoutEpoch,
+            sessionEpoch: sessionEpoch,
+            sourceEpoch: sourceEpoch,
+            onFirstScreen: landAtEnd
+                ? null
+                : (firstScreen) {
+                    if (firstScreen.pages.isEmpty) return;
+                    final firstAnchor = preserveAnchor
+                        ? state.anchorOffset
+                        : clampedOffset;
+                    final localIdx = findPageIndexByCharOffset(
+                      firstScreen.pages,
+                      firstAnchor,
+                    );
+                    final firstDisplayIdx = _alignPageIndex(
+                      localIdx,
+                      resolved.columnCount,
+                    );
+                    firstScreenApplied = true;
+                    _commit(
+                      state.copyWith(
+                        currentChapterIndex: clampedChapter,
+                        currentChapterText: text,
+                        currentPages: firstScreen.pages,
+                        currentPageIndex: firstDisplayIdx,
+                        anchorOffset: firstAnchor,
+                        columnCount: resolved.columnCount,
+                        paginationConfig: config,
+                        isPaginating: true,
+                        clearError: true,
+                      ),
+                    );
+                  },
+          );
+        } on CancelledFailure {
+          if (!_isAlive ||
+              sessionEpoch != _sessionEpoch ||
+              sourceEpoch != _sourceEpoch) {
+            return false;
+          }
+          if (layoutEpoch != _layoutEpoch) {
+            firstScreenApplied = false;
+            continue;
+          }
+          return false;
+        }
+
         if (!_isAlive ||
             sessionEpoch != _sessionEpoch ||
             sourceEpoch != _sourceEpoch) {
@@ -668,16 +787,20 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
         if (layoutEpoch == _layoutEpoch) {
           break;
         }
+        firstScreenApplied = false;
       }
 
+      final activeAnchor = (preserveAnchor || firstScreenApplied)
+          ? state.anchorOffset
+          : clampedOffset;
       final int rawPageIdx;
       if (landAtEnd) {
         rawPageIdx = pages.isEmpty ? 0 : pages.length - 1;
       } else {
-        rawPageIdx = findPageIndexByCharOffset(pages, clampedOffset);
+        rawPageIdx = findPageIndexByCharOffset(pages, activeAnchor);
       }
       final displayIdx = _alignPageIndex(rawPageIdx, resolved.columnCount);
-      final resolvedAnchor = preserveAnchor
+      final resolvedAnchor = (preserveAnchor || firstScreenApplied)
           ? state.anchorOffset
           : (landAtEnd && pages.isNotEmpty
                 ? pages[displayIdx].startCharOffset
@@ -697,8 +820,18 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
         ),
       );
 
-      unawaited(_prewarmAdjacentChapters(clampedChapter, config, layoutEpoch));
+      unawaited(
+        _prewarmAdjacentChapters(
+          clampedChapter,
+          config,
+          layoutEpoch,
+          sessionEpoch,
+          sourceEpoch,
+        ),
+      );
       return true;
+    } on CancelledFailure {
+      return false;
     } catch (error) {
       if (!_isAlive ||
           sessionEpoch != _sessionEpoch ||
@@ -712,6 +845,8 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
         ),
       );
       return false;
+    } finally {
+      _isLoadingChapterInFlight = false;
     }
   }
 
@@ -833,6 +968,10 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     required PaginationConfig config,
     required int? priorityCharOffset,
     required int layoutEpoch,
+    required int sessionEpoch,
+    required int sourceEpoch,
+    bool isPrewarm = false,
+    void Function(FirstScreenResult firstScreen)? onFirstScreen,
   }) async {
     if (!_isAlive) return const <PageSlice>[];
     if (_cachedPagesConfig == config) {
@@ -841,14 +980,68 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     }
 
     final paginator = ref.read(readerPaginatorProvider);
-    final pages = await paginator.paginateChapter(
-      chapterIndex: chapterIndex,
-      sanitizedText: sanitizedText,
-      config: config,
-      priorityCharOffset: priorityCharOffset,
-    );
+    final List<PageSlice> pages;
+    if (paginator is IncrementalTextPaginator) {
+      final token = CancellationToken();
+      if (isPrewarm) {
+        _prewarmCancelToken?.cancel();
+        _prewarmCancelToken = token;
+      } else {
+        _activePaginationCancelToken?.cancel();
+        _activePaginationCancelToken = token;
+      }
+      var finished = false;
+      try {
+        final result = await paginator.paginateChapterIncremental(
+          chapterIndex: chapterIndex,
+          sanitizedText: sanitizedText,
+          config: config,
+          priorityCharOffset: priorityCharOffset,
+          cancelToken: token,
+          onFirstScreen: onFirstScreen == null
+              ? null
+              : (firstScreen) {
+                  Future<void>.microtask(() {
+                    if (finished ||
+                        token.isCancelled ||
+                        !_isAlive ||
+                        layoutEpoch != _layoutEpoch ||
+                        sessionEpoch != _sessionEpoch ||
+                        sourceEpoch != _sourceEpoch) {
+                      return;
+                    }
+                    onFirstScreen(firstScreen);
+                  });
+                },
+        );
+        finished = true;
+        pages = result.allPages;
+      } finally {
+        finished = true;
+        if (isPrewarm) {
+          if (identical(_prewarmCancelToken, token)) {
+            _prewarmCancelToken = null;
+          }
+        } else {
+          if (identical(_activePaginationCancelToken, token)) {
+            _activePaginationCancelToken = null;
+          }
+        }
+        token.dispose();
+      }
+    } else {
+      pages = await paginator.paginateChapter(
+        chapterIndex: chapterIndex,
+        sanitizedText: sanitizedText,
+        config: config,
+        priorityCharOffset: priorityCharOffset,
+      );
+    }
 
-    if (_isAlive && layoutEpoch == _layoutEpoch) {
+    if (_isAlive &&
+        layoutEpoch == _layoutEpoch &&
+        sessionEpoch == _sessionEpoch &&
+        sourceEpoch == _sourceEpoch) {
       if (_cachedPagesConfig != config) {
         _chapterPagesCache.clear();
         _cachedPagesConfig = config;
@@ -862,9 +1055,10 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     int centerChapterIndex,
     PaginationConfig config,
     int layoutEpoch,
+    int sessionEpoch,
+    int sourceEpoch,
   ) async {
     if (!_isAlive) return;
-    final sourceEpoch = _sourceEpoch;
     // Evict chapters outside the {N-1, N, N+1} sliding window.
     _chapterTextCache.removeWhere(
       (idx, _) => (idx - centerChapterIndex).abs() > 1,
@@ -877,6 +1071,7 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     for (final targetIdx in targets) {
       if (!_isAlive ||
           layoutEpoch != _layoutEpoch ||
+          sessionEpoch != _sessionEpoch ||
           sourceEpoch != _sourceEpoch) {
         return;
       }
@@ -892,6 +1087,7 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
         );
         if (!_isAlive ||
             layoutEpoch != _layoutEpoch ||
+            sessionEpoch != _sessionEpoch ||
             sourceEpoch != _sourceEpoch) {
           return;
         }
@@ -901,9 +1097,19 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
           config: config,
           priorityCharOffset: targetIdx > centerChapterIndex ? 0 : null,
           layoutEpoch: layoutEpoch,
+          sessionEpoch: sessionEpoch,
+          sourceEpoch: sourceEpoch,
+          isPrewarm: true,
         );
-      } catch (_) {
-        // Silent pre-cache failure; user-initiated navigation handles errors.
+      } on CancelledFailure {
+        return;
+      } catch (error, stackTrace) {
+        developer.log(
+          'Prewarm pagination failed for chapter $targetIdx',
+          name: 'ReaderSessionController',
+          error: error,
+          stackTrace: stackTrace,
+        );
       }
     }
   }
@@ -1001,6 +1207,10 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     final clamped = ratio.clamp(0.0, 1.0);
     final sessionEpoch = ++_sessionEpoch;
     final sourceEpoch = _sourceEpoch;
+    _activePaginationCancelToken?.cancel();
+    _activePaginationCancelToken = null;
+    _prewarmCancelToken?.cancel();
+    _prewarmCancelToken = null;
 
     final scaled = clamped * state.chapters.length;
     final targetChapter = scaled.floor().clamp(0, state.chapters.length - 1);
@@ -1389,8 +1599,12 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     }
 
     if (_isAlive && needsRepaginate && _viewportSize != null) {
-      if (state.isPaginating) {
+      if (_isLoadingChapterInFlight) {
         _layoutEpoch++;
+        _activePaginationCancelToken?.cancel();
+        _activePaginationCancelToken = null;
+        _prewarmCancelToken?.cancel();
+        _prewarmCancelToken = null;
       } else {
         await _repaginateCurrentChapterPreservingAnchor();
       }
@@ -1507,6 +1721,10 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
 
     _sourceEpoch++;
     _layoutEpoch++;
+    _activePaginationCancelToken?.cancel();
+    _activePaginationCancelToken = null;
+    _prewarmCancelToken?.cancel();
+    _prewarmCancelToken = null;
     _chapterTextCache.clear();
     _inFlightChapterLoads.clear();
     _chapterPagesCache.clear();
@@ -1582,19 +1800,31 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
   }
 
   /// Flushes the current reading anchor to persistent storage immediately.
-  Future<void> flushProgress() async {
+  Future<void> flushProgress() =>
+      _flushProgressInternal(forceBookMetadata: true);
+
+  Future<void> _flushProgressInternal({required bool forceBookMetadata}) async {
     _saveDebounceTimer?.cancel();
     _saveDebounceTimer = null;
     if (!_isAlive || state.book == null) return;
     final bookRepo = ref.read(bookRepositoryProvider);
-    await _persistProgressSnapshot(
+    final now = DateTime.now();
+    final shouldWriteBookMeta = forceBookMetadata ||
+        _lastBookMetaPersistedAt == null ||
+        now.difference(_lastBookMetaPersistedAt!) >= _kBookLastReadThrottle;
+    final persistedBookMeta = await _persistProgressSnapshot(
       bookRepo: bookRepo,
       book: state.book!,
       chapterIndex: state.currentChapterIndex,
       charOffset: state.anchorOffset,
       chapterTitle: state.currentChapterTitle,
       progressPercent: state.overallProgressPercent,
+      updateBookLastRead: shouldWriteBookMeta,
+      nowOverride: now,
     );
+    if (persistedBookMeta) {
+      _lastBookMetaPersistedAt = now;
+    }
   }
 
   void _scheduleProgressSave() {
@@ -1602,20 +1832,22 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     _saveDebounceTimer?.cancel();
     _saveDebounceTimer = Timer(const Duration(milliseconds: 350), () {
       if (_isAlive) {
-        unawaited(flushProgress());
+        unawaited(_flushProgressInternal(forceBookMetadata: false));
       }
     });
   }
 
-  static Future<void> _persistProgressSnapshot({
+  static Future<bool> _persistProgressSnapshot({
     required BookRepository bookRepo,
     required Book book,
     required int chapterIndex,
     required int charOffset,
     required String chapterTitle,
     required double progressPercent,
+    required bool updateBookLastRead,
+    DateTime? nowOverride,
   }) async {
-    final now = DateTime.now();
+    final now = nowOverride ?? DateTime.now();
     try {
       await bookRepo.saveProgress(
         ReadingProgress(
@@ -1627,15 +1859,25 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
           updatedAt: now,
         ),
       );
-      await bookRepo.saveBook(
-        book.copyWith(
-          lastChapterTitle: chapterTitle,
-          lastReadAt: now,
-          updatedAt: now,
-        ),
+      if (updateBookLastRead) {
+        await bookRepo.saveBook(
+          book.copyWith(
+            lastChapterTitle: chapterTitle,
+            lastReadAt: now,
+            updatedAt: now,
+          ),
+        );
+        return true;
+      }
+      return false;
+    } catch (error, stackTrace) {
+      developer.log(
+        'Failed to persist reading progress for book ${book.id}',
+        name: 'ReaderSessionController',
+        error: error,
+        stackTrace: stackTrace,
       );
-    } catch (_) {
-      // Avoid crashing reader navigation if storage write fails transiently.
+      return false;
     }
   }
 
@@ -1697,8 +1939,13 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
       await themeRepo.saveSetting(
         AppSetting(key: key, value: value, updatedAt: DateTime.now()),
       );
-    } catch (_) {
-      // Non-critical setting save error.
+    } catch (error, stackTrace) {
+      developer.log(
+        'Failed to persist reader setting "$key"',
+        name: 'ReaderSessionController',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
   }
 

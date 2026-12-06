@@ -222,38 +222,43 @@ class _ReaderAutoReadOverlayState extends State<ReaderAutoReadOverlay>
     final currentLayer = IgnorePointer(child: widget.currentPageChild);
 
     if (widget.state.mode == AutoReadMode.timedTurn) {
-      return GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onToggleControls,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            currentLayer,
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              height: 2.5,
-              child: AnimatedBuilder(
-                animation: _controller,
-                builder: (context, _) {
-                  final progress = _controller.value.clamp(0.0, 1.0);
-                  return ColoredBox(
-                    key: const ValueKey<String>('auto_read_timed_progress'),
-                    color: widget.dividerColor.withAlpha(64),
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: FractionallySizedBox(
-                        widthFactor: progress,
-                        heightFactor: 1.0,
-                        child: ColoredBox(color: widget.accentColor),
-                      ),
-                    ),
-                  );
-                },
+      return RepaintBoundary(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onToggleControls,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              RepaintBoundary(child: currentLayer),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: 2.5,
+                child: RepaintBoundary(
+                  child: AnimatedBuilder(
+                    animation: _controller,
+                    child: ColoredBox(color: widget.accentColor),
+                    builder: (context, accentBox) {
+                      final progress = _controller.value.clamp(0.0, 1.0);
+                      return ColoredBox(
+                        key: const ValueKey<String>('auto_read_timed_progress'),
+                        color: widget.dividerColor.withAlpha(64),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: FractionallySizedBox(
+                            widthFactor: progress,
+                            heightFactor: 1.0,
+                            child: accentBox,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       );
     }
@@ -261,62 +266,70 @@ class _ReaderAutoReadOverlayState extends State<ReaderAutoReadOverlay>
     final nextLayer = IgnorePointer(
       child: widget.nextPageChild ?? widget.currentPageChild,
     );
+    final currentPageLayer = RepaintBoundary(
+      child: SizedBox.expand(child: currentLayer),
+    );
+    final nextPageLayer = RepaintBoundary(
+      child: SizedBox.expand(child: nextLayer),
+    );
+    final seamLayer = IgnorePointer(
+      child: ColoredBox(
+        key: const ValueKey<String>('auto_read_scroll_page_seam'),
+        color: widget.dividerColor.withAlpha(72),
+      ),
+    );
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final height = math.max(1.0, constraints.maxHeight);
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onToggleControls,
-          onVerticalDragStart: _onScrollDragStart,
-          onVerticalDragUpdate: (details) =>
-              _onScrollDragUpdate(details, height),
-          onVerticalDragEnd: (_) => _onScrollDragEnd(),
-          onVerticalDragCancel: _onScrollDragEnd,
-          child: ClipRect(
-            child: AnimatedBuilder(
-              animation: _controller,
-              builder: (context, _) {
-                final progress = _controller.value.clamp(0.0, 1.0);
-                final offsetY = progress * height;
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Transform.translate(
-                      key: const ValueKey<String>(
-                        'auto_read_scroll_current_page',
-                      ),
-                      offset: Offset(0.0, -offsetY),
-                      child: SizedBox.expand(child: currentLayer),
-                    ),
-                    Transform.translate(
-                      key: const ValueKey<String>(
-                        'auto_read_scroll_next_page',
-                      ),
-                      offset: Offset(0.0, height - offsetY),
-                      child: SizedBox.expand(child: nextLayer),
-                    ),
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      top: height - offsetY,
-                      height: 0.5,
-                      child: IgnorePointer(
-                        child: ColoredBox(
-                          key: const ValueKey<String>(
-                            'auto_read_scroll_page_seam',
-                          ),
-                          color: widget.dividerColor.withAlpha(72),
+    return RepaintBoundary(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final height = math.max(1.0, constraints.maxHeight);
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onToggleControls,
+            onVerticalDragStart: _onScrollDragStart,
+            onVerticalDragUpdate: (details) =>
+                _onScrollDragUpdate(details, height),
+            onVerticalDragEnd: (_) => _onScrollDragEnd(),
+            onVerticalDragCancel: _onScrollDragEnd,
+            child: ClipRect(
+              child: AnimatedBuilder(
+                animation: _controller,
+                child: currentPageLayer,
+                builder: (context, cachedCurrentLayer) {
+                  final progress = _controller.value.clamp(0.0, 1.0);
+                  final offsetY = progress * height;
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Transform.translate(
+                        key: const ValueKey<String>(
+                          'auto_read_scroll_current_page',
                         ),
+                        offset: Offset(0.0, -offsetY),
+                        child: cachedCurrentLayer,
                       ),
-                    ),
-                  ],
-                );
-              },
+                      Transform.translate(
+                        key: const ValueKey<String>(
+                          'auto_read_scroll_next_page',
+                        ),
+                        offset: Offset(0.0, height - offsetY),
+                        child: nextPageLayer,
+                      ),
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        top: height - offsetY,
+                        height: 0.5,
+                        child: seamLayer,
+                      ),
+                    ],
+                  );
+                },
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }
