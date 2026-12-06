@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -160,8 +161,14 @@ class TtsController extends Notifier<TtsState> {
       if (voiceSetting != null && voiceSetting.value.trim().isNotEmpty) {
         voiceId = voiceSetting.value.trim();
       }
-    } catch (_) {
+    } catch (error, stackTrace) {
       // Fall back to default TTS settings on storage errors.
+      developer.log(
+        'Failed to load persisted TTS settings; using defaults',
+        name: 'tts',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
 
     if (!_isAlive) return;
@@ -612,6 +619,12 @@ class TtsController extends Notifier<TtsState> {
     _eventsSubscription ??= engine.events.listen(
       _handleEngineEvent,
       onError: (Object error, StackTrace stackTrace) {
+        developer.log(
+          'TTS engine event stream error',
+          name: 'tts',
+          error: error,
+          stackTrace: stackTrace,
+        );
         if (!_isAlive || !state.isActive) return;
         _commit(
           state.copyWith(
@@ -695,7 +708,13 @@ class TtsController extends Notifier<TtsState> {
         ),
       );
       return true;
-    } catch (error) {
+    } catch (error, stackTrace) {
+      developer.log(
+        'Failed to initialize TTS engine',
+        name: 'tts',
+        error: error,
+        stackTrace: stackTrace,
+      );
       if (!_isAlive || epoch != _playbackEpoch) return false;
       if (state.isActive) {
         _commit(
@@ -1048,8 +1067,14 @@ class TtsController extends Notifier<TtsState> {
               updatedAt: DateTime.now(),
             ),
           );
-    } catch (_) {
+    } catch (error, stackTrace) {
       // Settings persistence failure must not interrupt playback.
+      developer.log(
+        'Failed to persist TTS setting "$key"',
+        name: 'tts',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
   }
 
@@ -1061,7 +1086,13 @@ class TtsController extends Notifier<TtsState> {
     try {
       final title = host.getChapterTitle(chapterIndex);
       return title.isNotEmpty ? title : fallback;
-    } catch (_) {
+    } catch (error, stackTrace) {
+      developer.log(
+        'Failed to resolve TTS chapter title at index $chapterIndex',
+        name: 'tts',
+        error: error,
+        stackTrace: stackTrace,
+      );
       return fallback;
     }
   }

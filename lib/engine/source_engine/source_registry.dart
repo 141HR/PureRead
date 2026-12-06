@@ -11,6 +11,8 @@ import 'legado_compat/legado_compat_provider.dart';
 import 'legado_compat/legado_source.dart';
 import 'parsing/pure_md5.dart';
 
+export 'online_book_id.dart';
+
 /// Optional internal lifecycle interface implemented by [BookProvider]
 /// instances that retain reusable runtime resources (such as a scoped QuickJS
 /// VM) and need deterministic cleanup on cache eviction or shutdown.

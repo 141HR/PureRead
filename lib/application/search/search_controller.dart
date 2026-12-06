@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/domain.dart';
 import '../core_providers.dart';
 import '../m2_providers.dart';
+import 'book_identity_normalizer.dart';
 import 'search_state.dart';
 
 /// Maximum concurrent source searches allowed during multi-source aggregation.
@@ -18,9 +19,6 @@ final searchControllerProvider =
 /// cancellation and `(title, author)` result aggregation.
 class SearchController extends Notifier<SearchState> {
   static const Duration _streamEmitThrottle = Duration(milliseconds: 100);
-  static final RegExp _whitespaceRe = RegExp(r'\s+');
-  static final RegExp _authorPrefixRe = RegExp(r'^作者[:：]');
-  static final RegExp _authorSuffixRe = RegExp(r'著$');
 
   bool _disposed = false;
   int _searchEpoch = 0;
@@ -44,11 +42,8 @@ class SearchController extends Notifier<SearchState> {
   }
 
   /// Normalizes a book title and author into a stable aggregation key.
-  static String buildAggregationKey(String title, String author) {
-    final normTitle = _normalizeTitle(title);
-    final normAuthor = _normalizeAuthor(author);
-    return '$normTitle||$normAuthor';
-  }
+  static String buildAggregationKey(String title, String author) =>
+      BookIdentityNormalizer.buildAggregationKey(title, author);
 
   /// Starts a bounded-concurrency search for [rawKeyword] across all enabled
   /// [BookSource]s, cancelling any previous in-flight search first.
@@ -118,7 +113,7 @@ class SearchController extends Notifier<SearchState> {
     final sourceErrors = <String, String>{};
     var immutableErrors = const <String, String>{};
     var errorsDirty = false;
-    final normKeyword = _normalizeTitle(keyword);
+    final normKeyword = BookIdentityNormalizer.normalizeTitle(keyword);
     var nextIdx = 0;
     var completedCount = 0;
     var hasPendingEmit = false;
@@ -280,9 +275,10 @@ class SearchController extends Notifier<SearchState> {
       final cleanAuthor = item.author.trim();
       final normTitle = normalizedTitleCache.putIfAbsent(
         cleanTitle,
-        () => _normalizeTitle(cleanTitle),
+        () => BookIdentityNormalizer.normalizeTitle(cleanTitle),
       );
-      final key = '$normTitle||${_normalizeAuthor(cleanAuthor)}';
+      final key =
+          '$normTitle||${BookIdentityNormalizer.normalizeAuthor(cleanAuthor)}';
 
       final group = map.putIfAbsent(
         key,
@@ -371,22 +367,6 @@ class SearchController extends Notifier<SearchState> {
     return List<AggregatedSearchBook>.unmodifiable(
       entries.map((entry) => entry.book),
     );
-  }
-
-  static String _normalizeTitle(String raw) {
-    return raw
-        .trim()
-        .replaceAll('《', '')
-        .replaceAll('》', '')
-        .replaceAll(_whitespaceRe, '')
-        .toLowerCase();
-  }
-
-  static String _normalizeAuthor(String raw) {
-    var cleaned = raw.trim().replaceAll(_whitespaceRe, '');
-    cleaned = cleaned.replaceFirst(_authorPrefixRe, '');
-    cleaned = cleaned.replaceFirst(_authorSuffixRe, '');
-    return cleaned.toLowerCase();
   }
 }
 

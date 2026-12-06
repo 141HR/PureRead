@@ -114,7 +114,7 @@ class ReaderPagePainter extends CustomPainter {
 
     final effectiveFontFamily = resolvePlatformFontFamily(config.fontFamily);
     final effectiveFontFallback = resolvePlatformFontFamilyFallback();
-    final regularWeight = _resolveFontWeight(config.fontWeightValue);
+    final regularWeight = resolveFontWeight(config.fontWeightValue);
 
     final baseStyle = TextStyle(
       fontFamily: effectiveFontFamily,
@@ -813,13 +813,6 @@ class ReaderPagePainter extends CustomPainter {
       }
     }
     return end == text.length ? text : text.substring(0, end);
-  }
-
-  static FontWeight _resolveFontWeight(int weightValue) {
-    return FontWeight.values.firstWhere(
-      (w) => w.value == weightValue,
-      orElse: () => FontWeight.w400,
-    );
   }
 
   static bool _isHighSurrogate(int cu) => cu >= 0xD800 && cu <= 0xDBFF;

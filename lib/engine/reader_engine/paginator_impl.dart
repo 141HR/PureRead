@@ -13,7 +13,7 @@ import '../../domain/value_objects/pagination_config.dart';
 import 'anchor_mapper.dart';
 import 'chinese_typesetting.dart';
 import 'inline_image_marker.dart';
-import 'platform_font_resolver.dart';
+import 'platform_font_resolver.dart' as platform_fonts;
 
 /// Immediate first-screen payload emitted around `priorityCharOffset` before
 /// full-chapter incremental pagination completes.
@@ -67,10 +67,10 @@ class TextPainterMetricsCache {
     this.maxCachedRunes = 4096,
     this.maxCachedTokens = 4096,
   }) : _baseStyle = TextStyle(
-         fontFamily: resolvePlatformFontFamily(config.fontFamily),
-         fontFamilyFallback: resolvePlatformFontFamilyFallback(),
+         fontFamily: platform_fonts.resolvePlatformFontFamily(config.fontFamily),
+         fontFamilyFallback: platform_fonts.resolvePlatformFontFamilyFallback(),
          fontSize: config.fontSize,
-         fontWeight: resolveFontWeight(config.fontWeightValue),
+         fontWeight: platform_fonts.resolveFontWeight(config.fontWeightValue),
          height: config.lineHeightMultiplier,
          letterSpacing: 0.0,
        ),
@@ -112,19 +112,8 @@ class TextPainterMetricsCache {
       '${config.fontWeightValue}|${config.lineHeightMultiplier}|'
       '${config.letterSpacing}';
 
-  static FontWeight resolveFontWeight(int fontWeightValue) {
-    return switch (fontWeightValue) {
-      <= 150 => FontWeight.w100,
-      <= 250 => FontWeight.w200,
-      <= 350 => FontWeight.w300,
-      <= 450 => FontWeight.w400,
-      <= 550 => FontWeight.w500,
-      <= 650 => FontWeight.w600,
-      <= 750 => FontWeight.w700,
-      <= 850 => FontWeight.w800,
-      _ => FontWeight.w900,
-    };
-  }
+  static FontWeight resolveFontWeight(int fontWeightValue) =>
+      platform_fonts.resolveFontWeight(fontWeightValue);
 
   void _measureLineMetrics() {
     _probePainter.text = TextSpan(text: '汉A', style: _baseStyle);

@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show FontWeight;
 
 /// Primary CJK UI and reading fallback font family on Windows.
 const String kWindowsPrimaryCjkFontFamily = 'Microsoft YaHei UI';
@@ -42,4 +43,20 @@ List<String>? resolvePlatformFontFamilyFallback({
   return platform == TargetPlatform.windows
       ? kWindowsCjkFontFamilyFallback
       : null;
+}
+
+/// Maps a numeric CSS/theme font weight value (`100`..`900`) to the nearest
+/// Flutter [FontWeight] constant.
+FontWeight resolveFontWeight(int fontWeightValue) {
+  return switch (fontWeightValue) {
+    <= 150 => FontWeight.w100,
+    <= 250 => FontWeight.w200,
+    <= 350 => FontWeight.w300,
+    <= 450 => FontWeight.w400,
+    <= 550 => FontWeight.w500,
+    <= 650 => FontWeight.w600,
+    <= 750 => FontWeight.w700,
+    <= 850 => FontWeight.w800,
+    _ => FontWeight.w900,
+  };
 }

@@ -496,10 +496,7 @@ class _FallbackReaderPaginator implements ReaderPaginator {
 
     final fontFamily = resolvePlatformFontFamily(config.fontFamily);
     final fontFamilyFallback = resolvePlatformFontFamilyFallback();
-    final fontWeight = FontWeight.values.firstWhere(
-      (w) => w.value == config.fontWeightValue,
-      orElse: () => FontWeight.w400,
-    );
+    final fontWeight = resolveFontWeight(config.fontWeightValue);
     final baseStyle = TextStyle(
       fontFamily: fontFamily,
       fontFamilyFallback: fontFamilyFallback,

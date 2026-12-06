@@ -71,8 +71,14 @@ class AppUpdateController extends Notifier<AppUpdateState> {
       AppRuntimeInfo runtimeInfo = AppRuntimeInfo.fallback();
       try {
         runtimeInfo = await bridge.getRuntimeInfo();
-      } catch (_) {
+      } catch (error, stackTrace) {
         // Keep safe fallback runtime info if native channel is absent.
+        developer.log(
+          'Failed to read runtime info during update initialization',
+          name: 'app_update',
+          error: error,
+          stackTrace: stackTrace,
+        );
       }
       if (!_isAlive) return;
 
@@ -106,8 +112,14 @@ class AppUpdateController extends Notifier<AppUpdateState> {
         if (customUrlSetting != null) {
           customMirrorUrl = customUrlSetting.value.trim();
         }
-      } catch (_) {
+      } catch (error, stackTrace) {
         // Preserve safe defaults if settings repository is not ready.
+        developer.log(
+          'Failed to load update preferences; using defaults',
+          name: 'app_update',
+          error: error,
+          stackTrace: stackTrace,
+        );
       }
       if (!_isAlive) return;
 
@@ -132,8 +144,14 @@ class AppUpdateController extends Notifier<AppUpdateState> {
         unawaited(
           installer.cleanupObsoleteUpdateFiles(updatesDir, runtimeInfo.version),
         );
-      } catch (_) {
+      } catch (error, stackTrace) {
         // Best-effort cleanup and notice consumption.
+        developer.log(
+          'Failed to process update cache or rollback notice',
+          name: 'app_update',
+          error: error,
+          stackTrace: stackTrace,
+        );
       }
 
       if (!_isAlive) return;
@@ -175,7 +193,14 @@ class AppUpdateController extends Notifier<AppUpdateState> {
         AppRuntimeInfo runtimeInfo = state.runtimeInfo;
         try {
           runtimeInfo = await bridge.getRuntimeInfo();
-        } catch (_) {}
+        } catch (error, stackTrace) {
+          developer.log(
+            'Failed to refresh runtime info before update check',
+            name: 'app_update',
+            error: error,
+            stackTrace: stackTrace,
+          );
+        }
         if (!_isAlive || cancelToken.isCancelled) {
           if (_isAlive && !silent && cancelToken.isCancelled) {
             state = state.copyWith(phase: AppUpdatePhase.idle, clearError: true);
@@ -213,8 +238,14 @@ class AppUpdateController extends Notifier<AppUpdateState> {
                 sums[matchedAsset.name.toLowerCase()];
           } on CancelledFailure {
             rethrow;
-          } catch (_) {
+          } catch (error, stackTrace) {
             // Handled as missing SHA-256 at download time (fail-closed).
+            developer.log(
+              'Failed to fetch SHA-256 checksums during update check',
+              name: 'app_update',
+              error: error,
+              stackTrace: stackTrace,
+            );
           }
         }
         if (!_isAlive || cancelToken.isCancelled) return null;
@@ -272,7 +303,14 @@ class AppUpdateController extends Notifier<AppUpdateState> {
                 candidateFile.deleteSync();
               }
             }
-          } catch (_) {}
+          } catch (error, stackTrace) {
+            developer.log(
+              'Failed to inspect cached update package for ${release.tagName}',
+              name: 'app_update',
+              error: error,
+              stackTrace: stackTrace,
+            );
+          }
         }
         if (!_isAlive || cancelToken.isCancelled) return null;
 
@@ -313,7 +351,13 @@ class AppUpdateController extends Notifier<AppUpdateState> {
           state = state.copyWith(phase: AppUpdatePhase.idle, clearError: true);
         }
         return null;
-      } catch (error) {
+      } catch (error, stackTrace) {
+        developer.log(
+          'Update check failed (silent=$silent)',
+          name: 'app_update',
+          error: error,
+          stackTrace: stackTrace,
+        );
         if (!_isAlive) return null;
         if (silent) {
           return null;
@@ -368,7 +412,14 @@ class AppUpdateController extends Notifier<AppUpdateState> {
             expectedSha256 = sums[asset.name] ?? sums[asset.name.toLowerCase()];
           } on CancelledFailure {
             rethrow;
-          } catch (_) {}
+          } catch (error, stackTrace) {
+            developer.log(
+              'Failed to fetch SHA-256 checksums before download',
+              name: 'app_update',
+              error: error,
+              stackTrace: stackTrace,
+            );
+          }
           if (!_isAlive || cancelToken.isCancelled) return false;
         }
 
@@ -465,7 +516,13 @@ class AppUpdateController extends Notifier<AppUpdateState> {
           statusMessage: '已取消下载',
         );
         return false;
-      } catch (error) {
+      } catch (error, stackTrace) {
+        developer.log(
+          'Update download failed',
+          name: 'app_update',
+          error: error,
+          stackTrace: stackTrace,
+        );
         if (!_isAlive) return false;
         state = state.copyWith(
           phase: AppUpdatePhase.error,
@@ -607,7 +664,13 @@ class AppUpdateController extends Notifier<AppUpdateState> {
             );
         }
         return result;
-      } catch (error) {
+      } catch (error, stackTrace) {
+        developer.log(
+          'Windows update installation failed',
+          name: 'app_update',
+          error: error,
+          stackTrace: stackTrace,
+        );
         if (!_isAlive) {
           return AppUpdateInstallResult(
             outcome: AppUpdateInstallOutcome.failed,

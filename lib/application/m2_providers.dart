@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
 import '../domain/domain.dart';
+import '../engine/source_engine/online_book_id.dart';
 import 'core_providers.dart';
 import 'reader/chapter_preload_scheduler.dart';
 
@@ -280,7 +281,10 @@ class _DefaultSourceImportExportGateway implements SourceImportExportGateway {
 
           final baseUrl = _stripFragment(rawUrl.isNotEmpty ? rawUrl : rawName);
           final name = rawName.isNotEmpty ? rawName : baseUrl;
-          final id = _stableId('legado', rawUrl.isNotEmpty ? rawUrl : name);
+          final id = derivePrefixedStableId(
+            'legado',
+            rawUrl.isNotEmpty ? rawUrl : name,
+          );
           final group = _asString(map['bookSourceGroup']).trim();
           final enabled = _asBool(map['enabled'], fallback: true);
           final weight = _asInt(map['weight'], fallback: 0);
@@ -342,7 +346,7 @@ class _DefaultSourceImportExportGateway implements SourceImportExportGateway {
     final rateLimitMs = int.tryParse(rateStr ?? '') ?? 500;
     final id = explicitId != null && explicitId.isNotEmpty
         ? explicitId
-        : _stableId('js', '$name::$baseUrl::$trimmed');
+        : derivePrefixedStableId('js', '$name::$baseUrl::$trimmed');
 
     return SourceImportResult(
       sources: <BookSource>[
@@ -459,18 +463,6 @@ class _DefaultSourceImportExportGateway implements SourceImportExportGateway {
     final value = match?.group(1)?.trim();
     if (value == null || value.isEmpty) return null;
     return value;
-  }
-
-  static String _stableId(String prefix, String raw) {
-    var hash1 = 0x811c9dc5;
-    var hash2 = 0x9e3779b9;
-    for (final unit in utf8.encode(raw)) {
-      hash1 ^= unit;
-      hash1 = (hash1 * 0x01000193) & 0x7fffffff;
-      hash2 ^= unit;
-      hash2 = (hash2 * 0x85ebca6b) & 0x7fffffff;
-    }
-    return '${prefix}_${hash1.toRadixString(16)}_${hash2.toRadixString(16)}';
   }
 }
 

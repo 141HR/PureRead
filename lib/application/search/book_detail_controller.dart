@@ -1,8 +1,7 @@
-import 'dart:convert';
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
+import '../../engine/source_engine/online_book_id.dart' as online_id;
 import '../core_providers.dart';
 import '../m2_providers.dart';
 import 'book_detail_state.dart';
@@ -36,17 +35,8 @@ class BookDetailController extends Notifier<BookDetailState> {
 
   /// Derives a URL-safe deterministic ID for an online book from its
   /// [sourceId] and [originBookUrl].
-  static String deriveOnlineBookId(String sourceId, String originBookUrl) {
-    var h1 = 0x811c9dc5;
-    var h2 = 0x9e3779b9;
-    for (final unit in utf8.encode('$sourceId::$originBookUrl')) {
-      h1 ^= unit;
-      h1 = (h1 * 0x01000193) & 0x7fffffff;
-      h2 ^= unit;
-      h2 = (h2 * 0x85ebca6b) & 0x7fffffff;
-    }
-    return 'online_${h1.toRadixString(16)}_${h2.toRadixString(16)}';
-  }
+  static String deriveOnlineBookId(String sourceId, String originBookUrl) =>
+      online_id.deriveOnlineBookId(sourceId, originBookUrl);
 
   /// Loads detail and chapter TOC preview for [book] at [initialSourceIndex].
   Future<void> loadAggregatedBook(
