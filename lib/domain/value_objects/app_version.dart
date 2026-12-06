@@ -1,6 +1,6 @@
-/// Fallback application version matching `pubspec.yaml` (`0.6.0+6`) used when
+/// Fallback application version matching `pubspec.yaml` (`0.7.0+7`) used when
 /// running in headless tests or before native package metadata is loaded.
-const String kFallbackAppVersion = '0.6.0+6';
+const String kFallbackAppVersion = '0.7.0+7';
 
 /// Immutable Semantic Versioning 2.0.0 representation for PureRead releases.
 ///

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
+### Added
+- **Android + Windows 完整应用内更新系统（适配国内无 GitHub 访问环境）**：
+  - 仅面向正式版检查与下载，提供默认关闭的「启动时静默检查更新」开关及手动路线模式切换（自动优选 / 仅官方 / 自定义镜像或代理）。
+  - 集成 Gitee 镜像（`gitee.com/rui141/PureRead`）与 `update-channel` 分支、jsDelivr 多节点 CDN 与动态/自定义加速代理容灾，自动拦截 `text/html` 登录或报错页并在后台 Isolate 以 64 KiB 分块流式校验 SHA-256。
+  - 原生闭环安装：`com.pureread.app/update` 零新增依赖原生通道，支持 Android `FileProvider` + 未知来源权限引导，以及 Windows 便携数据保留式防 Zip-Slip 解压、备份回滚与失败恢复脚本；配套 `release.yml` 自动同步 Gitee Releases 与 `update-channel`。
+- **Wave 1–5 全量工程回归测试集**：新增 108 项覆盖 SSRF/QuickJS/Gzip/解压预校验/ReDoS 隔离、阅读生命周期与控制器竞态、增量排版释放、EPUB 常驻 Worker、SQLite 批量操作、UI `.select()` 重建与流式备份、版本/主题单一真相源测试。
+
+### Changed
+- **Legado v4 书源引擎兼容性补强**：支持 `###` 真实首匹配替换、`@put`/`@get`、`evaluateHeaders`、`formatJs`、`chapterVars`、`book.*` 元数据同步、3DES/`ZEROBYTEPADDING`、`gzip`/`gunzip`、繁简转换以及安全纯 Dart Rhino 白名单前导脚本（含 2,693 条真实语料探针回归验证）。
+- **Wave 2–4 核心性能优化**：
+  - 阅读渲染：`RepaintBoundary` 与 `SliverFixedExtentList` 滚动优化、192×192 纸纹 `ui.ImageShader` 烘焙、临时/淘汰 `TextPainter` 释放与 4,096 字形样式桶缓存、`paginateChapterIncremental` 增量分页、滑块防抖落盘与翻页 `lastReadAt` 写入节流。
+  - 引擎与数据：新增常驻 `EpubIsolateWorker` 与 ZIP 中央目录按偏移单条读取并消除内联图二次解压；SQLite 保留 `schemaVersion = 1` 新增 `busy_timeout`/`cache_size` 及 `(is_pinned, last_read_at)` 复合索引、`BookRepositoryExtension` 消除书架 N+1 并批量事务删书/移组；QuickJS VM 作用域复用、`BookProvider` 32 项 LRU 缓存、选择器/DOM/CookieJar 有界 LRU 与零拷贝 `Uint8List`。
+  - 界面与备份：`DriftBackupRepository` 基于 `ZipFileEncoder`/`InputFileStream` 在 `Isolate.run` 中流式备份还原（`inspectBackup` 仅读 `manifest.json`，写入前 `.bak` 回滚）；全站详情/设置 `.select()` 精准订阅、去封面列表同步 `existsSync()` 与探索轻量探测。
+- **Wave 5 架构整理与 CI/Release 加固**：统一内置主题调色板、抽取 Windows C++ 公共纯 ASCII `Utf16FromUtf8` 工具、修正 `SHA256SUMS.txt` 格式与 Android Gradle 语义版本排序、加固 CI 原生库/`mapping.txt` 检查与 `release.yml` 令牌头传递，并对 6 个超大页面与引擎文件完成非破坏式 `part` 拆分与死代码清理。
+
+### Fixed
+- **安全与生命周期竞态系统修复**：加固 Windows 更新脚本限域与重解析点/`subst` 规范化、Android `allowBackup="false"` 与 TTS 音频焦点/唤醒锁回收、`SourceHttpClient` SSRF 防护与重定向 `Location`/同域限速保留、ReDoS Isolate 沙箱与 `FakeAsync` 定时器追踪取消、`WindowsUpdateInstaller` 先头预校验防超时落盘，以及阅读页/预加载/会话/TTS/换源/更新/测活/路由竞态与删书孤儿文件清理。
+
 ## [0.6.0] - 2026-11-26
 
 ### Added
@@ -62,7 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Drift (SQLite WAL) 9 表持久化架构及数据库升级前自动快照备份。
   - QuickJS 沙箱运行时（`qjs`）与统一 `BookProvider`（`JsPluginProvider` / `LegadoCompatProvider`）、多源聚合搜索、一键换源、4 步可视化调试台、正文净化（`ContentSanitizer`）、静默预加载与 `.pureread.zip` 本地整库备份恢复。
 
-[unreleased]: https://github.com/141HR/PureRead/compare/v0.6.0...HEAD
+[unreleased]: https://github.com/141HR/PureRead/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/141HR/PureRead/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/141HR/PureRead/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/141HR/PureRead/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/141HR/PureRead/compare/v0.3.0...v0.4.0

@@ -69,7 +69,7 @@ class AppUpdateChannelHandler(
                 appContext.packageManager.getPackageInfo(appContext.packageName, 0)
             }
 
-            val rawVersion = packageInfo.versionName?.takeIf { it.isNotBlank() } ?: "0.6.0"
+            val rawVersion = packageInfo.versionName?.takeIf { it.isNotBlank() } ?: "0.7.0"
             val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 packageInfo.longVersionCode
             } else {

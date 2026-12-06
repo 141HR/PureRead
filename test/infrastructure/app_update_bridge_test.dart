@@ -73,7 +73,10 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, null);
       final info = await bridge.getRuntimeInfo();
-      expect(info.version.canonical, '0.6.0');
+      expect(
+        info.version.canonical,
+        AppVersion.parse(kFallbackAppVersion).canonical,
+      );
       final res = await bridge.installAndroidApk('/a.apk');
       expect(res.outcome, AppUpdateInstallOutcome.unsupported);
       expect(await bridge.openExternalUrl('https://gitee.com'), isFalse);

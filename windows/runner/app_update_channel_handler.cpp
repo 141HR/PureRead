@@ -483,7 +483,7 @@ flutter::EncodableMap AppUpdateChannelHandler::BuildRuntimeInfo() const {
 #if defined(FLUTTER_VERSION)
   std::string raw_version = FLUTTER_VERSION;
 #else
-  std::string raw_version = "0.6.0";
+  std::string raw_version = "0.7.0";
 #endif
 #if defined(FLUTTER_VERSION_BUILD)
   const int64_t version_code = static_cast<int64_t>(FLUTTER_VERSION_BUILD);
