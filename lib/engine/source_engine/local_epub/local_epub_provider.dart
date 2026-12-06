@@ -14,6 +14,7 @@ import '../../../domain/value_objects/cancellation_token.dart';
 import '../../../domain/value_objects/provider_capabilities.dart';
 import '../../../domain/value_objects/source_debug_trace.dart';
 import 'epub_container_parser.dart';
+import 'epub_fragment_resolver.dart';
 import 'epub_isolate_worker.dart';
 import 'epub_models.dart';
 import 'epub_path_utils.dart';
@@ -29,12 +30,12 @@ class LocalEpubProvider implements BookProvider {
     EpubContainerParser? parser,
     EpubIsolateWorker? worker,
     this.maxCachedBookIndices = 8,
-  })  : _parser = parser,
-        _worker = worker ??
-            (parser == null
-                ? EpubIsolateWorker(retainFileHandles: false)
-                : null),
-        _ownsWorker = worker == null && parser == null;
+  }) : _parser = parser,
+       _worker = worker ??
+           (parser == null
+               ? EpubIsolateWorker(retainFileHandles: false)
+               : null),
+       _ownsWorker = worker == null && parser == null;
 
   @override
   final String providerId;
@@ -47,8 +48,8 @@ class LocalEpubProvider implements BookProvider {
   /// Returns the underlying [EpubIsolateWorker] when active.
   EpubIsolateWorker? get worker => _worker;
 
-  final LinkedHashMap<String, _CachedEpubIndex> _indexCache =
-      LinkedHashMap<String, _CachedEpubIndex>();
+  final LinkedHashMap<String, CachedEpubIndex> _indexCache =
+      LinkedHashMap<String, CachedEpubIndex>();
   final Map<String, String> _bookFilePaths = <String, String>{};
 
   @override
@@ -56,11 +57,11 @@ class LocalEpubProvider implements BookProvider {
 
   @override
   ProviderCapabilities get capabilities => const ProviderCapabilities(
-        isLocal: true,
-        supportsSearch: false,
-        supportsUpdateCheck: false,
-        supportsChangeSource: false,
-      );
+    isLocal: true,
+    supportsSearch: false,
+    supportsUpdateCheck: false,
+    supportsChangeSource: false,
+  );
 
   /// Imports a local EPUB 2/3 file at [filePath], parsing its OPF metadata,
   /// ordered chapters (NAV -> NCX -> spine fallback), deterministic content
@@ -254,19 +255,11 @@ class LocalEpubProvider implements BookProvider {
     required List<ChapterMeta> chapters,
     required ChapterMeta chapter,
     required String epubHref,
-  }) {
-    final split = EpubPathUtils.splitHref(epubHref);
-    final currentPath = EpubPathUtils.normalizeArchivePath(
-      EpubPathUtils.safeUrlDecode(split.path),
-    );
-    return _collectSubsequentFragmentsFromMeta(
-      chapters: chapters,
-      chapter: chapter,
-      currentHref: epubHref,
-      currentPath: currentPath,
-      currentFrag: split.fragment,
-    );
-  }
+  }) => EpubFragmentResolver.resolveStopFragmentsFromChapters(
+    chapters: chapters,
+    chapter: chapter,
+    epubHref: epubHref,
+  );
 
   /// Releases cached archive indices and disposes the internal
   /// [EpubIsolateWorker] if owned by this provider.
@@ -406,170 +399,28 @@ class LocalEpubProvider implements BookProvider {
     required List<ChapterMeta>? chapters,
     required String? explicitStopFragment,
   }) async {
-    if (explicitStopFragment != null &&
-        explicitStopFragment.trim().isNotEmpty) {
-      return <String>[explicitStopFragment.trim()];
-    }
-
-    final currentSplit = EpubPathUtils.splitHref(epubHref);
-    final currentPath = EpubPathUtils.normalizeArchivePath(
-      EpubPathUtils.safeUrlDecode(currentSplit.path),
+    final direct = EpubFragmentResolver.resolveDirectStopFragments(
+      epubHref: epubHref,
+      nextChapter: nextChapter,
+      chapters: chapters,
+      chapter: chapter,
+      explicitStopFragment: explicitStopFragment,
     );
-    final currentFrag = currentSplit.fragment;
-
-    if (nextChapter != null) {
-      final nextHref = nextChapter.epubHref?.trim();
-      if (nextHref != null && nextHref.isNotEmpty) {
-        final nextSplit = EpubPathUtils.splitHref(nextHref);
-        final nextPath = EpubPathUtils.normalizeArchivePath(
-          EpubPathUtils.safeUrlDecode(nextSplit.path),
-        );
-        if (nextPath.toLowerCase() == currentPath.toLowerCase() &&
-            nextSplit.fragment != null &&
-            nextSplit.fragment!.isNotEmpty &&
-            nextSplit.fragment != currentFrag) {
-          return <String>[nextSplit.fragment!];
-        }
-      }
-      return const <String>[];
-    }
-
-    if (chapters != null && chapters.isNotEmpty) {
-      return _collectSubsequentFragmentsFromMeta(
-        chapters: chapters,
-        chapter: chapter,
-        currentHref: epubHref,
-        currentPath: currentPath,
-        currentFrag: currentFrag,
-      );
+    if (direct != null) {
+      return direct;
     }
 
     // Automatically consult the cached or freshly parsed container TOC so
     // callers passing a single ChapterMeta still slice multi-anchor files.
     final cached = await _getOrLoadBookIndex(filePath, stat);
-    if (cached == null || cached.chapters.isEmpty) {
-      return const <String>[];
-    }
-
-    final resolvedCurrentPath = _resolvePathAgainstOpf(
-      currentPath,
-      cached.opfPath,
-      cached.knownArchivePaths,
+    return EpubFragmentResolver.resolveStopFragmentsFromCache(
+      cached: cached,
+      chapter: chapter,
+      epubHref: epubHref,
     );
-    final resolvedCurrentHref = (currentFrag != null && currentFrag.isNotEmpty)
-        ? '$resolvedCurrentPath#$currentFrag'
-        : resolvedCurrentPath;
-
-    var idx = -1;
-    if (chapter.chapterIndex >= 0 &&
-        chapter.chapterIndex < cached.chapters.length) {
-      final candidate = cached.chapters[chapter.chapterIndex];
-      if (candidate.epubHref.toLowerCase() ==
-          resolvedCurrentHref.toLowerCase()) {
-        idx = chapter.chapterIndex;
-      }
-    }
-    if (idx < 0) {
-      for (var i = 0; i < cached.chapters.length; i++) {
-        if (cached.chapters[i].epubHref.toLowerCase() ==
-            resolvedCurrentHref.toLowerCase()) {
-          idx = i;
-          break;
-        }
-      }
-    }
-    if (idx < 0) {
-      return const <String>[];
-    }
-
-    final stops = <String>[];
-    for (var i = idx + 1; i < cached.chapters.length; i++) {
-      final entry = cached.chapters[i];
-      if (entry.archivePath.toLowerCase() !=
-          resolvedCurrentPath.toLowerCase()) {
-        continue;
-      }
-      final frag = entry.fragment;
-      if (frag != null &&
-          frag.isNotEmpty &&
-          frag != currentFrag &&
-          !stops.contains(frag)) {
-        stops.add(frag);
-      }
-    }
-    return stops;
   }
 
-  static List<String> _collectSubsequentFragmentsFromMeta({
-    required List<ChapterMeta> chapters,
-    required ChapterMeta chapter,
-    required String currentHref,
-    required String currentPath,
-    required String? currentFrag,
-  }) {
-    var idx = -1;
-    if (chapter.chapterIndex >= 0 && chapter.chapterIndex < chapters.length) {
-      final candidate = chapters[chapter.chapterIndex];
-      if (candidate.epubHref?.trim().toLowerCase() ==
-          currentHref.toLowerCase()) {
-        idx = chapter.chapterIndex;
-      }
-    }
-    if (idx < 0) {
-      for (var i = 0; i < chapters.length; i++) {
-        if (chapters[i].epubHref?.trim().toLowerCase() ==
-            currentHref.toLowerCase()) {
-          idx = i;
-          break;
-        }
-      }
-    }
-    if (idx < 0) return const <String>[];
-
-    final stops = <String>[];
-    for (var i = idx + 1; i < chapters.length; i++) {
-      final nextHref = chapters[i].epubHref?.trim();
-      if (nextHref == null || nextHref.isEmpty) continue;
-      final split = EpubPathUtils.splitHref(nextHref);
-      final nextPath = EpubPathUtils.normalizeArchivePath(
-        EpubPathUtils.safeUrlDecode(split.path),
-      );
-      if (nextPath.toLowerCase() != currentPath.toLowerCase()) continue;
-      final frag = split.fragment;
-      if (frag != null &&
-          frag.isNotEmpty &&
-          frag != currentFrag &&
-          !stops.contains(frag)) {
-        stops.add(frag);
-      }
-    }
-    return stops;
-  }
-
-  static String _resolvePathAgainstOpf(
-    String path,
-    String opfPath,
-    Set<String> knownArchivePaths,
-  ) {
-    final lower = path.toLowerCase();
-    for (final known in knownArchivePaths) {
-      if (known.toLowerCase() == lower) {
-        return known;
-      }
-    }
-    if (opfPath.isNotEmpty) {
-      final candidate = EpubPathUtils.resolveHref(opfPath, path).archivePath;
-      final candLower = candidate.toLowerCase();
-      for (final known in knownArchivePaths) {
-        if (known.toLowerCase() == candLower) {
-          return known;
-        }
-      }
-    }
-    return path;
-  }
-
-  Future<_CachedEpubIndex?> _getOrLoadBookIndex(
+  Future<CachedEpubIndex?> _getOrLoadBookIndex(
     String filePath,
     FileStat stat,
   ) async {
@@ -586,16 +437,15 @@ class LocalEpubProvider implements BookProvider {
     final parsed = _worker != null
         ? await _worker.parseFile(filePath, extractCover: false)
         : await _parser!.parseFile(filePath, extractCover: false);
-    final cached = _rememberBookIndex(
+    return _rememberBookIndex(
       filePath: filePath,
       stat: stat,
       opfPath: parsed.opfPath,
       chapters: parsed.chapters,
     );
-    return cached;
   }
 
-  _CachedEpubIndex _rememberBookIndex({
+  CachedEpubIndex _rememberBookIndex({
     required String filePath,
     required FileStat stat,
     required String opfPath,
@@ -606,7 +456,7 @@ class LocalEpubProvider implements BookProvider {
       _bookFilePaths[bookId] = filePath;
     }
     final cacheKey = _canonicalPathKey(filePath);
-    final entry = _CachedEpubIndex(
+    final entry = CachedEpubIndex(
       fileSize: stat.size,
       modifiedMs: stat.modified.millisecondsSinceEpoch,
       opfPath: opfPath,
@@ -716,20 +566,4 @@ class LocalEpubProvider implements BookProvider {
         ((v & 0xFFFFFFFF).toRadixString(16).padLeft(8, '0'));
     return 'epub_${hex(h1)}${hex(h2)}';
   }
-}
-
-class _CachedEpubIndex {
-  const _CachedEpubIndex({
-    required this.fileSize,
-    required this.modifiedMs,
-    required this.opfPath,
-    required this.chapters,
-    required this.knownArchivePaths,
-  });
-
-  final int fileSize;
-  final int modifiedMs;
-  final String opfPath;
-  final List<EpubChapterEntry> chapters;
-  final Set<String> knownArchivePaths;
 }

@@ -1,41 +1,19 @@
 import 'dart:async';
-import 'dart:collection';
-import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
-import 'package:archive/archive.dart';
-import 'package:path/path.dart' as p;
-import 'package:xml/xml.dart';
-
 import '../../../domain/failures/app_failure.dart';
-import 'epub_container_parser.dart';
+import 'epub_isolate_worker_runtime.dart';
 import 'epub_models.dart';
-import 'epub_path_utils.dart';
 
-/// Diagnostic counters reported by [EpubIsolateWorker.debugStats].
-class EpubWorkerStats {
-  const EpubWorkerStats({
-    required this.cachedArchiveCount,
-    required this.openHandleCount,
-    required this.centralDirectoryParses,
-    required this.fileOpens,
-    required this.entryDecompressions,
-  });
-
-  final int cachedArchiveCount;
-  final int openHandleCount;
-  final int centralDirectoryParses;
-  final int fileOpens;
-  final int entryDecompressions;
-}
+export 'epub_isolate_worker_runtime.dart' show EpubWorkerStats;
 
 /// Reusable long-lived background [Isolate] worker for EPUB container parsing,
 /// chapter XHTML extraction, and embedded asset/image reads.
 ///
 /// Caches validated central-directory headers (`ZipDirectory.headers(...,
 /// files: false)`), resolved OPF paths, probed inline-image dimensions, bounded
-/// inline-image bytes, and pooled [InputFileStream] handles per EPUB path so
+/// inline-image bytes, and pooled `InputFileStream` handles per EPUB path so
 /// repeated chapter turns, in-book searches, and image loads decompress only the
 /// requested single ZIP entries without re-spawning isolates or full-decoding
 /// the archive. Call [dispose] when shutting down to close handles and kill the
@@ -79,7 +57,7 @@ class EpubIsolateWorker {
     bool extractCover = true,
   }) {
     return _dispatch<EpubParsedBook>(
-      _ParseFileTask(filePath: filePath, extractCover: extractCover),
+      EpubParseFileTask(filePath: filePath, extractCover: extractCover),
     );
   }
 
@@ -93,7 +71,7 @@ class EpubIsolateWorker {
     bool extractImages = true,
   }) {
     return _dispatch<String>(
-      _ReadChapterTask(
+      EpubReadChapterTask(
         filePath: filePath,
         epubHref: epubHref,
         stopFragment: stopFragment,
@@ -110,7 +88,7 @@ class EpubIsolateWorker {
     required String archivePath,
   }) {
     return _dispatch<Uint8List?>(
-      _ReadEntryBytesTask(filePath: filePath, archivePath: archivePath),
+      EpubReadEntryBytesTask(filePath: filePath, archivePath: archivePath),
     );
   }
 
@@ -120,15 +98,15 @@ class EpubIsolateWorker {
     if (_disposed || (_workerSendPort == null && _startFuture == null)) {
       return;
     }
-    await _dispatch<void>(_EvictFileTask(filePath: filePath));
+    await _dispatch<void>(EpubEvictFileTask(filePath: filePath));
   }
 
   /// Returns current cache and handle statistics from the worker isolate.
   Future<EpubWorkerStats> debugStats() {
-    return _dispatch<EpubWorkerStats>(const _StatsTask());
+    return _dispatch<EpubWorkerStats>(const EpubStatsTask());
   }
 
-  Future<T> _dispatch<T>(_WorkerTask task) async {
+  Future<T> _dispatch<T>(EpubWorkerTask task) async {
     if (_disposed) {
       throw StateError('EpubIsolateWorker has been disposed');
     }
@@ -142,7 +120,7 @@ class EpubIsolateWorker {
     final completer = Completer<Object?>();
     _pending[id] = completer;
 
-    workerPort.send(_WorkerRequest(id: id, task: task));
+    workerPort.send(EpubWorkerRequest(id: id, task: task));
 
     final result = await completer.future;
     return result as T;
@@ -184,7 +162,7 @@ class EpubIsolateWorker {
         }
         return;
       }
-      if (message is _WorkerResponse) {
+      if (message is EpubWorkerResponse) {
         final pending = _pending.remove(message.id);
         if (pending == null || pending.isCompleted) return;
         final error = message.error;
@@ -232,9 +210,9 @@ class EpubIsolateWorker {
     });
 
     try {
-      final isolate = await Isolate.spawn<_WorkerInit>(
-        _workerMain,
-        _WorkerInit(
+      final isolate = await Isolate.spawn<EpubWorkerInit>(
+        epubWorkerMain,
+        EpubWorkerInit(
           mainPort: replyPort.sendPort,
           maxCachedArchives: maxCachedArchives,
           maxOpenHandles: maxOpenHandles,
@@ -333,567 +311,5 @@ class EpubIsolateWorker {
     }
 
     await _resetPorts();
-  }
-}
-
-Future<void> _workerMain(_WorkerInit init) async {
-  final workerPort = ReceivePort();
-  final state = _EpubWorkerState(
-    maxCachedArchives: init.maxCachedArchives,
-    maxOpenHandles: init.maxOpenHandles,
-    maxCachedImageBytes: init.maxCachedImageBytes,
-    retainFileHandles: init.retainFileHandles,
-  );
-
-  init.mainPort.send(workerPort.sendPort);
-
-  try {
-    await for (final Object? msg in workerPort) {
-      if (msg == null) {
-        break;
-      }
-      if (msg is! _WorkerRequest) {
-        continue;
-      }
-
-      try {
-        final result = state.execute(msg.task);
-        init.mainPort.send(_WorkerResponse(id: msg.id, value: result));
-      } on AppFailure catch (failure, st) {
-        init.mainPort.send(
-          _WorkerResponse(
-            id: msg.id,
-            error: _WorkerError.fromAppFailure(failure, st),
-          ),
-        );
-      } on FileSystemException catch (e, st) {
-        init.mainPort.send(
-          _WorkerResponse(
-            id: msg.id,
-            error: _WorkerError(
-              kind: _WorkerErrorKind.fileAccess,
-              message: e.message,
-              filePath: e.path,
-              stackTrace: st.toString(),
-            ),
-          ),
-        );
-      } on ArchiveException catch (e, st) {
-        init.mainPort.send(
-          _WorkerResponse(
-            id: msg.id,
-            error: _WorkerError(
-              kind: _WorkerErrorKind.sourceParse,
-              message: 'Malformed or corrupted EPUB ZIP archive: ${e.message}',
-              step: 'detail',
-              cause: e.toString(),
-              stackTrace: st.toString(),
-            ),
-          ),
-        );
-      } on XmlException catch (e, st) {
-        init.mainPort.send(
-          _WorkerResponse(
-            id: msg.id,
-            error: _WorkerError(
-              kind: _WorkerErrorKind.sourceParse,
-              message: 'Malformed XML in EPUB package: ${e.message}',
-              step: 'detail',
-              cause: e.toString(),
-              stackTrace: st.toString(),
-            ),
-          ),
-        );
-      } on FormatException catch (e, st) {
-        init.mainPort.send(
-          _WorkerResponse(
-            id: msg.id,
-            error: _WorkerError(
-              kind: _WorkerErrorKind.sourceParse,
-              message: 'Malformed EPUB archive payload: ${e.message}',
-              step: 'detail',
-              cause: e.toString(),
-              stackTrace: st.toString(),
-            ),
-          ),
-        );
-      } on RangeError catch (e, st) {
-        init.mainPort.send(
-          _WorkerResponse(
-            id: msg.id,
-            error: _WorkerError(
-              kind: _WorkerErrorKind.sourceParse,
-              message: 'Truncated or corrupted EPUB ZIP structure: $e',
-              step: 'detail',
-              cause: e.toString(),
-              stackTrace: st.toString(),
-            ),
-          ),
-        );
-      } catch (e, st) {
-        init.mainPort.send(
-          _WorkerResponse(
-            id: msg.id,
-            error: _WorkerError(
-              kind: _WorkerErrorKind.unknown,
-              message: e.toString(),
-              stackTrace: st.toString(),
-            ),
-          ),
-        );
-      }
-    }
-  } finally {
-    state.closeAll();
-    workerPort.close();
-  }
-}
-
-class _EpubWorkerState {
-  _EpubWorkerState({
-    required int maxCachedArchives,
-    required int maxOpenHandles,
-    required this.maxCachedImageBytes,
-    required this.retainFileHandles,
-  })  : maxCachedArchives = maxCachedArchives < 1 ? 1 : maxCachedArchives,
-        maxOpenHandles = maxOpenHandles < 1 ? 1 : maxOpenHandles;
-
-  final int maxCachedArchives;
-  final int maxOpenHandles;
-  final int maxCachedImageBytes;
-  final bool retainFileHandles;
-
-  final LinkedHashMap<String, EpubZipArchiveIndex> _archives =
-      LinkedHashMap<String, EpubZipArchiveIndex>();
-  final LinkedHashMap<String, InputFileStream> _openStreams =
-      LinkedHashMap<String, InputFileStream>();
-
-  int _centralDirectoryParses = 0;
-  int _fileOpens = 0;
-  int _retiredEntryDecompressions = 0;
-
-  Object? execute(_WorkerTask task) {
-    switch (task) {
-      case _ParseFileTask():
-        return _withArchive(
-          task.filePath,
-          step: 'detail',
-          body: (index) {
-            final hash = index.cachedFileHash ??=
-                EpubPathUtils.computeFastFileHashSync(task.filePath);
-            return EpubContainerParser.parseFromZipIndex(
-              index,
-              fileHash: hash,
-              fileSizeBytes: index.fileSize,
-              extractCover: task.extractCover,
-            );
-          },
-        );
-
-      case _ReadChapterTask():
-        return _withArchive(
-          task.filePath,
-          step: 'content',
-          rule: task.epubHref,
-          body: (index) => EpubContainerParser.readChapterTextFromZipIndex(
-            index,
-            epubHref: task.epubHref,
-            stopFragment: task.stopFragment,
-            stopFragments: task.stopFragments,
-            extractImages: task.extractImages,
-          ),
-        );
-
-      case _ReadEntryBytesTask():
-        _ensureReadableFileSync(task.filePath);
-        if (task.archivePath.trim().isEmpty) return null;
-        return _withArchive(
-          task.filePath,
-          step: 'content',
-          rule: task.archivePath,
-          body: (index) => EpubContainerParser.readEntryBytesFromZipIndex(
-            index,
-            archivePath: task.archivePath,
-          ),
-        );
-
-      case _EvictFileTask():
-        _evict(_canonicalPathKey(task.filePath));
-        return null;
-
-      case _StatsTask():
-        var totalDecompressions = _retiredEntryDecompressions;
-        for (final archive in _archives.values) {
-          totalDecompressions += archive.entryDecompressionCount;
-        }
-        return EpubWorkerStats(
-          cachedArchiveCount: _archives.length,
-          openHandleCount: _openStreams.length,
-          centralDirectoryParses: _centralDirectoryParses,
-          fileOpens: _fileOpens,
-          entryDecompressions: totalDecompressions,
-        );
-    }
-  }
-
-  T _withArchive<T>(
-    String filePath, {
-    required String step,
-    String? rule,
-    required T Function(EpubZipArchiveIndex index) body,
-  }) {
-    final cacheKey = _canonicalPathKey(filePath);
-    final stat = _ensureReadableFileSync(
-      filePath,
-      onInvalid: () => _evict(cacheKey),
-    );
-    final fileSize = stat.size;
-    final modifiedMs = stat.modified.millisecondsSinceEpoch;
-
-    var cached = _archives.remove(cacheKey);
-    if (cached != null &&
-        (cached.fileSize != fileSize || cached.modifiedMs != modifiedMs)) {
-      _retiredEntryDecompressions += cached.entryDecompressionCount;
-      _closeStream(cacheKey);
-      cached = null;
-    }
-
-    InputFileStream? stream;
-    var ownsTemporaryStream = false;
-    try {
-      stream = _openStreams.remove(cacheKey);
-      if (stream == null) {
-        stream = InputFileStream(filePath);
-        _fileOpens++;
-        if (retainFileHandles) {
-          _evictOldestStreamIfNeeded();
-          _openStreams[cacheKey] = stream;
-        } else {
-          ownsTemporaryStream = true;
-        }
-      } else {
-        _openStreams[cacheKey] = stream;
-      }
-
-      if (cached == null) {
-        cached = EpubZipArchiveIndex.fromStream(
-          stream,
-          filePath: filePath,
-          fileSize: fileSize,
-          modifiedMs: modifiedMs,
-          maxCachedImageBytes: maxCachedImageBytes,
-        );
-        _centralDirectoryParses++;
-        _evictOldestArchiveIfNeeded();
-      }
-      _archives[cacheKey] = cached;
-
-      return cached.runWithStream(stream, () => body(cached!));
-    } on AppFailure {
-      if (cached == null) {
-        _evict(cacheKey);
-      }
-      rethrow;
-    } on FileSystemException catch (e, st) {
-      _evict(cacheKey);
-      throw FileAccessFailure(
-        message: 'Failed to read EPUB file: ${e.message}',
-        filePath: filePath,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on ArchiveException catch (e, st) {
-      if (cached == null) _evict(cacheKey);
-      throw SourceParseFailure(
-        message: 'Malformed or corrupted EPUB ZIP archive: ${e.message}',
-        step: step,
-        rule: rule,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on XmlException catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Malformed XML in EPUB package: ${e.message}',
-        step: step,
-        rule: rule,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on FormatException catch (e, st) {
-      throw SourceParseFailure(
-        message: 'Malformed EPUB archive payload: ${e.message}',
-        step: step,
-        rule: rule,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } on RangeError catch (e, st) {
-      if (cached == null) _evict(cacheKey);
-      throw SourceParseFailure(
-        message: 'Truncated or corrupted EPUB ZIP structure: $e',
-        step: step,
-        rule: rule,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    } finally {
-      if (ownsTemporaryStream) {
-        stream?.closeSync();
-      }
-    }
-  }
-
-  FileStat _ensureReadableFileSync(
-    String filePath, {
-    void Function()? onInvalid,
-  }) {
-    try {
-      final type = FileSystemEntity.typeSync(filePath);
-      if (type == FileSystemEntityType.notFound) {
-        onInvalid?.call();
-        throw FileAccessFailure(
-          message: 'EPUB file does not exist: $filePath',
-          filePath: filePath,
-        );
-      }
-      if (type == FileSystemEntityType.directory) {
-        onInvalid?.call();
-        throw FileAccessFailure(
-          message: 'Expected an EPUB file but found a directory: $filePath',
-          filePath: filePath,
-        );
-      }
-      return File(filePath).statSync();
-    } on FileSystemException catch (e, st) {
-      onInvalid?.call();
-      throw FileAccessFailure(
-        message: 'Cannot access EPUB file: ${e.message}',
-        filePath: filePath,
-        cause: e.toString(),
-        stackTrace: StackTrace.fromString(st.toString()),
-      );
-    }
-  }
-
-  void _evictOldestArchiveIfNeeded() {
-    while (_archives.length >= maxCachedArchives && _archives.isNotEmpty) {
-      final oldestKey = _archives.keys.first;
-      _evict(oldestKey);
-    }
-  }
-
-  void _evictOldestStreamIfNeeded() {
-    while (_openStreams.length >= maxOpenHandles && _openStreams.isNotEmpty) {
-      final oldestKey = _openStreams.keys.first;
-      _closeStream(oldestKey);
-    }
-  }
-
-  void _evict(String cacheKey) {
-    final removed = _archives.remove(cacheKey);
-    if (removed != null) {
-      _retiredEntryDecompressions += removed.entryDecompressionCount;
-    }
-    _closeStream(cacheKey);
-  }
-
-  void _closeStream(String cacheKey) {
-    final stream = _openStreams.remove(cacheKey);
-    if (stream != null) {
-      try {
-        stream.closeSync();
-      } catch (_) {
-        // Best-effort handle cleanup.
-      }
-    }
-  }
-
-  void closeAll() {
-    for (final archive in _archives.values) {
-      _retiredEntryDecompressions += archive.entryDecompressionCount;
-    }
-    _archives.clear();
-    final streams = _openStreams.values.toList(growable: false);
-    _openStreams.clear();
-    for (final stream in streams) {
-      try {
-        stream.closeSync();
-      } catch (_) {
-        // Best-effort handle cleanup on isolate shutdown.
-      }
-    }
-  }
-
-  static String _canonicalPathKey(String filePath) {
-    final normalized = p.normalize(File(filePath).absolute.path);
-    return Platform.isWindows ? normalized.toLowerCase() : normalized;
-  }
-}
-
-final class _WorkerInit {
-  const _WorkerInit({
-    required this.mainPort,
-    required this.maxCachedArchives,
-    required this.maxOpenHandles,
-    required this.maxCachedImageBytes,
-    required this.retainFileHandles,
-  });
-
-  final SendPort mainPort;
-  final int maxCachedArchives;
-  final int maxOpenHandles;
-  final int maxCachedImageBytes;
-  final bool retainFileHandles;
-}
-
-sealed class _WorkerTask {
-  const _WorkerTask();
-}
-
-final class _ParseFileTask extends _WorkerTask {
-  const _ParseFileTask({
-    required this.filePath,
-    required this.extractCover,
-  });
-
-  final String filePath;
-  final bool extractCover;
-}
-
-final class _ReadChapterTask extends _WorkerTask {
-  const _ReadChapterTask({
-    required this.filePath,
-    required this.epubHref,
-    required this.stopFragment,
-    required this.stopFragments,
-    required this.extractImages,
-  });
-
-  final String filePath;
-  final String epubHref;
-  final String? stopFragment;
-  final List<String> stopFragments;
-  final bool extractImages;
-}
-
-final class _ReadEntryBytesTask extends _WorkerTask {
-  const _ReadEntryBytesTask({
-    required this.filePath,
-    required this.archivePath,
-  });
-
-  final String filePath;
-  final String archivePath;
-}
-
-final class _EvictFileTask extends _WorkerTask {
-  const _EvictFileTask({required this.filePath});
-
-  final String filePath;
-}
-
-final class _StatsTask extends _WorkerTask {
-  const _StatsTask();
-}
-
-final class _WorkerRequest {
-  const _WorkerRequest({
-    required this.id,
-    required this.task,
-  });
-
-  final int id;
-  final _WorkerTask task;
-}
-
-final class _WorkerResponse {
-  const _WorkerResponse({
-    required this.id,
-    this.value,
-    this.error,
-  });
-
-  final int id;
-  final Object? value;
-  final _WorkerError? error;
-}
-
-enum _WorkerErrorKind { fileAccess, sourceParse, cancelled, unknown }
-
-final class _WorkerError {
-  const _WorkerError({
-    required this.kind,
-    required this.message,
-    this.filePath,
-    this.step,
-    this.rule,
-    this.sourceId,
-    this.cause,
-    required this.stackTrace,
-  });
-
-  factory _WorkerError.fromAppFailure(AppFailure failure, StackTrace st) {
-    return switch (failure) {
-      FileAccessFailure() => _WorkerError(
-          kind: _WorkerErrorKind.fileAccess,
-          message: failure.message,
-          filePath: failure.filePath,
-          cause: failure.cause?.toString(),
-          stackTrace: (failure.stackTrace ?? st).toString(),
-        ),
-      SourceParseFailure() => _WorkerError(
-          kind: _WorkerErrorKind.sourceParse,
-          message: failure.message,
-          step: failure.step,
-          rule: failure.rule,
-          sourceId: failure.sourceId,
-          cause: failure.cause?.toString(),
-          stackTrace: (failure.stackTrace ?? st).toString(),
-        ),
-      CancelledFailure() => _WorkerError(
-          kind: _WorkerErrorKind.cancelled,
-          message: failure.message,
-          stackTrace: (failure.stackTrace ?? st).toString(),
-        ),
-      _ => _WorkerError(
-          kind: _WorkerErrorKind.unknown,
-          message: failure.message,
-          stackTrace: (failure.stackTrace ?? st).toString(),
-        ),
-    };
-  }
-
-  final _WorkerErrorKind kind;
-  final String message;
-  final String? filePath;
-  final String? step;
-  final String? rule;
-  final String? sourceId;
-  final String? cause;
-  final String stackTrace;
-
-  Object toException() {
-    final st = StackTrace.fromString(stackTrace);
-    return switch (kind) {
-      _WorkerErrorKind.fileAccess => FileAccessFailure(
-          message: message,
-          filePath: filePath,
-          cause: cause,
-          stackTrace: st,
-        ),
-      _WorkerErrorKind.sourceParse => SourceParseFailure(
-          message: message,
-          step: step ?? 'detail',
-          rule: rule,
-          sourceId: sourceId,
-          cause: cause,
-          stackTrace: st,
-        ),
-      _WorkerErrorKind.cancelled => CancelledFailure(
-          message: message,
-          stackTrace: st,
-        ),
-      _WorkerErrorKind.unknown => StateError(message),
-    };
   }
 }
