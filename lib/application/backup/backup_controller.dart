@@ -3,8 +3,16 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
+import '../bookshelf/bookshelf_controller.dart';
 import '../core_providers.dart';
+import '../explore/explore_controller.dart';
 import '../reader/reader_theme_x.dart';
+import '../search/book_detail_controller.dart';
+import '../search/search_controller.dart';
+import '../source_lab/replace_rules_controller.dart';
+import '../source_lab/source_debug_controller.dart';
+import '../source_lab/sources_controller.dart';
+import '../update/app_update_controller.dart';
 import 'backup_providers.dart';
 import 'backup_state.dart';
 
@@ -271,6 +279,8 @@ class BackupController extends Notifier<BackupState> {
             : '已按覆盖模式恢复整库备份，并已自动生成恢复前数据库快照',
       );
       await refresh();
+      if (!_isAlive) return true;
+      await _refreshRelatedProvidersAfterRestore();
       return true;
     } catch (error) {
       if (!_isAlive) return false;
@@ -441,6 +451,45 @@ class BackupController extends Notifier<BackupState> {
     } catch (error) {
       if (!_isAlive) return;
       state = state.copyWith(errorMessage: _formatError(error));
+    }
+  }
+
+  Future<void> _refreshRelatedProvidersAfterRestore() async {
+    if (ref.read(contentSanitizerProvider.exists)) {
+      final sanitizer = ref.read(contentSanitizerProvider);
+      if (sanitizer case final ContentSanitizerRuleCache ruleCache) {
+        ruleCache.invalidateRules();
+      }
+    }
+    if (ref.read(bookshelfControllerProvider.exists)) {
+      await ref.read(bookshelfControllerProvider.notifier).refresh();
+      if (!_isAlive) return;
+    }
+    if (ref.read(sourcesControllerProvider.exists)) {
+      await ref.read(sourcesControllerProvider.notifier).refresh();
+      if (!_isAlive) return;
+    }
+    if (ref.read(replaceRulesControllerProvider.exists)) {
+      await ref.read(replaceRulesControllerProvider.notifier).refresh();
+      if (!_isAlive) return;
+    }
+    if (ref.read(searchControllerProvider.exists)) {
+      ref.invalidate(searchControllerProvider);
+    }
+    if (ref.read(bookDetailControllerProvider.exists)) {
+      ref.invalidate(bookDetailControllerProvider);
+    }
+    if (ref.read(exploreControllerProvider.exists)) {
+      ref.invalidate(exploreControllerProvider);
+    }
+    if (ref.read(exploreBookDetailControllerProvider.exists)) {
+      ref.invalidate(exploreBookDetailControllerProvider);
+    }
+    if (ref.read(sourceDebugControllerProvider.exists)) {
+      ref.invalidate(sourceDebugControllerProvider);
+    }
+    if (ref.read(appUpdateControllerProvider.exists)) {
+      ref.invalidate(appUpdateControllerProvider);
     }
   }
 

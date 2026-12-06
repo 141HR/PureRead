@@ -17,9 +17,16 @@ final searchControllerProvider =
 /// Orchestrates bounded concurrent multi-source search with cooperative
 /// cancellation and `(title, author)` result aggregation.
 class SearchController extends Notifier<SearchState> {
+  static const Duration _streamEmitThrottle = Duration(milliseconds: 100);
+  static final RegExp _whitespaceRe = RegExp(r'\s+');
+  static final RegExp _authorPrefixRe = RegExp(r'^作者[:：]');
+  static final RegExp _authorSuffixRe = RegExp(r'著$');
+
   bool _disposed = false;
   int _searchEpoch = 0;
   CancellationToken? _activeCancelToken;
+  Timer? _streamEmitTimer;
+  void Function()? _flushPendingEmit;
 
   bool get _isAlive => !_disposed && ref.mounted;
 
@@ -29,6 +36,7 @@ class SearchController extends Notifier<SearchState> {
     _searchEpoch = 0;
     ref.onDispose(() {
       _disposed = true;
+      _cancelActiveThrottle();
       _activeCancelToken?.cancel();
       _activeCancelToken = null;
     });
@@ -53,6 +61,7 @@ class SearchController extends Notifier<SearchState> {
       return;
     }
 
+    _cancelActiveThrottle();
     _activeCancelToken?.cancel();
     final cancelToken = CancellationToken();
     _activeCancelToken = cancelToken;
@@ -105,9 +114,49 @@ class SearchController extends Notifier<SearchState> {
     );
 
     final aggregatedMap = <String, _MutableAggregateBook>{};
+    final normalizedTitleCache = <String, String>{};
     final sourceErrors = <String, String>{};
+    var immutableErrors = const <String, String>{};
+    var errorsDirty = false;
+    final normKeyword = _normalizeTitle(keyword);
     var nextIdx = 0;
     var completedCount = 0;
+    var hasPendingEmit = false;
+
+    void emitProgressSnapshot() {
+      if (!_isAlive || epoch != _searchEpoch || cancelToken.isCancelled) {
+        return;
+      }
+      hasPendingEmit = false;
+      if (errorsDirty) {
+        immutableErrors = Map<String, String>.unmodifiable(sourceErrors);
+        errorsDirty = false;
+      }
+      state = state.copyWith(
+        completedSources: completedCount,
+        results: _buildSortedResults(aggregatedMap, normKeyword),
+        sourceErrors: immutableErrors,
+      );
+    }
+
+    _flushPendingEmit = () {
+      if (hasPendingEmit) {
+        emitProgressSnapshot();
+      }
+    };
+
+    void scheduleProgressEmit() {
+      if (_streamEmitTimer != null && _streamEmitTimer!.isActive) {
+        hasPendingEmit = true;
+        return;
+      }
+      emitProgressSnapshot();
+      _streamEmitTimer = Timer(_streamEmitThrottle, () {
+        if (hasPendingEmit) {
+          emitProgressSnapshot();
+        }
+      });
+    }
 
     Future<void> worker() async {
       while (true) {
@@ -134,7 +183,12 @@ class SearchController extends Notifier<SearchState> {
           if (!_isAlive || epoch != _searchEpoch || cancelToken.isCancelled) {
             return;
           }
-          _mergeItems(aggregatedMap, source, response.items);
+          _mergeItems(
+            aggregatedMap,
+            source,
+            response.items,
+            normalizedTitleCache,
+          );
         } on CancelledFailure {
           return;
         } catch (error) {
@@ -144,31 +198,37 @@ class SearchController extends Notifier<SearchState> {
           sourceErrors[source.name] = error is AppFailure
               ? error.message
               : error.toString();
+          errorsDirty = true;
         }
 
         completedCount++;
         if (!_isAlive || epoch != _searchEpoch || cancelToken.isCancelled) {
           return;
         }
-        state = state.copyWith(
-          completedSources: completedCount,
-          results: _buildSortedResults(aggregatedMap, keyword),
-          sourceErrors: Map<String, String>.unmodifiable(sourceErrors),
-        );
+        scheduleProgressEmit();
       }
     }
 
     final workerCount = math.min(concurrencyLimit, sources.length);
-    await Future.wait<void>(
-      List<Future<void>>.generate(workerCount, (_) => worker()),
-    );
+    try {
+      await Future.wait<void>(
+        List<Future<void>>.generate(workerCount, (_) => worker()),
+      );
+    } finally {
+      if (epoch == _searchEpoch) {
+        _cancelActiveThrottle();
+      }
+    }
 
     if (!_isAlive || epoch != _searchEpoch) return;
+    if (errorsDirty) {
+      immutableErrors = Map<String, String>.unmodifiable(sourceErrors);
+    }
     state = state.copyWith(
       isSearching: false,
       completedSources: completedCount,
-      results: _buildSortedResults(aggregatedMap, keyword),
-      sourceErrors: Map<String, String>.unmodifiable(sourceErrors),
+      results: _buildSortedResults(aggregatedMap, normKeyword),
+      sourceErrors: immutableErrors,
     );
   }
 
@@ -176,12 +236,20 @@ class SearchController extends Notifier<SearchState> {
   /// far.
   void cancelSearch() {
     if (!_isAlive) return;
+    _flushPendingEmit?.call();
+    _cancelActiveThrottle();
     _searchEpoch++;
     _activeCancelToken?.cancel();
     _activeCancelToken = null;
     if (state.isSearching) {
       state = state.copyWith(isSearching: false);
     }
+  }
+
+  void _cancelActiveThrottle() {
+    _streamEmitTimer?.cancel();
+    _streamEmitTimer = null;
+    _flushPendingEmit = null;
   }
 
   /// Highlights an aggregated result by [groupKey].
@@ -204,18 +272,24 @@ class SearchController extends Notifier<SearchState> {
     Map<String, _MutableAggregateBook> map,
     BookSource source,
     List<BookSearchItem> items,
+    Map<String, String> normalizedTitleCache,
   ) {
     for (final item in items) {
       final cleanTitle = item.title.trim();
       if (cleanTitle.isEmpty) continue;
       final cleanAuthor = item.author.trim();
-      final key = buildAggregationKey(cleanTitle, cleanAuthor);
+      final normTitle = normalizedTitleCache.putIfAbsent(
+        cleanTitle,
+        () => _normalizeTitle(cleanTitle),
+      );
+      final key = '$normTitle||${_normalizeAuthor(cleanAuthor)}';
 
       final group = map.putIfAbsent(
         key,
         () => _MutableAggregateBook(
           groupKey: key,
           title: cleanTitle,
+          normalizedTitle: normTitle,
           author: cleanAuthor,
         ),
       );
@@ -255,47 +329,48 @@ class SearchController extends Notifier<SearchState> {
 
   List<AggregatedSearchBook> _buildSortedResults(
     Map<String, _MutableAggregateBook> map,
-    String keyword,
+    String normKeyword,
   ) {
-    final normKeyword = _normalizeTitle(keyword);
-    final list = map.values.map((entry) {
+    final entries = map.values.map((entry) {
       final sortedEntries = List<AggregatedSearchSourceEntry>.of(entry.entries)
         ..sort((a, b) {
           final wCmp = b.sourceWeight.compareTo(a.sourceWeight);
           if (wCmp != 0) return wCmp;
           return a.sourceName.compareTo(b.sourceName);
         });
-      return AggregatedSearchBook(
-        groupKey: entry.groupKey,
-        title: entry.title,
-        author: entry.author,
-        coverUrl: entry.coverUrl,
-        intro: entry.intro,
-        latestChapterTitle: entry.latestChapterTitle,
-        kind: entry.kind,
-        sources: List<AggregatedSearchSourceEntry>.unmodifiable(sortedEntries),
+      final normTitle = entry.normalizedTitle;
+      return (
+        book: AggregatedSearchBook(
+          groupKey: entry.groupKey,
+          title: entry.title,
+          author: entry.author,
+          coverUrl: entry.coverUrl,
+          intro: entry.intro,
+          latestChapterTitle: entry.latestChapterTitle,
+          kind: entry.kind,
+          sources: List<AggregatedSearchSourceEntry>.unmodifiable(sortedEntries),
+        ),
+        isExact: normTitle == normKeyword,
+        startsWith: normTitle.startsWith(normKeyword),
       );
     }).toList(growable: false);
 
-    list.sort((a, b) {
-      final aExact = _normalizeTitle(a.title) == normKeyword;
-      final bExact = _normalizeTitle(b.title) == normKeyword;
-      if (aExact != bExact) return aExact ? -1 : 1;
+    entries.sort((a, b) {
+      if (a.isExact != b.isExact) return a.isExact ? -1 : 1;
+      if (a.startsWith != b.startsWith) return a.startsWith ? -1 : 1;
 
-      final aStarts = _normalizeTitle(a.title).startsWith(normKeyword);
-      final bStarts = _normalizeTitle(b.title).startsWith(normKeyword);
-      if (aStarts != bStarts) return aStarts ? -1 : 1;
-
-      final countCmp = b.sourceCount.compareTo(a.sourceCount);
+      final countCmp = b.book.sourceCount.compareTo(a.book.sourceCount);
       if (countCmp != 0) return countCmp;
 
-      final weightCmp = b.bestWeight.compareTo(a.bestWeight);
+      final weightCmp = b.book.bestWeight.compareTo(a.book.bestWeight);
       if (weightCmp != 0) return weightCmp;
 
-      return a.title.compareTo(b.title);
+      return a.book.title.compareTo(b.book.title);
     });
 
-    return List<AggregatedSearchBook>.unmodifiable(list);
+    return List<AggregatedSearchBook>.unmodifiable(
+      entries.map((entry) => entry.book),
+    );
   }
 
   static String _normalizeTitle(String raw) {
@@ -303,14 +378,14 @@ class SearchController extends Notifier<SearchState> {
         .trim()
         .replaceAll('《', '')
         .replaceAll('》', '')
-        .replaceAll(RegExp(r'\s+'), '')
+        .replaceAll(_whitespaceRe, '')
         .toLowerCase();
   }
 
   static String _normalizeAuthor(String raw) {
-    var cleaned = raw.trim().replaceAll(RegExp(r'\s+'), '');
-    cleaned = cleaned.replaceFirst(RegExp(r'^作者[:：]'), '');
-    cleaned = cleaned.replaceFirst(RegExp(r'著$'), '');
+    var cleaned = raw.trim().replaceAll(_whitespaceRe, '');
+    cleaned = cleaned.replaceFirst(_authorPrefixRe, '');
+    cleaned = cleaned.replaceFirst(_authorSuffixRe, '');
     return cleaned.toLowerCase();
   }
 }
@@ -319,11 +394,13 @@ class _MutableAggregateBook {
   _MutableAggregateBook({
     required this.groupKey,
     required this.title,
+    required this.normalizedTitle,
     required this.author,
   });
 
   final String groupKey;
   final String title;
+  final String normalizedTitle;
   final String author;
   String? coverUrl;
   String intro = '';

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
@@ -58,14 +59,14 @@ class DirectoryCacheManagementGateway implements CacheManagementGateway {
   @override
   Future<CacheStats> getCacheStats() async {
     try {
-      final chaptersUsage = await _measureDirectory(chaptersCacheDir);
-      final tempUsage = tmpCacheDir == null
-          ? (bytes: 0, count: 0)
-          : await _measureDirectory(tmpCacheDir!);
+      final measured = await _runMeasureDirectoriesInIsolate(
+        chaptersPath: chaptersCacheDir.path,
+        tmpPath: tmpCacheDir?.path,
+      );
       return CacheStats(
-        chapterCacheBytes: chaptersUsage.bytes,
-        cachedFileCount: chaptersUsage.count,
-        tempCacheBytes: tempUsage.bytes,
+        chapterCacheBytes: measured.chaptersUsage.bytes,
+        cachedFileCount: measured.chaptersUsage.count,
+        tempCacheBytes: measured.tempUsage.bytes,
       );
     } catch (error, stackTrace) {
       if (error is FileAccessFailure) rethrow;
@@ -81,10 +82,10 @@ class DirectoryCacheManagementGateway implements CacheManagementGateway {
   @override
   Future<int> clearChapterCache() async {
     try {
-      var freedBytes = await _clearDirectoryContents(chaptersCacheDir);
-      if (tmpCacheDir != null) {
-        freedBytes += await _clearDirectoryContents(tmpCacheDir!);
-      }
+      final freedBytes = await _runClearDirectoriesInIsolate(
+        chaptersPath: chaptersCacheDir.path,
+        tmpPath: tmpCacheDir?.path,
+      );
       if (onChapterCacheCleared != null) {
         await onChapterCacheCleared!();
       }
@@ -100,36 +101,67 @@ class DirectoryCacheManagementGateway implements CacheManagementGateway {
     }
   }
 
-  Future<({int bytes, int count})> _measureDirectory(Directory dir) async {
-    if (!await dir.exists()) {
+  static Future<
+    ({({int bytes, int count}) chaptersUsage, ({int bytes, int count}) tempUsage})
+  >
+  _runMeasureDirectoriesInIsolate({
+    required String chaptersPath,
+    String? tmpPath,
+  }) {
+    return Isolate.run(() {
+      final chaptersUsage = _measureDirectorySync(chaptersPath);
+      final tempUsage = tmpPath == null
+          ? (bytes: 0, count: 0)
+          : _measureDirectorySync(tmpPath);
+      return (chaptersUsage: chaptersUsage, tempUsage: tempUsage);
+    });
+  }
+
+  static Future<int> _runClearDirectoriesInIsolate({
+    required String chaptersPath,
+    String? tmpPath,
+  }) {
+    return Isolate.run(() {
+      var freed = _clearDirectoryContentsSync(chaptersPath);
+      if (tmpPath != null) {
+        freed += _clearDirectoryContentsSync(tmpPath);
+      }
+      return freed;
+    });
+  }
+
+  static ({int bytes, int count}) _measureDirectorySync(String dirPath) {
+    final dir = Directory(dirPath);
+    if (!dir.existsSync()) {
       return (bytes: 0, count: 0);
     }
     var bytes = 0;
     var count = 0;
-    await for (final entity in dir.list(recursive: true, followLinks: false)) {
+    for (final entity in dir.listSync(recursive: true, followLinks: false)) {
       if (entity is File) {
-        bytes += await entity.length();
+        bytes += entity.lengthSync();
         count++;
       }
     }
     return (bytes: bytes, count: count);
   }
 
-  Future<int> _clearDirectoryContents(Directory dir) async {
-    if (!await dir.exists()) {
+  static int _clearDirectoryContentsSync(String dirPath) {
+    final dir = Directory(dirPath);
+    if (!dir.existsSync()) {
       return 0;
     }
     var freed = 0;
-    await for (final entity in dir.list(followLinks: false)) {
+    for (final entity in dir.listSync(followLinks: false)) {
       if (entity is File) {
-        freed += await entity.length();
-        await entity.delete();
+        freed += entity.lengthSync();
+        entity.deleteSync();
       } else if (entity is Directory) {
-        final subUsage = await _measureDirectory(entity);
+        final subUsage = _measureDirectorySync(entity.path);
         freed += subUsage.bytes;
-        await entity.delete(recursive: true);
+        entity.deleteSync(recursive: true);
       } else {
-        await entity.delete(recursive: true);
+        entity.deleteSync(recursive: true);
       }
     }
     return freed;

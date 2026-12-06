@@ -346,6 +346,11 @@ class OnlineBookCover extends StatelessWidget {
     if (validUrl == null) {
       return fallback;
     }
+    final dpr = (MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0).clamp(
+      1.0,
+      3.0,
+    );
+    final cacheWidth = (width * dpr).round();
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
@@ -356,6 +361,8 @@ class OnlineBookCover extends StatelessWidget {
           validUrl,
           width: width,
           height: height,
+          cacheWidth: cacheWidth,
+          gaplessPlayback: true,
           fit: BoxFit.cover,
           // Show monogram cover while loading and whenever network/decode fails
           // so offline environments and widget tests never surface image errors.

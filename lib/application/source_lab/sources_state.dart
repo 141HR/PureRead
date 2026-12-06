@@ -44,6 +44,15 @@ class SourcesState {
 
   static final RegExp _groupSplitRe = RegExp(r'[,，;；]+');
   static final RegExp _separatorOnlyRe = RegExp(r'^[-_=~*·•—–\s]+$');
+  static final Expando<({Map<String, int> counts, List<String> groups})>
+  _groupStatsBySources =
+      Expando<({Map<String, int> counts, List<String> groups})>(
+        'sourcesGroupStats',
+      );
+  static final Expando<({int ok, int failed, int unchecked})>
+  _healthCountsBySources = Expando<({int ok, int failed, int unchecked})>(
+    'sourcesHealthCounts',
+  );
 
   /// Splits composite Legado `bookSourceGroup` strings (`"---,0206⭐,最终精简版"`)
   /// into deduplicated human-readable tags, filtering pure decorative dividers.
@@ -65,21 +74,24 @@ class SourcesState {
     return tags;
   }
 
-  /// Counts of sources belonging to each parsed group tag.
-  Map<String, int> get groupCounts {
+  ({Map<String, int> counts, List<String> groups}) _groupStats() {
+    if (sources.isEmpty) {
+      return (counts: const <String, int>{}, groups: const <String>['全部']);
+    }
+    final cached = _groupStatsBySources[sources];
+    if (cached != null) return cached;
+
     final counts = <String, int>{};
+    final tagCache = <String, List<String>>{};
     for (final s in sources) {
-      for (final tag in parseGroupTags(s.groupName)) {
+      final tags = tagCache.putIfAbsent(
+        s.groupName,
+        () => parseGroupTags(s.groupName),
+      );
+      for (final tag in tags) {
         counts[tag] = (counts[tag] ?? 0) + 1;
       }
     }
-    return counts;
-  }
-
-  /// Distinct group labels starting with `'全部'`, sorted by source count
-  /// descending (most populated groups first, `'默认'` last on ties).
-  List<String> get groups {
-    final counts = groupCounts;
     final sorted = counts.keys.toList()
       ..sort((a, b) {
         final countCmp = (counts[b] ?? 0).compareTo(counts[a] ?? 0);
@@ -88,41 +100,62 @@ class SourcesState {
         if (b == '默认' && a != '默认') return -1;
         return a.compareTo(b);
       });
-    return <String>['全部', ...sorted];
+    final computed = (
+      counts: Map<String, int>.unmodifiable(counts),
+      groups: List<String>.unmodifiable(<String>['全部', ...sorted]),
+    );
+    _groupStatsBySources[sources] = computed;
+    return computed;
   }
+
+  ({int ok, int failed, int unchecked}) _healthCounts() {
+    if (sources.isEmpty) {
+      return (ok: 0, failed: 0, unchecked: 0);
+    }
+    final cached = _healthCountsBySources[sources];
+    if (cached != null) return cached;
+
+    var ok = 0;
+    var failed = 0;
+    var unchecked = 0;
+    for (final s in sources) {
+      switch (s.lastCheckStatus) {
+        case SourceCheckStatus.ok:
+          ok++;
+        case SourceCheckStatus.error:
+          failed++;
+        case SourceCheckStatus.unknown:
+          unchecked++;
+        case SourceCheckStatus.unsupported:
+          break;
+      }
+    }
+    final computed = (ok: ok, failed: failed, unchecked: unchecked);
+    _healthCountsBySources[sources] = computed;
+    return computed;
+  }
+
+  /// Counts of sources belonging to each parsed group tag.
+  Map<String, int> get groupCounts => _groupStats().counts;
+
+  /// Distinct group labels starting with `'全部'`, sorted by source count
+  /// descending (most populated groups first, `'默认'` last on ties).
+  List<String> get groups => _groupStats().groups;
 
   /// Count of sources belonging to [groupName] (`'全部'` returns total).
   int countForGroup(String groupName) {
     if (groupName == '全部') return sources.length;
-    return groupCounts[groupName] ?? 0;
+    return _groupStats().counts[groupName] ?? 0;
   }
 
   /// Count of sources whose last health check failed or timed out.
-  int get failedCount {
-    var count = 0;
-    for (final s in sources) {
-      if (s.lastCheckStatus == SourceCheckStatus.error) count++;
-    }
-    return count;
-  }
+  int get failedCount => _healthCounts().failed;
 
   /// Count of sources whose last health check succeeded.
-  int get okCount {
-    var count = 0;
-    for (final s in sources) {
-      if (s.lastCheckStatus == SourceCheckStatus.ok) count++;
-    }
-    return count;
-  }
+  int get okCount => _healthCounts().ok;
 
   /// Count of sources not yet health-checked.
-  int get uncheckedCount {
-    var count = 0;
-    for (final s in sources) {
-      if (s.lastCheckStatus == SourceCheckStatus.unknown) count++;
-    }
-    return count;
-  }
+  int get uncheckedCount => _healthCounts().unchecked;
 
   /// Filtered and weight-sorted visible book sources.
   List<BookSource> get filteredSources {

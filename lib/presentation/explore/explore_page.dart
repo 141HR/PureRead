@@ -6,7 +6,6 @@ import 'package:go_router/go_router.dart';
 
 import '../../app/router.dart';
 import '../../application/explore/explore_controller.dart';
-import '../../application/explore/explore_state.dart';
 import '../../domain/domain.dart';
 import '../search/online_book_detail_pane.dart';
 
@@ -211,128 +210,109 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(exploreControllerProvider);
-    final detailState = ref.watch(exploreBookDetailControllerProvider);
-    final controller = ref.read(exploreControllerProvider.notifier);
-
     return LayoutBuilder(
       builder: (context, constraints) {
         final maxWidth = constraints.maxWidth;
         final isMobile = maxWidth < _mediumTwoPaneBreakpoint;
         final isDesktopThreePane = maxWidth >= _desktopThreePaneBreakpoint;
-        final showingMobileDetail =
-            isMobile &&
-            _mobileShowDetail &&
-            detailState.aggregatedBook != null;
-        final isLoadingAny =
-            state.isLoadingSources ||
-            state.isLoadingCategories ||
-            state.isLoadingBooks;
 
-        return PopScope(
-          canPop: !showingMobileDetail,
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop && showingMobileDetail) {
-              _closeMobileDetail();
-            }
-          },
-          child: Scaffold(
+        if (!isMobile) {
+          return Scaffold(
             appBar: AppBar(
-              leading: showingMobileDetail
-                  ? IconButton(
-                      tooltip: '返回榜单',
-                      onPressed: _closeMobileDetail,
-                      icon: const Icon(Icons.arrow_back),
-                    )
-                  : null,
               title: const Text('发现与排行榜'),
-              actions: [
-                if (!showingMobileDetail)
-                  IconButton(
-                    tooltip: '刷新发现书源',
-                    onPressed: state.isLoadingSources
-                        ? null
-                        : () => unawaited(
-                            controller.loadExploreSources(forceRefresh: true),
-                          ),
-                    icon: const Icon(Icons.refresh),
-                  ),
-              ],
+              actions: const [_ExploreRefreshSourcesAction()],
             ),
             body: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (isLoadingAny) const LinearProgressIndicator(minHeight: 2),
-                if (state.errorMessage != null &&
-                    state.errorMessage!.isNotEmpty)
-                  _ExploreErrorBanner(
-                    message: state.errorMessage!,
-                    onDismiss: controller.clearError,
-                  ),
+                const _ExploreTopProgressBar(),
+                const _ExploreErrorBannerSection(),
                 Expanded(
-                  child: _buildBody(
-                    state: state,
-                    isMobile: isMobile,
-                    isDesktopThreePane: isDesktopThreePane,
-                    showingMobileDetail: showingMobileDetail,
+                  child: _ExploreContentGate(
+                    onGoToSources: _goToSources,
+                    child: _buildMultiPaneBody(
+                      isDesktopThreePane: isDesktopThreePane,
+                    ),
                   ),
                 ),
               ],
             ),
+          );
+        }
+
+        return _MobileExploreScaffold(
+          mobileShowDetail: _mobileShowDetail,
+          onCloseMobileDetail: _closeMobileDetail,
+          onGoToSources: _goToSources,
+          onOpenReader: _openReader,
+          mobileContent: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _ExploreMobileSourceStrip(
+                filterController: _sourceFilterController,
+                showFilter: _showMobileSourceFilter,
+                onToggleFilter: () {
+                  setState(() {
+                    _showMobileSourceFilter = !_showMobileSourceFilter;
+                  });
+                },
+                onSelectSource: _selectSource,
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: _ExploreRankingWorkspace(
+                  categoriesExpanded: _categoriesExpanded,
+                  onToggleCategoriesExpanded: () {
+                    setState(() {
+                      _categoriesExpanded = !_categoriesExpanded;
+                    });
+                  },
+                  onSelectCategory: _selectCategory,
+                  booksScrollController: _booksScrollController,
+                  isMobile: true,
+                  onBookTap: (item) => _onBookTap(
+                    item,
+                    isMobile: true,
+                    opensSheetOnTap: false,
+                  ),
+                ),
+              ),
+            ],
           ),
         );
       },
     );
   }
 
-  Widget _buildBody({
-    required ExploreState state,
-    required bool isMobile,
-    required bool isDesktopThreePane,
-    required bool showingMobileDetail,
-  }) {
-    if (state.isLoadingSources && state.exploreSources.isEmpty) {
-      return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              CircularProgressIndicator(),
-              SizedBox(height: 12),
-              Text('正在加载支持发现功能的书源...'),
-            ],
-          ),
-        ),
-      );
-    }
-
-    if (!state.isLoadingSources && state.exploreSources.isEmpty) {
-      return _ExploreEmptySourcesView(onGoToSources: _goToSources);
-    }
-
-    if (showingMobileDetail) {
-      return OnlineBookDetailPane(
-        detailProvider: exploreBookDetailControllerProvider,
-        onOpenReader: _openReader,
-        emptyPlaceholderText: _emptyDetailPlaceholder,
-      );
-    }
-
+  Widget _buildMultiPaneBody({required bool isDesktopThreePane}) {
     if (isDesktopThreePane) {
       return Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
             width: 220,
-            child: _buildSourceSidebar(state),
+            child: _ExploreSourceSidebar(
+              filterController: _sourceFilterController,
+              onSelectSource: _selectSource,
+            ),
           ),
           const VerticalDivider(width: 1),
           Expanded(
-            child: _buildRankingWorkspace(
-              state,
+            child: _ExploreRankingWorkspace(
+              categoriesExpanded: _categoriesExpanded,
+              onToggleCategoriesExpanded: () {
+                setState(() {
+                  _categoriesExpanded = !_categoriesExpanded;
+                });
+              },
+              onSelectCategory: _selectCategory,
+              booksScrollController: _booksScrollController,
               isMobile: false,
-              opensSheetOnTap: false,
+              onBookTap: (item) => _onBookTap(
+                item,
+                isMobile: false,
+                opensSheetOnTap: false,
+              ),
             ),
           ),
           const VerticalDivider(width: 1),
@@ -348,46 +328,227 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
       );
     }
 
-    if (!isMobile) {
-      return Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SizedBox(
-            width: 200,
-            child: _buildSourceSidebar(state),
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          width: 200,
+          child: _ExploreSourceSidebar(
+            filterController: _sourceFilterController,
+            onSelectSource: _selectSource,
           ),
-          const VerticalDivider(width: 1),
-          Expanded(
-            child: _buildRankingWorkspace(
-              state,
+        ),
+        const VerticalDivider(width: 1),
+        Expanded(
+          child: _ExploreRankingWorkspace(
+            categoriesExpanded: _categoriesExpanded,
+            onToggleCategoriesExpanded: () {
+              setState(() {
+                _categoriesExpanded = !_categoriesExpanded;
+              });
+            },
+            onSelectCategory: _selectCategory,
+            booksScrollController: _booksScrollController,
+            isMobile: false,
+            onBookTap: (item) => _onBookTap(
+              item,
               isMobile: false,
               opensSheetOnTap: true,
             ),
-          ),
-        ],
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _buildMobileSourceStrip(state),
-        const Divider(height: 1),
-        Expanded(
-          child: _buildRankingWorkspace(
-            state,
-            isMobile: true,
-            opensSheetOnTap: false,
           ),
         ),
       ],
     );
   }
+}
 
-  Widget _buildSourceFilterField({required bool compact}) {
-    final controller = ref.read(exploreControllerProvider.notifier);
+class _ExploreRefreshSourcesAction extends ConsumerWidget {
+  const _ExploreRefreshSourcesAction();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isLoadingSources = ref.watch(
+      exploreControllerProvider.select((s) => s.isLoadingSources),
+    );
+    return IconButton(
+      tooltip: '刷新发现书源',
+      onPressed: isLoadingSources
+          ? null
+          : () => unawaited(
+              ref
+                  .read(exploreControllerProvider.notifier)
+                  .loadExploreSources(forceRefresh: true),
+            ),
+      icon: const Icon(Icons.refresh),
+    );
+  }
+}
+
+class _ExploreTopProgressBar extends ConsumerWidget {
+  const _ExploreTopProgressBar();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isLoadingAny = ref.watch(
+      exploreControllerProvider.select(
+        (s) => s.isLoadingSources || s.isLoadingCategories || s.isLoadingBooks,
+      ),
+    );
+    if (!isLoadingAny) {
+      return const SizedBox.shrink();
+    }
+    return const LinearProgressIndicator(minHeight: 2);
+  }
+}
+
+class _ExploreErrorBannerSection extends ConsumerWidget {
+  const _ExploreErrorBannerSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final errorMessage = ref.watch(
+      exploreControllerProvider.select((s) => s.errorMessage),
+    );
+    if (errorMessage == null || errorMessage.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return _ExploreErrorBanner(
+      message: errorMessage,
+      onDismiss: ref.read(exploreControllerProvider.notifier).clearError,
+    );
+  }
+}
+
+class _ExploreContentGate extends ConsumerWidget {
+  final VoidCallback onGoToSources;
+  final Widget child;
+
+  const _ExploreContentGate({
+    required this.onGoToSources,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final gate = ref.watch(
+      exploreControllerProvider.select(
+        (s) => (
+          isLoadingSources: s.isLoadingSources,
+          isEmptySources: s.exploreSources.isEmpty,
+        ),
+      ),
+    );
+
+    if (gate.isLoadingSources && gate.isEmptySources) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(height: 12),
+              Text('正在加载支持发现功能的书源...'),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (!gate.isLoadingSources && gate.isEmptySources) {
+      return _ExploreEmptySourcesView(onGoToSources: onGoToSources);
+    }
+
+    return child;
+  }
+}
+
+class _MobileExploreScaffold extends ConsumerWidget {
+  final bool mobileShowDetail;
+  final VoidCallback onCloseMobileDetail;
+  final VoidCallback onGoToSources;
+  final Future<void> Function({int? initialChapterIndex}) onOpenReader;
+  final Widget mobileContent;
+
+  const _MobileExploreScaffold({
+    required this.mobileShowDetail,
+    required this.onCloseMobileDetail,
+    required this.onGoToSources,
+    required this.onOpenReader,
+    required this.mobileContent,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final hasDetailBook = mobileShowDetail
+        ? ref.watch(
+            exploreBookDetailControllerProvider.select(
+              (s) => s.aggregatedBook != null,
+            ),
+          )
+        : false;
+    final showingMobileDetail = mobileShowDetail && hasDetailBook;
+
+    return PopScope(
+      canPop: !showingMobileDetail,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && showingMobileDetail) {
+          onCloseMobileDetail();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: showingMobileDetail
+              ? IconButton(
+                  tooltip: '返回榜单',
+                  onPressed: onCloseMobileDetail,
+                  icon: const Icon(Icons.arrow_back),
+                )
+              : null,
+          title: const Text('发现与排行榜'),
+          actions: [
+            if (!showingMobileDetail) const _ExploreRefreshSourcesAction(),
+          ],
+        ),
+        body: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const _ExploreTopProgressBar(),
+            const _ExploreErrorBannerSection(),
+            Expanded(
+              child: showingMobileDetail
+                  ? OnlineBookDetailPane(
+                      detailProvider: exploreBookDetailControllerProvider,
+                      onOpenReader: onOpenReader,
+                      emptyPlaceholderText:
+                          _ExplorePageState._emptyDetailPlaceholder,
+                    )
+                  : _ExploreContentGate(
+                      onGoToSources: onGoToSources,
+                      child: mobileContent,
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ExploreSourceFilterField extends ConsumerWidget {
+  final TextEditingController controller;
+  final bool compact;
+
+  const _ExploreSourceFilterField({
+    required this.controller,
+    required this.compact,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final exploreController = ref.read(exploreControllerProvider.notifier);
     return TextField(
-      controller: _sourceFilterController,
+      controller: controller,
       decoration: InputDecoration(
         hintText: '筛选书源...',
         prefixIcon: const Icon(Icons.search, size: 18),
@@ -396,28 +557,60 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
             ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
             : null,
         border: const OutlineInputBorder(),
-        suffixIcon: _sourceFilterController.text.isNotEmpty
-            ? IconButton(
-                tooltip: '清空筛选',
-                onPressed: () {
-                  _sourceFilterController.clear();
-                  controller.setSourceFilterQuery('');
-                  setState(() {});
-                },
-                icon: const Icon(Icons.close, size: 18),
-              )
-            : null,
+        suffixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
+        suffixIcon: ValueListenableBuilder<TextEditingValue>(
+          valueListenable: controller,
+          builder: (context, value, _) {
+            if (value.text.isEmpty) {
+              return const SizedBox.shrink();
+            }
+            return IconButton(
+              tooltip: '清空筛选',
+              onPressed: () {
+                controller.clear();
+                exploreController.setSourceFilterQuery('');
+              },
+              icon: const Icon(Icons.close, size: 18),
+            );
+          },
+        ),
       ),
-      onChanged: (value) {
-        controller.setSourceFilterQuery(value);
-        setState(() {});
-      },
+      onChanged: exploreController.setSourceFilterQuery,
     );
   }
+}
 
-  Widget _buildSourceSidebar(ExploreState state) {
+class _ExploreSourceSidebar extends ConsumerWidget {
+  final TextEditingController filterController;
+  final ValueChanged<String> onSelectSource;
+
+  const _ExploreSourceSidebar({
+    required this.filterController,
+    required this.onSelectSource,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
-    final sources = state.filteredSources;
+    final selected = ref.watch(
+      exploreControllerProvider.select(
+        (s) => (
+          exploreSources: s.exploreSources,
+          selectedSourceId: s.selectedSourceId,
+          sourceFilterQuery: s.sourceFilterQuery,
+        ),
+      ),
+    );
+    final query = selected.sourceFilterQuery.trim().toLowerCase();
+    final sources = query.isEmpty
+        ? selected.exploreSources
+        : selected.exploreSources
+              .where(
+                (source) =>
+                    source.name.toLowerCase().contains(query) ||
+                    source.groupName.toLowerCase().contains(query),
+              )
+              .toList(growable: false);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -427,10 +620,13 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _buildSourceFilterField(compact: false),
+              _ExploreSourceFilterField(
+                controller: filterController,
+                compact: false,
+              ),
               const SizedBox(height: 8),
               Text(
-                '发现书源 (${sources.length}/${state.exploreSources.length})',
+                '发现书源 (${sources.length}/${selected.exploreSources.length})',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.labelMedium?.copyWith(
@@ -464,7 +660,7 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
                   separatorBuilder: (_, _) => const SizedBox(height: 4),
                   itemBuilder: (context, index) {
                     final source = sources[index];
-                    final isSelected = source.id == state.selectedSourceId;
+                    final isSelected = source.id == selected.selectedSourceId;
                     return Material(
                       color: isSelected
                           ? theme.colorScheme.primaryContainer.withAlpha(140)
@@ -472,7 +668,7 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
                       borderRadius: BorderRadius.circular(10),
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
-                        onTap: () => _selectSource(source.id),
+                        onTap: () => onSelectSource(source.id),
                         child: Padding(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
@@ -530,10 +726,43 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
       ],
     );
   }
+}
 
-  Widget _buildMobileSourceStrip(ExploreState state) {
+class _ExploreMobileSourceStrip extends ConsumerWidget {
+  final TextEditingController filterController;
+  final bool showFilter;
+  final VoidCallback onToggleFilter;
+  final ValueChanged<String> onSelectSource;
+
+  const _ExploreMobileSourceStrip({
+    required this.filterController,
+    required this.showFilter,
+    required this.onToggleFilter,
+    required this.onSelectSource,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
-    final sources = state.filteredSources;
+    final selected = ref.watch(
+      exploreControllerProvider.select(
+        (s) => (
+          exploreSources: s.exploreSources,
+          selectedSourceId: s.selectedSourceId,
+          sourceFilterQuery: s.sourceFilterQuery,
+        ),
+      ),
+    );
+    final query = selected.sourceFilterQuery.trim().toLowerCase();
+    final sources = query.isEmpty
+        ? selected.exploreSources
+        : selected.exploreSources
+              .where(
+                (source) =>
+                    source.name.toLowerCase().contains(query) ||
+                    source.groupName.toLowerCase().contains(query),
+              )
+              .toList(growable: false);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
@@ -545,13 +774,9 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
               IconButton(
                 tooltip: '筛选发现书源',
                 visualDensity: VisualDensity.compact,
-                onPressed: () {
-                  setState(() {
-                    _showMobileSourceFilter = !_showMobileSourceFilter;
-                  });
-                },
+                onPressed: onToggleFilter,
                 icon: Icon(
-                  _showMobileSourceFilter || state.sourceFilterQuery.isNotEmpty
+                  showFilter || selected.sourceFilterQuery.isNotEmpty
                       ? Icons.filter_list_off
                       : Icons.filter_list,
                   size: 20,
@@ -575,12 +800,12 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
                           separatorBuilder: (_, _) => const SizedBox(width: 8),
                           itemBuilder: (context, index) {
                             final source = sources[index];
-                            final selected =
-                                source.id == state.selectedSourceId;
+                            final isSelected =
+                                source.id == selected.selectedSourceId;
                             return ChoiceChip(
                               label: Text(source.name),
-                              selected: selected,
-                              onSelected: (_) => _selectSource(source.id),
+                              selected: isSelected,
+                              onSelected: (_) => onSelectSource(source.id),
                             );
                           },
                         ),
@@ -588,55 +813,96 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
               ),
             ],
           ),
-          if (_showMobileSourceFilter || state.sourceFilterQuery.isNotEmpty) ...[
+          if (showFilter || selected.sourceFilterQuery.isNotEmpty) ...[
             const SizedBox(height: 8),
-            _buildSourceFilterField(compact: true),
+            _ExploreSourceFilterField(
+              controller: filterController,
+              compact: true,
+            ),
           ],
         ],
       ),
     );
   }
+}
 
-  Widget _buildRankingWorkspace(
-    ExploreState state, {
-    required bool isMobile,
-    required bool opensSheetOnTap,
-  }) {
+class _ExploreRankingWorkspace extends ConsumerWidget {
+  final bool categoriesExpanded;
+  final VoidCallback onToggleCategoriesExpanded;
+  final ValueChanged<ExploreCategory> onSelectCategory;
+  final ScrollController booksScrollController;
+  final bool isMobile;
+  final ValueChanged<BookSearchItem> onBookTap;
+
+  const _ExploreRankingWorkspace({
+    required this.categoriesExpanded,
+    required this.onToggleCategoriesExpanded,
+    required this.onSelectCategory,
+    required this.booksScrollController,
+    required this.isMobile,
+    required this.onBookTap,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
     final controller = ref.read(exploreControllerProvider.notifier);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _buildWorkspaceHeader(state),
-        if (_categoriesExpanded)
-          _ExploreCategoryPanel(
-            categories: state.categories,
-            selectedCategory: state.selectedCategory,
-            isLoadingCategories: state.isLoadingCategories,
+        _ExploreWorkspaceHeader(
+          categoriesExpanded: categoriesExpanded,
+          onToggleCategoriesExpanded: onToggleCategoriesExpanded,
+        ),
+        if (categoriesExpanded)
+          _ExploreCategorySection(
             maxHeight: isMobile ? 168 : 210,
-            onSelectCategory: _selectCategory,
+            onSelectCategory: onSelectCategory,
           ),
         const Divider(height: 1),
         Expanded(
           child: RefreshIndicator(
             onRefresh: controller.refreshCurrentCategory,
-            child: _buildBooksArea(
-              state,
+            child: _ExploreBooksArea(
+              booksScrollController: booksScrollController,
               isMobile: isMobile,
-              opensSheetOnTap: opensSheetOnTap,
+              onBookTap: onBookTap,
             ),
           ),
         ),
       ],
     );
   }
+}
 
-  Widget _buildWorkspaceHeader(ExploreState state) {
+class _ExploreWorkspaceHeader extends ConsumerWidget {
+  final bool categoriesExpanded;
+  final VoidCallback onToggleCategoriesExpanded;
+
+  const _ExploreWorkspaceHeader({
+    required this.categoriesExpanded,
+    required this.onToggleCategoriesExpanded,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final controller = ref.read(exploreControllerProvider.notifier);
-    final sourceName = state.selectedSource?.name ?? '发现榜单';
-    final categoryTitle = state.selectedCategory?.title ?? '未选择分类';
-    final traceSummary = _formatTraceSummary(state.lastTrace);
+    final header = ref.watch(
+      exploreControllerProvider.select(
+        (s) => (
+          sourceName: s.selectedSource?.name,
+          categoryTitle: s.selectedCategory?.title,
+          lastTrace: s.lastTrace,
+          isLoadingBooks: s.isLoadingBooks,
+          hasSelectedCategory: s.selectedCategory != null,
+          hasCategories: s.categories.isNotEmpty,
+        ),
+      ),
+    );
+    final sourceName = header.sourceName ?? '发现榜单';
+    final categoryTitle = header.categoryTitle ?? '未选择分类';
+    final traceSummary = _formatTraceSummary(header.lastTrace);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 10, 10, 6),
@@ -657,8 +923,8 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
                 if (traceSummary != null)
                   Tooltip(
                     message:
-                        state.lastTrace?.matchedPreview ??
-                        state.lastTrace?.requestUrl ??
+                        header.lastTrace?.matchedPreview ??
+                        header.lastTrace?.requestUrl ??
                         traceSummary,
                     child: Text(
                       traceSummary,
@@ -675,22 +941,18 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
           IconButton(
             tooltip: '刷新当前榜单',
             visualDensity: VisualDensity.compact,
-            onPressed: state.isLoadingBooks || state.selectedCategory == null
+            onPressed: header.isLoadingBooks || !header.hasSelectedCategory
                 ? null
                 : () => unawaited(controller.refreshCurrentCategory()),
             icon: const Icon(Icons.refresh, size: 19),
           ),
-          if (state.categories.isNotEmpty)
+          if (header.hasCategories)
             IconButton(
-              tooltip: _categoriesExpanded ? '收起分类' : '展开分类',
+              tooltip: categoriesExpanded ? '收起分类' : '展开分类',
               visualDensity: VisualDensity.compact,
-              onPressed: () {
-                setState(() {
-                  _categoriesExpanded = !_categoriesExpanded;
-                });
-              },
+              onPressed: onToggleCategoriesExpanded,
               icon: Icon(
-                _categoriesExpanded ? Icons.expand_less : Icons.expand_more,
+                categoriesExpanded ? Icons.expand_less : Icons.expand_more,
                 size: 20,
               ),
             ),
@@ -699,17 +961,80 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
     );
   }
 
-  Widget _buildBooksArea(
-    ExploreState state, {
-    required bool isMobile,
-    required bool opensSheetOnTap,
-  }) {
+  String? _formatTraceSummary(SourceDebugTrace? trace) {
+    if (trace == null) return null;
+    final parts = <String>[trace.step];
+    if (trace.httpStatus != null) {
+      parts.add('HTTP ${trace.httpStatus}');
+    }
+    parts.add('${trace.elapsedMs}ms');
+    return parts.join(' · ');
+  }
+}
+
+class _ExploreCategorySection extends ConsumerWidget {
+  final double maxHeight;
+  final ValueChanged<ExploreCategory> onSelectCategory;
+
+  const _ExploreCategorySection({
+    required this.maxHeight,
+    required this.onSelectCategory,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final data = ref.watch(
+      exploreControllerProvider.select(
+        (s) => (
+          categories: s.categories,
+          selectedCategory: s.selectedCategory,
+          isLoadingCategories: s.isLoadingCategories,
+        ),
+      ),
+    );
+    return _ExploreCategoryPanel(
+      categories: data.categories,
+      selectedCategory: data.selectedCategory,
+      isLoadingCategories: data.isLoadingCategories,
+      maxHeight: maxHeight,
+      onSelectCategory: onSelectCategory,
+    );
+  }
+}
+
+class _ExploreBooksArea extends ConsumerWidget {
+  final ScrollController booksScrollController;
+  final bool isMobile;
+  final ValueChanged<BookSearchItem> onBookTap;
+
+  const _ExploreBooksArea({
+    required this.booksScrollController,
+    required this.isMobile,
+    required this.onBookTap,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final controller = ref.read(exploreControllerProvider.notifier);
+    final data = ref.watch(
+      exploreControllerProvider.select(
+        (s) => (
+          items: s.items,
+          currentPage: s.currentPage,
+          isLoadingCategories: s.isLoadingCategories,
+          isLoadingBooks: s.isLoadingBooks,
+          isLoadingMore: s.isLoadingMore,
+          hasMore: s.hasMore,
+          hasSelectedCategory: s.selectedCategory != null,
+          hasNoClickableCategories: s.clickableCategories.isEmpty,
+        ),
+      ),
+    );
 
-    if (state.items.isEmpty) {
+    if (data.items.isEmpty) {
       final Widget emptyContent;
-      if (state.isLoadingCategories || state.isLoadingBooks) {
+      if (data.isLoadingCategories || data.isLoadingBooks) {
         emptyContent = const Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -718,7 +1043,7 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
             Text('正在加载榜单书籍...'),
           ],
         );
-      } else if (state.selectedCategory != null) {
+      } else if (data.hasSelectedCategory) {
         emptyContent = Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -744,7 +1069,7 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
         );
       } else {
         emptyContent = Text(
-          state.clickableCategories.isEmpty
+          data.hasNoClickableCategories
               ? '当前书源没有可浏览的排行榜分类'
               : '请选择上方分类查看排行榜',
           textAlign: TextAlign.center,
@@ -773,46 +1098,62 @@ class _ExplorePageState extends ConsumerState<ExplorePage> {
     }
 
     return ListView.separated(
-      controller: _booksScrollController,
+      controller: booksScrollController,
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
-      itemCount: state.items.length + 1,
+      itemCount: data.items.length + 1,
       separatorBuilder: (_, _) => const SizedBox(height: 8),
       itemBuilder: (context, index) {
-        if (index == state.items.length) {
+        if (index == data.items.length) {
           return _ExplorePaginationFooter(
-            itemCount: state.items.length,
-            currentPage: state.currentPage,
-            hasMore: state.hasMore,
-            isLoadingMore: state.isLoadingMore,
+            itemCount: data.items.length,
+            currentPage: data.currentPage,
+            hasMore: data.hasMore,
+            isLoadingMore: data.isLoadingMore,
             onLoadMore: () => unawaited(controller.loadNextPage()),
           );
         }
 
-        final item = state.items[index];
-        final isSelected = !isMobile && state.selectedBookUrl == item.bookUrl;
-        return _ExploreBookCard(
+        final item = data.items[index];
+        return _SelectableExploreBookCard(
           rank: index + 1,
           item: item,
-          isSelected: isSelected,
-          onTap: () => _onBookTap(
-            item,
-            isMobile: isMobile,
-            opensSheetOnTap: opensSheetOnTap,
-          ),
+          isMobile: isMobile,
+          onTap: () => onBookTap(item),
         );
       },
     );
   }
+}
 
-  String? _formatTraceSummary(SourceDebugTrace? trace) {
-    if (trace == null) return null;
-    final parts = <String>[trace.step];
-    if (trace.httpStatus != null) {
-      parts.add('HTTP ${trace.httpStatus}');
-    }
-    parts.add('${trace.elapsedMs}ms');
-    return parts.join(' · ');
+class _SelectableExploreBookCard extends ConsumerWidget {
+  final int rank;
+  final BookSearchItem item;
+  final bool isMobile;
+  final VoidCallback onTap;
+
+  const _SelectableExploreBookCard({
+    required this.rank,
+    required this.item,
+    required this.isMobile,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isSelected = isMobile
+        ? false
+        : ref.watch(
+            exploreControllerProvider.select(
+              (s) => s.selectedBookUrl == item.bookUrl,
+            ),
+          );
+    return _ExploreBookCard(
+      rank: rank,
+      item: item,
+      isSelected: isSelected,
+      onTap: onTap,
+    );
   }
 }
 

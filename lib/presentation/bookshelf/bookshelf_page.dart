@@ -1315,69 +1315,37 @@ class _BookActionMenu extends StatelessWidget {
   }
 }
 
-class _BookCoverArt extends StatefulWidget {
+class _BookCoverArt extends StatelessWidget {
   final Book book;
   final bool compact;
 
   const _BookCoverArt({required this.book, this.compact = false});
 
   @override
-  State<_BookCoverArt> createState() => _BookCoverArtState();
-}
-
-class _BookCoverArtState extends State<_BookCoverArt> {
-  String? _resolvedCoverPath;
-  File? _coverFile;
-
-  @override
-  void initState() {
-    super.initState();
-    _syncCoverFile();
-  }
-
-  @override
-  void didUpdateWidget(covariant _BookCoverArt oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.book.coverPath != widget.book.coverPath) {
-      _syncCoverFile();
-    }
-  }
-
-  void _syncCoverFile() {
-    final trimmed = widget.book.coverPath?.trim();
-    if (trimmed == null || trimmed.isEmpty) {
-      _resolvedCoverPath = null;
-      _coverFile = null;
-      return;
-    }
-    if (trimmed == _resolvedCoverPath) {
-      return;
-    }
-    _resolvedCoverPath = trimmed;
-    final file = File(trimmed);
-    _coverFile = file.existsSync() ? file : null;
-  }
-
-  @override
   Widget build(BuildContext context) {
     final placeholder = _buildPlaceholder();
-    final coverFile = _coverFile;
-    if (coverFile == null) {
+    final trimmed = book.coverPath?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
       return placeholder;
     }
     final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
-    final decodeWidth = ((widget.compact ? 48.0 : 190.0) * dpr).round();
+    final decodeWidth = ((compact ? 48.0 : 190.0) * dpr).round();
     return Image.file(
-      coverFile,
+      File(trimmed),
       fit: BoxFit.cover,
       cacheWidth: decodeWidth,
       gaplessPlayback: true,
+      frameBuilder: (context, child, frame, wasSynchronouslyLoaded) {
+        if (wasSynchronouslyLoaded || frame != null) {
+          return child;
+        }
+        return placeholder;
+      },
       errorBuilder: (_, _, _) => placeholder,
     );
   }
 
   Widget _buildPlaceholder() {
-    final book = widget.book;
     const palettes = <(Color, Color)>[
       (Color(0xFF4A6B53), Color(0xFF2D4433)),
       (Color(0xFF5D534A), Color(0xFF39322C)),
@@ -1407,8 +1375,8 @@ class _BookCoverArtState extends State<_BookCoverArt> {
           colors: [topColor, bottomColor],
         ),
       ),
-      padding: EdgeInsets.all(widget.compact ? 4 : 12),
-      child: widget.compact
+      padding: EdgeInsets.all(compact ? 4 : 12),
+      child: compact
           ? Center(
               child: Text(
                 book.title.isEmpty ? '书' : book.title.substring(0, 1),

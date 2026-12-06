@@ -662,18 +662,38 @@ class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final updateState = ref.watch(appUpdateControllerProvider);
+    final selected = ref.watch(
+      appUpdateControllerProvider.select(
+        (s) => (
+          phase: s.phase,
+          isBusy: s.isBusy,
+          hasUpdate: s.hasUpdate,
+          currentVersionDisplay: s.currentVersion.fullDisplay,
+          primaryAbi: s.runtimeInfo.supportedAbis.isNotEmpty
+              ? s.runtimeInfo.supportedAbis.first
+              : null,
+          releaseTag: s.release?.version.displayTag,
+          previousUpdateNotice: s.previousUpdateNotice,
+          errorMessage: s.errorMessage,
+          statusMessage: s.statusMessage,
+          mirrorMode: s.mirrorSettings.mode,
+          customMirrorUrl: s.mirrorSettings.customMirrorUrl,
+          autoCheckOnLaunch: s.autoCheckOnLaunch,
+        ),
+      ),
+    );
     final updateController = ref.read(appUpdateControllerProvider.notifier);
 
-    final persistedCustom = updateState.mirrorSettings.customMirrorUrl;
+    final persistedCustom = selected.customMirrorUrl;
     if (!_customMirrorDirty && _customMirrorController.text != persistedCustom) {
       _customMirrorController.text = persistedCustom;
     }
 
-    final abis = updateState.runtimeInfo.supportedAbis;
-    final archLabel = abis.isNotEmpty ? ' (${abis.first})' : '';
-    final versionDisplay = '${updateState.currentVersion.fullDisplay}$archLabel';
-    final isChecking = updateState.phase == AppUpdatePhase.checking;
+    final archLabel = selected.primaryAbi != null
+        ? ' (${selected.primaryAbi})'
+        : '';
+    final versionDisplay = '${selected.currentVersionDisplay}$archLabel';
+    final isChecking = selected.phase == AppUpdatePhase.checking;
 
     return _SectionCardShell(
       icon: Icons.verified_user_outlined,
@@ -698,12 +718,12 @@ class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
                 ),
               ),
               const SizedBox(width: 8),
-              if (updateState.hasUpdate && updateState.release != null)
+              if (selected.hasUpdate && selected.releaseTag != null)
                 Chip(
                   visualDensity: VisualDensity.compact,
-                  label: Text('新版本 ${updateState.release!.version.displayTag}'),
+                  label: Text('新版本 ${selected.releaseTag}'),
                 )
-              else if (updateState.phase == AppUpdatePhase.upToDate)
+              else if (selected.phase == AppUpdatePhase.upToDate)
                 const Chip(
                   visualDensity: VisualDensity.compact,
                   label: Text('已是最新'),
@@ -711,44 +731,45 @@ class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
             ],
           ),
           const SizedBox(height: 8),
-          if (updateState.previousUpdateNotice != null) ...[
+          if (selected.previousUpdateNotice != null) ...[
             _InlineUpdateBanner(
               isError: true,
-              text: updateState.previousUpdateNotice!,
+              text: selected.previousUpdateNotice!,
               onDismiss: updateController.clearMessages,
             ),
             const SizedBox(height: 8),
-          ] else if (updateState.errorMessage != null) ...[
+          ] else if (selected.errorMessage != null) ...[
             _InlineUpdateBanner(
               isError: true,
-              text: updateState.errorMessage!,
+              text: selected.errorMessage!,
               onDismiss: updateController.clearMessages,
             ),
             const SizedBox(height: 8),
-          ] else if (updateState.statusMessage != null) ...[
+          ] else if (selected.statusMessage != null) ...[
             _InlineUpdateBanner(
               isError: false,
-              text: updateState.statusMessage!,
+              text: selected.statusMessage!,
               onDismiss: updateController.clearMessages,
             ),
             const SizedBox(height: 8),
           ],
+          const _AboutDownloadProgressSection(),
           Wrap(
             spacing: 8,
             runSpacing: 8,
             children: [
-              if (updateState.hasUpdate)
+              if (selected.hasUpdate && selected.releaseTag != null)
                 FilledButton.icon(
                   onPressed: () => showAppUpdateDialog(context),
                   icon: const Icon(Icons.system_update_alt, size: 18),
                   label: Text(
-                    updateState.phase == AppUpdatePhase.readyToInstall
-                        ? '安装 ${updateState.release!.version.displayTag}'
-                        : '查看新版本 ${updateState.release!.version.displayTag}',
+                    selected.phase == AppUpdatePhase.readyToInstall
+                        ? '安装 ${selected.releaseTag}'
+                        : '查看新版本 ${selected.releaseTag}',
                   ),
                 ),
               OutlinedButton.icon(
-                onPressed: updateState.isBusy
+                onPressed: selected.isBusy
                     ? null
                     : () async {
                         final res = await updateController.checkForUpdates();
@@ -789,31 +810,27 @@ class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
             runSpacing: 8,
             children: [
               ChoiceChip(
-                selected:
-                    updateState.mirrorSettings.mode == UpdateMirrorMode.auto,
+                selected: selected.mirrorMode == UpdateMirrorMode.auto,
                 label: const Text('自动优选（Gitee / CDN / 代理）'),
-                onSelected: updateState.isBusy
+                onSelected: selected.isBusy
                     ? null
                     : (_) => updateController.setMirrorMode(
                         UpdateMirrorMode.auto,
                       ),
               ),
               ChoiceChip(
-                selected:
-                    updateState.mirrorSettings.mode ==
-                    UpdateMirrorMode.officialOnly,
+                selected: selected.mirrorMode == UpdateMirrorMode.officialOnly,
                 label: const Text('仅 GitHub 官方'),
-                onSelected: updateState.isBusy
+                onSelected: selected.isBusy
                     ? null
                     : (_) => updateController.setMirrorMode(
                         UpdateMirrorMode.officialOnly,
                       ),
               ),
               ChoiceChip(
-                selected:
-                    updateState.mirrorSettings.mode == UpdateMirrorMode.custom,
+                selected: selected.mirrorMode == UpdateMirrorMode.custom,
                 label: const Text('自定义镜像 / 代理'),
-                onSelected: updateState.isBusy
+                onSelected: selected.isBusy
                     ? null
                     : (_) => updateController.setMirrorMode(
                         UpdateMirrorMode.custom,
@@ -821,7 +838,7 @@ class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
               ),
             ],
           ),
-          if (updateState.mirrorSettings.mode == UpdateMirrorMode.custom ||
+          if (selected.mirrorMode == UpdateMirrorMode.custom ||
               persistedCustom.isNotEmpty) ...[
             const SizedBox(height: 10),
             Row(
@@ -830,7 +847,7 @@ class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
                 Expanded(
                   child: TextField(
                     controller: _customMirrorController,
-                    enabled: !updateState.isBusy,
+                    enabled: !selected.isBusy,
                     onChanged: (_) {
                       _customMirrorDirty = true;
                       if (_customMirrorError != null) {
@@ -848,7 +865,7 @@ class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
                 ),
                 const SizedBox(width: 8),
                 OutlinedButton(
-                  onPressed: updateState.isBusy
+                  onPressed: selected.isBusy
                       ? null
                       : () async {
                           final err = await updateController
@@ -872,8 +889,8 @@ class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
             contentPadding: EdgeInsets.zero,
             title: const Text('启动时静默检查更新'),
             subtitle: const Text('默认关闭；开启后仅在冷启动时静默查询正式版公开清单'),
-            value: updateState.autoCheckOnLaunch,
-            onChanged: updateState.isBusy
+            value: selected.autoCheckOnLaunch,
+            onChanged: selected.isBusy
                 ? null
                 : updateController.setAutoCheckOnLaunch,
           ),
@@ -888,6 +905,49 @@ class _AboutSectionCardState extends ConsumerState<_AboutSectionCard> {
           Text(
             '合规声明：本软件为纯本地阅读与规则解析工具，不内置任何小说内容与默认书源。',
             style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AboutDownloadProgressSection extends ConsumerWidget {
+  const _AboutDownloadProgressSection();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final progress = ref.watch(
+      appUpdateControllerProvider.select(
+        (s) => (
+          isDownloading: s.phase == AppUpdatePhase.downloading,
+          receivedBytes: s.receivedBytes,
+          totalBytes: s.totalBytes,
+          downloadFraction: s.downloadFraction,
+        ),
+      ),
+    );
+    if (!progress.isDownloading) {
+      return const SizedBox.shrink();
+    }
+    final theme = Theme.of(context);
+    final counter = progress.totalBytes > 0
+        ? '${formatByteSize(progress.receivedBytes)} / ${formatByteSize(progress.totalBytes)}'
+        : formatByteSize(progress.receivedBytes);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          LinearProgressIndicator(value: progress.downloadFraction, minHeight: 3),
+          const SizedBox(height: 4),
+          Text(
+            counter,
+            textAlign: TextAlign.end,
+            style: theme.textTheme.labelSmall?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
             ),
           ),
