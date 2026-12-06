@@ -4,7 +4,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
 import 'package:flutter/rendering.dart';
 
 import '../../application/reader/epub_image_cache.dart';
@@ -66,9 +66,13 @@ class ReaderPagePainter extends CustomPainter {
 
   static final _GlyphPainterCache _glyphCache = _GlyphPainterCache();
   static final _PaperGrainBuffers _paperGrain = _PaperGrainBuffers.generate();
+  static final _PaperGrainTileCache _paperGrainCache = _PaperGrainTileCache(
+    _paperGrain,
+  );
   static final _SpineShaderCache _spineShaderCache = _SpineShaderCache();
 
   static final Paint _bgPaint = Paint();
+  static final Paint _grainShaderPaint = Paint();
   static final Paint _warmGrainPaint = Paint()
     ..strokeWidth = 1.0
     ..strokeCap = ui.StrokeCap.round;
@@ -80,6 +84,24 @@ class ReaderPagePainter extends CustomPainter {
     ..style = PaintingStyle.stroke;
   static final Paint _spineShadowPaint = Paint();
   static final Paint _dividerPaint = Paint()..strokeWidth = 1.0;
+
+  @visibleForTesting
+  static int get debugGlyphCacheLength => _glyphCache.length;
+
+  @visibleForTesting
+  static int get debugGlyphCacheMaxEntries => _GlyphPainterCache._maxEntries;
+
+  @visibleForTesting
+  static int get debugGlyphStyleBucketCount => _glyphCache.bucketCount;
+
+  @visibleForTesting
+  static int get debugPaperGrainTileCount => _paperGrainCache.length;
+
+  @visibleForTesting
+  static void debugResetCaches() {
+    _glyphCache.clear();
+    _paperGrainCache.clear();
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -116,6 +138,28 @@ class ReaderPagePainter extends CustomPainter {
     }
 
     final topY = contentTopOffset;
+    _GlyphStyleBucket? regularBucket;
+    _GlyphStyleBucket? titleBucket;
+    _GlyphStyleBucket resolveBucket(bool isChapterTitle, TextStyle style) {
+      if (isChapterTitle) {
+        return titleBucket ??= _glyphCache.bucketFor(
+          fontFamily: effectiveFontFamily,
+          fontFamilyFallback: effectiveFontFallback,
+          fontSize: style.fontSize ?? config.fontSize,
+          fontWeight: style.fontWeight ?? FontWeight.w700,
+          height: style.height ?? config.lineHeightMultiplier,
+          color: style.color ?? textColor,
+        );
+      }
+      return regularBucket ??= _glyphCache.bucketFor(
+        fontFamily: effectiveFontFamily,
+        fontFamilyFallback: effectiveFontFallback,
+        fontSize: style.fontSize ?? config.fontSize,
+        fontWeight: style.fontWeight ?? regularWeight,
+        height: style.height ?? config.lineHeightMultiplier,
+        color: style.color ?? textColor,
+      );
+    }
 
     if (config.columnCount == 2) {
       final spreadWidth = config.columnWidth * 2 + config.columnGap;
@@ -130,6 +174,7 @@ class ReaderPagePainter extends CustomPainter {
           baseStyle: baseStyle,
           effectiveFontFamily: effectiveFontFamily,
           effectiveFontFallback: effectiveFontFallback,
+          resolveBucket: resolveBucket,
         );
       }
 
@@ -150,6 +195,7 @@ class ReaderPagePainter extends CustomPainter {
           baseStyle: baseStyle,
           effectiveFontFamily: effectiveFontFamily,
           effectiveFontFallback: effectiveFontFallback,
+          resolveBucket: resolveBucket,
         );
       }
     } else if (leftPage != null) {
@@ -161,6 +207,7 @@ class ReaderPagePainter extends CustomPainter {
         baseStyle: baseStyle,
         effectiveFontFamily: effectiveFontFamily,
         effectiveFontFallback: effectiveFontFallback,
+        resolveBucket: resolveBucket,
       );
     }
 
@@ -188,13 +235,17 @@ class ReaderPagePainter extends CustomPainter {
         textDirection: TextDirection.ltr,
         maxLines: 1,
       )..layout(maxWidth: math.max(40.0, size.width * 0.5 - 24));
-      tp.paint(
-        canvas,
-        Offset(
-          math.max(16.0, size.width - 16 - tp.width),
-          math.max(0.0, size.height - 24),
-        ),
-      );
+      try {
+        tp.paint(
+          canvas,
+          Offset(
+            math.max(16.0, size.width - 16 - tp.width),
+            math.max(0.0, size.height - 24),
+          ),
+        );
+      } finally {
+        tp.dispose();
+      }
     }
   }
 
@@ -209,19 +260,27 @@ class ReaderPagePainter extends CustomPainter {
     }
 
     final luminance = backgroundColor!.computeLuminance();
+    final _PaperGrainTier tier;
     if (luminance < 0.02) {
-      _warmGrainPaint.color = const Color(0x05FFFFFF);
-      _coolGrainPaint.color = const Color(0x03D8D0C0);
-      _fiberPaint.color = const Color(0x04FFFFFF);
+      tier = _PaperGrainTier.oled;
     } else if (luminance < 0.3) {
-      _warmGrainPaint.color = const Color(0x08FFF6E5);
-      _coolGrainPaint.color = const Color(0x0A000000);
-      _fiberPaint.color = const Color(0x06FFFFFF);
+      tier = _PaperGrainTier.dark;
     } else {
-      _warmGrainPaint.color = const Color(0x0B8C6D46);
-      _coolGrainPaint.color = const Color(0x082A3442);
-      _fiberPaint.color = const Color(0x06705C42);
+      tier = _PaperGrainTier.light;
     }
+
+    final shader = _paperGrainCache.obtain(tier);
+    if (shader != null) {
+      _grainShaderPaint.shader = shader;
+      canvas.drawRect(Offset.zero & size, _grainShaderPaint);
+      return;
+    }
+
+    // Fallback when synchronous image baking is unavailable or pending.
+    final colors = _PaperGrainTileCache.colorsForTier(tier);
+    _warmGrainPaint.color = colors.warm;
+    _coolGrainPaint.color = colors.cool;
+    _fiberPaint.color = colors.fiber;
 
     const tile = _PaperGrainBuffers.tileSize;
     final cols = (size.width / tile).ceil().clamp(0, 24);
@@ -370,6 +429,8 @@ class ReaderPagePainter extends CustomPainter {
     required TextStyle baseStyle,
     required String? effectiveFontFamily,
     required List<String>? effectiveFontFallback,
+    required _GlyphStyleBucket Function(bool isChapterTitle, TextStyle style)
+        resolveBucket,
   }) {
     final hlStart = ttsHighlightStartOffset;
     final hlEnd = ttsHighlightEndOffset;
@@ -415,8 +476,7 @@ class ReaderPagePainter extends CustomPainter {
           xOffsets: xOffsets,
           origin: Offset(origin.dx + line.x, origin.dy + line.y),
           style: lineStyle,
-          fontFamily: effectiveFontFamily,
-          fontFamilyFallback: effectiveFontFallback,
+          bucket: resolveBucket(line.isChapterTitle, lineStyle),
         );
         continue;
       }
@@ -429,7 +489,11 @@ class ReaderPagePainter extends CustomPainter {
         text: span,
         textDirection: TextDirection.ltr,
       )..layout();
-      painter.paint(canvas, Offset(origin.dx + line.x, origin.dy + line.y));
+      try {
+        painter.paint(canvas, Offset(origin.dx + line.x, origin.dy + line.y));
+      } finally {
+        painter.dispose();
+      }
     }
   }
 
@@ -583,16 +647,20 @@ class ReaderPagePainter extends CustomPainter {
         maxLines: 2,
         ellipsis: '…',
       )..layout(maxWidth: math.max(16.0, imageRect.width - 16.0));
-      canvas.save();
-      canvas.clipRRect(rrect);
-      tp.paint(
-        canvas,
-        Offset(
-          imageRect.left + (imageRect.width - tp.width) * 0.5,
-          imageRect.top + (imageRect.height - tp.height) * 0.5,
-        ),
-      );
-      canvas.restore();
+      try {
+        canvas.save();
+        canvas.clipRRect(rrect);
+        tp.paint(
+          canvas,
+          Offset(
+            imageRect.left + (imageRect.width - tp.width) * 0.5,
+            imageRect.top + (imageRect.height - tp.height) * 0.5,
+          ),
+        );
+        canvas.restore();
+      } finally {
+        tp.dispose();
+      }
     }
   }
 
@@ -602,8 +670,7 @@ class ReaderPagePainter extends CustomPainter {
     required List<double> xOffsets,
     required Offset origin,
     required TextStyle style,
-    required String? fontFamily,
-    required List<String>? fontFamilyFallback,
+    required _GlyphStyleBucket bucket,
   }) {
     var i = 0;
     final len = visibleText.length;
@@ -615,8 +682,12 @@ class ReaderPagePainter extends CustomPainter {
           text: TextSpan(text: rest, style: style),
           textDirection: TextDirection.ltr,
         )..layout();
-        final lastX = xOffsets.isNotEmpty ? xOffsets.last : 0.0;
-        tp.paint(canvas, Offset(origin.dx + lastX, origin.dy));
+        try {
+          final lastX = xOffsets.isNotEmpty ? xOffsets.last : 0.0;
+          tp.paint(canvas, Offset(origin.dx + lastX, origin.dy));
+        } finally {
+          tp.dispose();
+        }
         break;
       }
 
@@ -629,15 +700,7 @@ class ReaderPagePainter extends CustomPainter {
           : 1;
       final glyph = visibleText.substring(i, i + step);
       final xOffset = xOffsets[i];
-      final glyphPainter = _glyphCache.obtain(
-        glyph: glyph,
-        fontFamily: fontFamily,
-        fontFamilyFallback: fontFamilyFallback,
-        fontSize: style.fontSize ?? config.fontSize,
-        fontWeight: style.fontWeight ?? FontWeight.w400,
-        height: style.height ?? config.lineHeightMultiplier,
-        color: style.color ?? textColor,
-      );
+      final glyphPainter = _glyphCache.obtainFromBucket(bucket, glyph);
       glyphPainter.paint(canvas, Offset(origin.dx + xOffset, origin.dy));
       i += step;
     }
@@ -730,7 +793,11 @@ class ReaderPagePainter extends CustomPainter {
       maxLines: 1,
       ellipsis: '...',
     )..layout(maxWidth: maxWidth);
-    tp.paint(canvas, offset);
+    try {
+      tp.paint(canvas, offset);
+    } finally {
+      tp.dispose();
+    }
   }
 
   /// Trims trailing `\r` and `\n` characters preserved in [LayoutLine.text]
@@ -914,9 +981,177 @@ class _SpineShaderCache {
   }
 }
 
-class _GlyphKey {
-  const _GlyphKey({
-    required this.glyph,
+enum _PaperGrainTier { oled, dark, light }
+
+class _BakedPaperGrain {
+  const _BakedPaperGrain({required this.image, required this.shader});
+
+  final ui.Image image;
+  final ui.ImageShader shader;
+
+  void dispose() {
+    shader.dispose();
+    image.dispose();
+  }
+}
+
+class _PaperGrainTileCache {
+  _PaperGrainTileCache(this._buffers);
+
+  static const int _maxTiles = 3;
+  static const int _tilePixels = 192;
+  static final Float64List _identityMatrix4 = Float64List.fromList(<double>[
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+  ]);
+
+  final _PaperGrainBuffers _buffers;
+  final LinkedHashMap<_PaperGrainTier, _BakedPaperGrain> _tiles =
+      LinkedHashMap<_PaperGrainTier, _BakedPaperGrain>();
+  final Set<_PaperGrainTier> _pendingAsync = <_PaperGrainTier>{};
+
+  int get length => _tiles.length;
+
+  static ({Color warm, Color cool, Color fiber}) colorsForTier(
+    _PaperGrainTier tier,
+  ) {
+    return switch (tier) {
+      _PaperGrainTier.oled => (
+        warm: const Color(0x05FFFFFF),
+        cool: const Color(0x03D8D0C0),
+        fiber: const Color(0x04FFFFFF),
+      ),
+      _PaperGrainTier.dark => (
+        warm: const Color(0x08FFF6E5),
+        cool: const Color(0x0A000000),
+        fiber: const Color(0x06FFFFFF),
+      ),
+      _PaperGrainTier.light => (
+        warm: const Color(0x0B8C6D46),
+        cool: const Color(0x082A3442),
+        fiber: const Color(0x06705C42),
+      ),
+    };
+  }
+
+  ui.ImageShader? obtain(_PaperGrainTier tier) {
+    final existing = _tiles.remove(tier);
+    if (existing != null) {
+      _tiles[tier] = existing;
+      return existing.shader;
+    }
+
+    final colors = colorsForTier(tier);
+    final recorder = ui.PictureRecorder();
+    final tileCanvas = Canvas(
+      recorder,
+      Rect.fromLTWH(
+        0.0,
+        0.0,
+        _tilePixels.toDouble(),
+        _tilePixels.toDouble(),
+      ),
+    );
+    tileCanvas.drawRawPoints(
+      ui.PointMode.points,
+      _buffers.warmSpecks,
+      Paint()
+        ..strokeWidth = 1.0
+        ..strokeCap = ui.StrokeCap.round
+        ..color = colors.warm,
+    );
+    tileCanvas.drawRawPoints(
+      ui.PointMode.points,
+      _buffers.coolSpecks,
+      Paint()
+        ..strokeWidth = 1.0
+        ..strokeCap = ui.StrokeCap.round
+        ..color = colors.cool,
+    );
+    tileCanvas.drawRawPoints(
+      ui.PointMode.lines,
+      _buffers.fiberLines,
+      Paint()
+        ..strokeWidth = 0.65
+        ..style = PaintingStyle.stroke
+        ..color = colors.fiber,
+    );
+    final picture = recorder.endRecording();
+
+    try {
+      final image = picture.toImageSync(_tilePixels, _tilePixels);
+      picture.dispose();
+      final entry = _createBakedTile(image);
+      _put(tier, entry);
+      return entry.shader;
+    } catch (_) {
+      if (_pendingAsync.add(tier)) {
+        unawaited(
+          picture
+              .toImage(_tilePixels, _tilePixels)
+              .then((image) {
+                _pendingAsync.remove(tier);
+                picture.dispose();
+                _put(tier, _createBakedTile(image));
+              })
+              .catchError((_) {
+                _pendingAsync.remove(tier);
+                picture.dispose();
+              }),
+        );
+      } else {
+        picture.dispose();
+      }
+      return null;
+    }
+  }
+
+  _BakedPaperGrain _createBakedTile(ui.Image image) {
+    final shader = ui.ImageShader(
+      image,
+      ui.TileMode.repeated,
+      ui.TileMode.repeated,
+      _identityMatrix4,
+      filterQuality: ui.FilterQuality.low,
+    );
+    return _BakedPaperGrain(image: image, shader: shader);
+  }
+
+  void _put(_PaperGrainTier tier, _BakedPaperGrain entry) {
+    final old = _tiles.remove(tier);
+    old?.dispose();
+    while (_tiles.length >= _maxTiles && _tiles.isNotEmpty) {
+      final evicted = _tiles.remove(_tiles.keys.first);
+      evicted?.dispose();
+    }
+    _tiles[tier] = entry;
+  }
+
+  void clear() {
+    for (final entry in _tiles.values) {
+      entry.dispose();
+    }
+    _tiles.clear();
+    _pendingAsync.clear();
+  }
+}
+
+class _GlyphStyleKey {
+  const _GlyphStyleKey({
     required this.fontFamily,
     required this.fontFamilyFallback,
     required this.fontSize,
@@ -925,7 +1160,6 @@ class _GlyphKey {
     required this.colorArgb,
   });
 
-  final String glyph;
   final String? fontFamily;
   final List<String>? fontFamilyFallback;
   final double fontSize;
@@ -936,9 +1170,8 @@ class _GlyphKey {
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is _GlyphKey &&
+      other is _GlyphStyleKey &&
           runtimeType == other.runtimeType &&
-          glyph == other.glyph &&
           fontFamily == other.fontFamily &&
           listEquals(fontFamilyFallback, other.fontFamilyFallback) &&
           fontSize == other.fontSize &&
@@ -948,7 +1181,6 @@ class _GlyphKey {
 
   @override
   int get hashCode => Object.hash(
-    glyph,
     fontFamily,
     Object.hashAll(fontFamilyFallback ?? const <String>[]),
     fontSize,
@@ -958,13 +1190,44 @@ class _GlyphKey {
   );
 }
 
-class _GlyphPainterCache {
-  static const int _maxEntries = 1024;
-  final LinkedHashMap<_GlyphKey, TextPainter> _entries =
-      LinkedHashMap<_GlyphKey, TextPainter>();
+class _GlyphStyleBucket {
+  const _GlyphStyleBucket({required this.id, required this.style});
 
-  TextPainter obtain({
-    required String glyph,
+  final int id;
+  final TextStyle style;
+}
+
+class _BucketedGlyphKey {
+  const _BucketedGlyphKey(this.bucketId, this.glyph);
+
+  final int bucketId;
+  final String glyph;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _BucketedGlyphKey &&
+          bucketId == other.bucketId &&
+          glyph == other.glyph;
+
+  @override
+  int get hashCode => Object.hash(bucketId, glyph);
+}
+
+class _GlyphPainterCache {
+  static const int _maxEntries = 4096;
+  static const int _maxBuckets = 32;
+
+  int _nextBucketId = 1;
+  final LinkedHashMap<_GlyphStyleKey, _GlyphStyleBucket> _buckets =
+      LinkedHashMap<_GlyphStyleKey, _GlyphStyleBucket>();
+  final LinkedHashMap<_BucketedGlyphKey, TextPainter> _entries =
+      LinkedHashMap<_BucketedGlyphKey, TextPainter>();
+
+  int get length => _entries.length;
+  int get bucketCount => _buckets.length;
+
+  _GlyphStyleBucket bucketFor({
     required String? fontFamily,
     required List<String>? fontFamilyFallback,
     required double fontSize,
@@ -972,8 +1235,7 @@ class _GlyphPainterCache {
     required double height,
     required Color color,
   }) {
-    final key = _GlyphKey(
-      glyph: glyph,
+    final styleKey = _GlyphStyleKey(
       fontFamily: fontFamily,
       fontFamilyFallback: fontFamilyFallback,
       fontSize: fontSize,
@@ -981,6 +1243,36 @@ class _GlyphPainterCache {
       height: height,
       colorArgb: color.toARGB32(),
     );
+    final existing = _buckets.remove(styleKey);
+    if (existing != null) {
+      _buckets[styleKey] = existing;
+      return existing;
+    }
+
+    while (_buckets.length >= _maxBuckets && _buckets.isNotEmpty) {
+      final evictedBucket = _buckets.remove(_buckets.keys.first);
+      if (evictedBucket != null) {
+        _evictBucketEntries(evictedBucket.id);
+      }
+    }
+
+    final bucket = _GlyphStyleBucket(
+      id: _nextBucketId++,
+      style: TextStyle(
+        fontFamily: fontFamily,
+        fontFamilyFallback: fontFamilyFallback,
+        fontSize: fontSize,
+        fontWeight: fontWeight,
+        height: height,
+        color: color,
+      ),
+    );
+    _buckets[styleKey] = bucket;
+    return bucket;
+  }
+
+  TextPainter obtainFromBucket(_GlyphStyleBucket bucket, String glyph) {
+    final key = _BucketedGlyphKey(bucket.id, glyph);
     final existing = _entries.remove(key);
     if (existing != null) {
       _entries[key] = existing;
@@ -988,24 +1280,32 @@ class _GlyphPainterCache {
     }
 
     final painter = TextPainter(
-      text: TextSpan(
-        text: glyph,
-        style: TextStyle(
-          fontFamily: fontFamily,
-          fontFamilyFallback: fontFamilyFallback,
-          fontSize: fontSize,
-          fontWeight: fontWeight,
-          height: height,
-          color: color,
-        ),
-      ),
+      text: TextSpan(text: glyph, style: bucket.style),
       textDirection: TextDirection.ltr,
     )..layout();
 
-    if (_entries.length >= _maxEntries) {
-      _entries.remove(_entries.keys.first);
+    while (_entries.length >= _maxEntries && _entries.isNotEmpty) {
+      final evicted = _entries.remove(_entries.keys.first);
+      evicted?.dispose();
     }
     _entries[key] = painter;
     return painter;
+  }
+
+  void _evictBucketEntries(int bucketId) {
+    final keysToRemove = _entries.keys
+        .where((k) => k.bucketId == bucketId)
+        .toList(growable: false);
+    for (final k in keysToRemove) {
+      _entries.remove(k)?.dispose();
+    }
+  }
+
+  void clear() {
+    for (final entry in _entries.values) {
+      entry.dispose();
+    }
+    _entries.clear();
+    _buckets.clear();
   }
 }

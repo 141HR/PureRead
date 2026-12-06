@@ -49,7 +49,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
   final FocusNode _focusNode = FocusNode(debugLabel: 'ReaderCanvasFocus');
 
   Size? _lastReportedCanvasSize;
-  double? _pendingSeekRatio;
+  final ValueNotifier<double?> _pendingSeekRatio = ValueNotifier<double?>(null);
   bool _isSearchSheetOpen = false;
 
   AutoReadController? _autoReadController;
@@ -91,6 +91,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     _ttsHost = null;
     _platformBridge = null;
     _sessionController = null;
+    _pendingSeekRatio.dispose();
     _focusNode.dispose();
     super.dispose();
   }
@@ -165,7 +166,17 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     final controller = ref.read(
       readerSessionControllerProvider(widget.bookId).notifier,
     );
-    final ttsState = ref.watch(ttsControllerProvider);
+    final ttsView = ref.watch(
+      ttsControllerProvider.select(
+        (s) => (
+          status: s.status,
+          bookId: s.bookId,
+          isActive: s.isActive,
+          speakingChapterIndex: s.speakingChapterIndex,
+          activeHighlightRange: s.activeHighlightRange,
+        ),
+      ),
+    );
     final ttsController = ref.read(ttsControllerProvider.notifier);
     final autoReadState = ref.watch(autoReadControllerProvider);
     final autoReadController = ref.read(autoReadControllerProvider.notifier);
@@ -184,12 +195,17 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     final colorScheme = Theme.of(context).colorScheme;
     final showTtsBar =
         !state.showOverlay &&
-        ttsState.status != TtsStatus.idle &&
-        (ttsState.bookId == null || ttsState.bookId == widget.bookId);
+        ttsView.status != TtsStatus.idle &&
+        (ttsView.bookId == null || ttsView.bookId == widget.bookId);
     final showAutoReadBar =
         !state.showOverlay &&
         autoReadState.isActive &&
         autoReadState.showControls;
+    final ttsHighlightRange = ttsView.bookId == widget.bookId
+        ? ttsView.activeHighlightRange
+        : null;
+    final isTtsActiveForBook =
+        ttsView.isActive && ttsView.bookId == widget.bookId;
 
     final Widget canvasShell = Focus(
       focusNode: _focusNode,
@@ -202,7 +218,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
             context,
             state: state,
             controller: controller,
-            ttsState: ttsState,
+            ttsSpeakingChapterIndex: ttsView.speakingChapterIndex,
+            ttsHighlightRange: ttsHighlightRange,
             autoReadState: autoReadState,
             autoReadController: autoReadController,
             imageCache: imageCache,
@@ -215,24 +232,31 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
               left: 0,
               right: 0,
               bottom: 0,
-              child: ReaderTtsBar(
-                state: ttsState,
-                readerTheme: activeTheme,
-                onTogglePlayPause: () =>
-                    unawaited(ttsController.togglePlayPause()),
-                onPrevSentence: () => unawaited(ttsController.prevSentence()),
-                onNextSentence: () => unawaited(ttsController.nextSentence()),
-                onOpenSettings: () {
-                  unawaited(ttsController.refreshEnginesAndVoices());
-                  unawaited(ReaderTtsSettingsSheet.show(context));
-                },
-                onStop: () => unawaited(ttsController.stop()),
-                onJumpBack: () =>
-                    unawaited(ttsController.jumpBackToSpeakingPosition()),
-                onToggleCollapse: ttsController.toggleBarCollapsed,
-                onSpeedTap: () {
-                  unawaited(ttsController.refreshEnginesAndVoices());
-                  unawaited(ReaderTtsSettingsSheet.show(context));
+              child: Consumer(
+                builder: (context, barRef, _) {
+                  final latestTtsState = barRef.watch(ttsControllerProvider);
+                  return ReaderTtsBar(
+                    state: latestTtsState,
+                    readerTheme: activeTheme,
+                    onTogglePlayPause: () =>
+                        unawaited(ttsController.togglePlayPause()),
+                    onPrevSentence: () =>
+                        unawaited(ttsController.prevSentence()),
+                    onNextSentence: () =>
+                        unawaited(ttsController.nextSentence()),
+                    onOpenSettings: () {
+                      unawaited(ttsController.refreshEnginesAndVoices());
+                      unawaited(ReaderTtsSettingsSheet.show(context));
+                    },
+                    onStop: () => unawaited(ttsController.stop()),
+                    onJumpBack: () =>
+                        unawaited(ttsController.jumpBackToSpeakingPosition()),
+                    onToggleCollapse: ttsController.toggleBarCollapsed,
+                    onSpeedTap: () {
+                      unawaited(ttsController.refreshEnginesAndVoices());
+                      unawaited(ReaderTtsSettingsSheet.show(context));
+                    },
+                  );
                 },
               ),
             )
@@ -276,7 +300,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
               context,
               state,
               controller,
-              ttsState: ttsState,
+              isTtsActiveForBook: isTtsActiveForBook,
               autoReadState: autoReadState,
             ),
           ],
@@ -308,7 +332,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     BuildContext context, {
     required ReaderSessionState state,
     required ReaderSessionController controller,
-    required TtsState ttsState,
+    required int ttsSpeakingChapterIndex,
+    required (int start, int end)? ttsHighlightRange,
     required AutoReadState autoReadState,
     required AutoReadController autoReadController,
     required EpubImageCache imageCache,
@@ -347,9 +372,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
       );
     }
 
-    final highlightRange = ttsState.bookId == widget.bookId
-        ? ttsState.activeHighlightRange
-        : null;
     final colorScheme = Theme.of(context).colorScheme;
     final ttsHighlightColor = colorScheme.primary.withAlpha(
       state.activeTheme.isDark ? 72 : 44,
@@ -378,70 +400,65 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                     state.activeTheme,
                   ).config;
 
-              return ListenableBuilder(
-                listenable: imageCache,
-                builder: (context, _) {
-                  return ReaderPageTurnView(
-                    mode: state.activeTheme.pageTurnMode,
-                    columnCount: state.columnCount,
-                    config: config,
-                    pages: state.currentPages,
-                    currentPageIndex: state.currentPageIndex,
-                    currentChapterIndex: state.currentChapterIndex,
-                    canGoPrev: state.canGoPrev,
-                    canGoNext: state.canGoNext,
-                    backgroundColor: bgColor,
-                    textColor: fgColor,
-                    secondaryTextColor: secondaryColor,
-                    dividerColor: secondaryColor.withAlpha(46),
-                    showOverlay: state.showOverlay,
-                    onNextPage: controller.nextPage,
-                    onPrevPage: controller.prevPage,
-                    onToggleOverlay: controller.toggleOverlay,
-                    onScrollOffsetChanged: controller.updateScrollAnchor,
-                    epubImageCache: imageCache,
-                    book: state.book,
-                    ttsHighlightChapterIndex: highlightRange != null
-                        ? ttsState.speakingChapterIndex
-                        : null,
-                    ttsHighlightStartOffset: highlightRange?.$1,
-                    ttsHighlightEndOffset: highlightRange?.$2,
-                    ttsHighlightColor: ttsHighlightColor,
-                    onTapImage: state.book == null
-                        ? null
-                        : (imageRef) {
-                            unawaited(
-                              EpubImageViewerDialog.show(
-                                context,
-                                imageRef: imageRef,
-                                imageCache: imageCache,
-                                book: state.book!,
-                              ),
-                            );
-                          },
-                    autoReadState: autoReadState,
-                    onAutoReadAdvance: () async {
-                      if (!mounted) return;
-                      final latest = ref.read(
-                        readerSessionControllerProvider(widget.bookId),
-                      );
-                      if (latest.canGoNext) {
-                        await controller.nextPage();
-                      }
-                    },
-                    onAutoReadToggleControls: autoReadController.toggleControls,
-                    onAutoReadReachedEnd: () {
-                      autoReadController.stop();
-                      if (mounted) {
-                        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                          const SnackBar(content: Text('已自动阅读至全书末尾')),
+              return ReaderPageTurnView(
+                mode: state.activeTheme.pageTurnMode,
+                columnCount: state.columnCount,
+                config: config,
+                pages: state.currentPages,
+                currentPageIndex: state.currentPageIndex,
+                currentChapterIndex: state.currentChapterIndex,
+                canGoPrev: state.canGoPrev,
+                canGoNext: state.canGoNext,
+                backgroundColor: bgColor,
+                textColor: fgColor,
+                secondaryTextColor: secondaryColor,
+                dividerColor: secondaryColor.withAlpha(46),
+                showOverlay: state.showOverlay,
+                onNextPage: controller.nextPage,
+                onPrevPage: controller.prevPage,
+                onToggleOverlay: controller.toggleOverlay,
+                onScrollOffsetChanged: controller.updateScrollAnchor,
+                epubImageCache: imageCache,
+                book: state.book,
+                ttsHighlightChapterIndex: ttsHighlightRange != null
+                    ? ttsSpeakingChapterIndex
+                    : null,
+                ttsHighlightStartOffset: ttsHighlightRange?.$1,
+                ttsHighlightEndOffset: ttsHighlightRange?.$2,
+                ttsHighlightColor: ttsHighlightColor,
+                onTapImage: state.book == null
+                    ? null
+                    : (imageRef) {
+                        unawaited(
+                          EpubImageViewerDialog.show(
+                            context,
+                            imageRef: imageRef,
+                            imageCache: imageCache,
+                            book: state.book!,
+                          ),
                         );
-                      }
-                    },
-                    nextChapterTitle: nextChapterTitle,
-                    autoReadAccentColor: colorScheme.primary,
+                      },
+                autoReadState: autoReadState,
+                onAutoReadAdvance: () async {
+                  if (!mounted) return;
+                  final latest = ref.read(
+                    readerSessionControllerProvider(widget.bookId),
                   );
+                  if (latest.canGoNext) {
+                    await controller.nextPage();
+                  }
                 },
+                onAutoReadToggleControls: autoReadController.toggleControls,
+                onAutoReadReachedEnd: () {
+                  autoReadController.stop();
+                  if (mounted) {
+                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                      const SnackBar(content: Text('已自动阅读至全书末尾')),
+                    );
+                  }
+                },
+                nextChapterTitle: nextChapterTitle,
+                autoReadAccentColor: colorScheme.primary,
               );
             },
           ),
@@ -667,14 +684,11 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
     BuildContext context,
     ReaderSessionState state,
     ReaderSessionController controller, {
-    required TtsState ttsState,
+    required bool isTtsActiveForBook,
     required AutoReadState autoReadState,
   }) {
     final colorScheme = Theme.of(context).colorScheme;
-    final sliderValue =
-        (_pendingSeekRatio ?? state.overallProgressPercent).clamp(0.0, 1.0);
-    final isTtsActiveForBook =
-        ttsState.isActive && ttsState.bookId == widget.bookId;
+    final overallProgress = state.overallProgressPercent;
 
     return Positioned(
       left: 0,
@@ -711,14 +725,26 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
                         child: const Text('上一章'),
                       ),
                       Expanded(
-                        child: Slider(
-                          value: sliderValue,
-                          onChanged: (value) {
-                            setState(() => _pendingSeekRatio = value);
-                          },
-                          onChangeEnd: (value) {
-                            setState(() => _pendingSeekRatio = null);
-                            unawaited(controller.jumpToProgressRatio(value));
+                        child: ValueListenableBuilder<double?>(
+                          valueListenable: _pendingSeekRatio,
+                          builder: (context, pendingRatio, _) {
+                            final sliderValue =
+                                (pendingRatio ?? overallProgress).clamp(
+                                  0.0,
+                                  1.0,
+                                );
+                            return Slider(
+                              value: sliderValue,
+                              onChanged: (value) {
+                                _pendingSeekRatio.value = value;
+                              },
+                              onChangeEnd: (value) {
+                                _pendingSeekRatio.value = null;
+                                unawaited(
+                                  controller.jumpToProgressRatio(value),
+                                );
+                              },
+                            );
                           },
                         ),
                       ),
@@ -1067,6 +1093,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
               state: latest,
               onSelectTheme: controller.selectTheme,
               onUpdateTheme: controller.updateTheme,
+              onPreviewTheme: (updated) =>
+                  controller.updateTheme(updated, persistTheme: false),
               onImportCustomFont: controller.importCustomFont,
               onToggleKeepScreenOn: controller.toggleKeepScreenOn,
               onToggleVolumeKeyPaging: controller.toggleVolumeKeyPaging,
@@ -1147,7 +1175,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage>
       currentChapterTitle: state.currentChapterTitle,
     );
     if (!mounted || result == null) return;
-    setState(() => _pendingSeekRatio = null);
+    _pendingSeekRatio.value = null;
     ref.read(readerSearchControllerProvider(widget.bookId).notifier).clear();
     await controller.applyChangeSourceResult(result);
   }

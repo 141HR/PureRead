@@ -31,6 +31,12 @@ class _ReaderTocDrawerState extends State<ReaderTocDrawer> {
   final ScrollController _scrollController = ScrollController();
   String _query = '';
 
+  List<ChapterMeta>? _cachedChaptersInput;
+  int? _cachedChaptersLength;
+  bool? _cachedIsReversed;
+  String? _cachedNormalizedQuery;
+  List<ChapterMeta> _cachedFilteredChapters = const <ChapterMeta>[];
+
   @override
   void dispose() {
     _searchController.dispose();
@@ -39,14 +45,29 @@ class _ReaderTocDrawerState extends State<ReaderTocDrawer> {
   }
 
   List<ChapterMeta> get _filteredChapters {
+    final normalized = _query.trim().toLowerCase();
+    if (identical(_cachedChaptersInput, widget.chapters) &&
+        _cachedChaptersLength == widget.chapters.length &&
+        _cachedIsReversed == widget.isReversed &&
+        _cachedNormalizedQuery == normalized) {
+      return _cachedFilteredChapters;
+    }
+
     final base = widget.isReversed
         ? widget.chapters.reversed.toList(growable: false)
         : widget.chapters;
-    final trimmed = _query.trim().toLowerCase();
-    if (trimmed.isEmpty) return base;
-    return base
-        .where((c) => c.title.toLowerCase().contains(trimmed))
-        .toList(growable: false);
+    final computed = normalized.isEmpty
+        ? base
+        : base
+              .where((c) => c.title.toLowerCase().contains(normalized))
+              .toList(growable: false);
+
+    _cachedChaptersInput = widget.chapters;
+    _cachedChaptersLength = widget.chapters.length;
+    _cachedIsReversed = widget.isReversed;
+    _cachedNormalizedQuery = normalized;
+    _cachedFilteredChapters = computed;
+    return computed;
   }
 
   void _locateCurrentChapter(List<ChapterMeta> visible) {

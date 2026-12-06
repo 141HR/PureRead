@@ -431,11 +431,13 @@ class _ReaderPageTurnViewState extends State<ReaderPageTurnView>
           return Stack(
             fit: StackFit.expand,
             children: [
-              _paintCanvas(currLeft, currRight),
+              RepaintBoundary(child: _paintCanvas(currLeft, currRight)),
               Transform.translate(
                 offset: Offset(-width * t, 0),
-                child: _withPageShadow(
-                  _paintCanvas(_outgoingLeft, _outgoingRight),
+                child: RepaintBoundary(
+                  child: _withPageShadow(
+                    _paintCanvas(_outgoingLeft, _outgoingRight),
+                  ),
                 ),
               ),
             ],
@@ -444,10 +446,14 @@ class _ReaderPageTurnViewState extends State<ReaderPageTurnView>
           return Stack(
             fit: StackFit.expand,
             children: [
-              _paintCanvas(_outgoingLeft, _outgoingRight),
+              RepaintBoundary(
+                child: _paintCanvas(_outgoingLeft, _outgoingRight),
+              ),
               Transform.translate(
                 offset: Offset(-width * (1.0 - t), 0),
-                child: _withPageShadow(_paintCanvas(currLeft, currRight)),
+                child: RepaintBoundary(
+                  child: _withPageShadow(_paintCanvas(currLeft, currRight)),
+                ),
               ),
             ],
           );
@@ -460,11 +466,15 @@ class _ReaderPageTurnViewState extends State<ReaderPageTurnView>
           children: [
             Transform.translate(
               offset: Offset(sign * width * t, 0),
-              child: _paintCanvas(_outgoingLeft, _outgoingRight),
+              child: RepaintBoundary(
+                child: _paintCanvas(_outgoingLeft, _outgoingRight),
+              ),
             ),
             Transform.translate(
               offset: Offset(sign * width * (t - 1.0), 0),
-              child: _paintCanvas(currLeft, currRight),
+              child: RepaintBoundary(
+                child: _paintCanvas(currLeft, currRight),
+              ),
             ),
           ],
         );
@@ -486,10 +496,12 @@ class _ReaderPageTurnViewState extends State<ReaderPageTurnView>
           return Stack(
             fit: StackFit.expand,
             children: [
-              _paintCanvas(targetLeft, targetRight),
+              RepaintBoundary(child: _paintCanvas(targetLeft, targetRight)),
               Transform.translate(
                 offset: Offset(_dragOffset, 0),
-                child: _withPageShadow(_paintCanvas(currLeft, currRight)),
+                child: RepaintBoundary(
+                  child: _withPageShadow(_paintCanvas(currLeft, currRight)),
+                ),
               ),
             ],
           );
@@ -497,10 +509,12 @@ class _ReaderPageTurnViewState extends State<ReaderPageTurnView>
           return Stack(
             fit: StackFit.expand,
             children: [
-              _paintCanvas(currLeft, currRight),
+              RepaintBoundary(child: _paintCanvas(currLeft, currRight)),
               Transform.translate(
                 offset: Offset(-width + _dragOffset, 0),
-                child: _withPageShadow(_paintCanvas(targetLeft, targetRight)),
+                child: RepaintBoundary(
+                  child: _withPageShadow(_paintCanvas(targetLeft, targetRight)),
+                ),
               ),
             ],
           );
@@ -515,11 +529,15 @@ class _ReaderPageTurnViewState extends State<ReaderPageTurnView>
           children: [
             Transform.translate(
               offset: Offset(_dragOffset, 0),
-              child: _paintCanvas(currLeft, currRight),
+              child: RepaintBoundary(
+                child: _paintCanvas(currLeft, currRight),
+              ),
             ),
             Transform.translate(
               offset: Offset(incomingOffset, 0),
-              child: _paintCanvas(targetLeft, targetRight),
+              child: RepaintBoundary(
+                child: _paintCanvas(targetLeft, targetRight),
+              ),
             ),
           ],
         );
@@ -575,11 +593,19 @@ class _ReaderPageTurnViewState extends State<ReaderPageTurnView>
       );
     }
 
+    const double dividerHeight = 24.0;
+    final pageContentHeight = widget.config.columnHeight;
+    final pageHeight = pageContentHeight + dividerHeight;
+    final scrollConfig = widget.config.columnCount == 1
+        ? widget.config
+        : widget.config.copyWith(columnCount: 1);
+    final dividerColor = widget.secondaryTextColor.withAlpha(40);
+
     return NotificationListener<ScrollNotification>(
       onNotification: (notification) {
-        if (notification is ScrollEndNotification && _scrollController.hasClients) {
-          final sliceHeight = widget.config.columnHeight + 24.0;
-          final approxPage = (_scrollController.offset / sliceHeight)
+        if (notification is ScrollEndNotification &&
+            _scrollController.hasClients) {
+          final approxPage = (_scrollController.offset / pageHeight)
               .round()
               .clamp(0, pages.length - 1);
           widget.onScrollOffsetChanged(pages[approxPage].startCharOffset);
@@ -589,101 +615,107 @@ class _ReaderPageTurnViewState extends State<ReaderPageTurnView>
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,
         onTap: widget.onToggleOverlay,
-        child: Container(
+        child: ColoredBox(
           color: widget.backgroundColor,
-          child: ListView.builder(
-            controller: _scrollController,
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            itemCount: pages.length + 1,
-            itemBuilder: (context, index) {
-              if (index == pages.length) {
-                return Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 20),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      if (widget.canGoPrev)
-                        OutlinedButton(
-                          onPressed: widget.onPrevPage,
-                          child: const Text('上一章'),
-                        ),
-                      if (widget.canGoPrev && widget.canGoNext)
-                        const SizedBox(width: 16),
-                      if (widget.canGoNext)
-                        FilledButton.tonal(
-                          onPressed: widget.onNextPage,
-                          child: const Text('下一章'),
-                        ),
-                    ],
-                  ),
-                );
-              }
-
-              final slice = pages[index];
-              final scrollConfig = widget.config.copyWith(columnCount: 1);
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SizedBox(
-                    height: widget.config.columnHeight,
-                    width: double.infinity,
-                    child: LayoutBuilder(
-                      builder: (itemContext, itemConstraints) {
-                        final itemSize = Size(
-                          math.max(1.0, itemConstraints.maxWidth),
-                          widget.config.columnHeight,
-                        );
-                        return GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTapUp: (details) {
-                            if (widget.showOverlay) {
-                              widget.onToggleOverlay();
-                              return;
-                            }
-                            if (widget.onTapImage != null) {
-                              final hit = ReaderPagePainter.hitTestImage(
-                                localPosition: details.localPosition,
-                                size: itemSize,
-                                config: scrollConfig,
-                                leftPage: slice,
-                                rightPage: null,
-                              );
-                              if (hit != null) {
-                                widget.onTapImage!(hit.ref);
-                                return;
-                              }
-                            }
-                            widget.onToggleOverlay();
-                          },
-                          child: CustomPaint(
-                            painter: ReaderPagePainter(
-                              config: scrollConfig,
-                              leftPage: slice,
-                              backgroundColor: widget.backgroundColor,
-                              textColor: widget.textColor,
-                              secondaryTextColor: widget.secondaryTextColor,
-                              dividerColor: widget.dividerColor,
-                              epubImageCache: widget.epubImageCache,
-                              book: widget.book,
-                              ttsHighlightChapterIndex:
-                                  widget.ttsHighlightChapterIndex,
-                              ttsHighlightStartOffset:
-                                  widget.ttsHighlightStartOffset,
-                              ttsHighlightEndOffset:
-                                  widget.ttsHighlightEndOffset,
-                              ttsHighlightColor: widget.ttsHighlightColor,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final itemSize = Size(
+                math.max(1.0, constraints.maxWidth),
+                pageContentHeight,
+              );
+              return CustomScrollView(
+                controller: _scrollController,
+                slivers: [
+                  const SliverToBoxAdapter(child: SizedBox(height: 8)),
+                  SliverFixedExtentList(
+                    itemExtent: pageHeight,
+                    delegate: SliverChildBuilderDelegate(
+                      (itemContext, index) {
+                        final slice = pages[index];
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              height: pageContentHeight,
+                              width: double.infinity,
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTapUp: (details) {
+                                  if (widget.showOverlay) {
+                                    widget.onToggleOverlay();
+                                    return;
+                                  }
+                                  if (widget.onTapImage != null) {
+                                    final hit = ReaderPagePainter.hitTestImage(
+                                      localPosition: details.localPosition,
+                                      size: itemSize,
+                                      config: scrollConfig,
+                                      leftPage: slice,
+                                      rightPage: null,
+                                    );
+                                    if (hit != null) {
+                                      widget.onTapImage!(hit.ref);
+                                      return;
+                                    }
+                                  }
+                                  widget.onToggleOverlay();
+                                },
+                                child: CustomPaint(
+                                  painter: ReaderPagePainter(
+                                    config: scrollConfig,
+                                    leftPage: slice,
+                                    backgroundColor: widget.backgroundColor,
+                                    textColor: widget.textColor,
+                                    secondaryTextColor:
+                                        widget.secondaryTextColor,
+                                    dividerColor: widget.dividerColor,
+                                    epubImageCache: widget.epubImageCache,
+                                    book: widget.book,
+                                    ttsHighlightChapterIndex:
+                                        widget.ttsHighlightChapterIndex,
+                                    ttsHighlightStartOffset:
+                                        widget.ttsHighlightStartOffset,
+                                    ttsHighlightEndOffset:
+                                        widget.ttsHighlightEndOffset,
+                                    ttsHighlightColor: widget.ttsHighlightColor,
+                                  ),
+                                ),
+                              ),
                             ),
-                          ),
+                            Divider(
+                              height: dividerHeight,
+                              thickness: 0.5,
+                              color: dividerColor,
+                              indent: 24,
+                              endIndent: 24,
+                            ),
+                          ],
                         );
                       },
+                      childCount: pages.length,
                     ),
                   ),
-                  Divider(
-                    height: 24,
-                    thickness: 0.5,
-                    color: widget.secondaryTextColor.withAlpha(40),
-                    indent: 24,
-                    endIndent: 24,
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(0, 20, 0, 28),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          if (widget.canGoPrev)
+                            OutlinedButton(
+                              onPressed: widget.onPrevPage,
+                              child: const Text('上一章'),
+                            ),
+                          if (widget.canGoPrev && widget.canGoNext)
+                            const SizedBox(width: 16),
+                          if (widget.canGoNext)
+                            FilledButton.tonal(
+                              onPressed: widget.onNextPage,
+                              child: const Text('下一章'),
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
                 ],
               );

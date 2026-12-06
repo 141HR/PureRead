@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../application/reader/reader_session_state.dart';
@@ -5,7 +7,7 @@ import '../../application/reader/reader_theme_x.dart';
 import '../../domain/domain.dart';
 
 /// Typography, theme, layout, and platform hardware settings sheet.
-class ReaderSettingsSheet extends StatelessWidget {
+class ReaderSettingsSheet extends StatefulWidget {
   const ReaderSettingsSheet({
     super.key,
     required this.state,
@@ -16,11 +18,13 @@ class ReaderSettingsSheet extends StatelessWidget {
     required this.onToggleVolumeKeyPaging,
     required this.onToggleSafeArea,
     required this.onToggleImmersive,
+    this.onPreviewTheme,
   });
 
   final ReaderSessionState state;
   final Future<void> Function(String themeId) onSelectTheme;
   final Future<void> Function(ReaderTheme updated) onUpdateTheme;
+  final Future<void> Function(ReaderTheme updated)? onPreviewTheme;
   final Future<void> Function() onImportCustomFont;
   final Future<void> Function() onToggleKeepScreenOn;
   final Future<void> Function() onToggleVolumeKeyPaging;
@@ -28,8 +32,102 @@ class ReaderSettingsSheet extends StatelessWidget {
   final Future<void> Function() onToggleImmersive;
 
   @override
+  State<ReaderSettingsSheet> createState() => _ReaderSettingsSheetState();
+}
+
+class _ReaderSettingsSheetState extends State<ReaderSettingsSheet> {
+  Timer? _repaginateDebounceTimer;
+  Timer? _settlePersistTimer;
+  ReaderTheme? _draftTheme;
+  bool _isDraggingSlider = false;
+  bool _hasPendingPersist = false;
+
+  @override
+  void didUpdateWidget(covariant ReaderSettingsSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state.activeTheme != widget.state.activeTheme &&
+        !_isDraggingSlider &&
+        !_hasPendingPersist &&
+        _repaginateDebounceTimer == null &&
+        _settlePersistTimer == null) {
+      _draftTheme = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _repaginateDebounceTimer?.cancel();
+    _repaginateDebounceTimer = null;
+    _settlePersistTimer?.cancel();
+    _settlePersistTimer = null;
+    super.dispose();
+  }
+
+  void _cancelSliderTimers() {
+    _repaginateDebounceTimer?.cancel();
+    _repaginateDebounceTimer = null;
+    _settlePersistTimer?.cancel();
+    _settlePersistTimer = null;
+  }
+
+  void _handleSliderChangeStart() {
+    _isDraggingSlider = true;
+    _settlePersistTimer?.cancel();
+    _settlePersistTimer = null;
+  }
+
+  void _handleSliderChanged(ReaderTheme nextTheme) {
+    setState(() {
+      _draftTheme = nextTheme;
+      _hasPendingPersist = true;
+    });
+    _repaginateDebounceTimer?.cancel();
+    _repaginateDebounceTimer = Timer(const Duration(milliseconds: 120), () {
+      _repaginateDebounceTimer = null;
+      if (!mounted) return;
+      final preview = widget.onPreviewTheme;
+      if (preview != null) {
+        unawaited(preview(nextTheme));
+      } else if (!_isDraggingSlider) {
+        _hasPendingPersist = false;
+        unawaited(widget.onUpdateTheme(nextTheme));
+      }
+    });
+
+    if (!_isDraggingSlider) {
+      _settlePersistTimer?.cancel();
+      _settlePersistTimer = Timer(const Duration(milliseconds: 220), () {
+        _settlePersistTimer = null;
+        if (!mounted || _isDraggingSlider || !_hasPendingPersist) return;
+        _hasPendingPersist = false;
+        unawaited(widget.onUpdateTheme(nextTheme));
+      });
+    }
+  }
+
+  void _handleSliderChangeEnd(ReaderTheme finalTheme) {
+    _isDraggingSlider = false;
+    _cancelSliderTimers();
+    _hasPendingPersist = false;
+    setState(() {
+      _draftTheme = finalTheme;
+    });
+    unawaited(widget.onUpdateTheme(finalTheme));
+  }
+
+  Future<void> _applyDiscreteUpdate(ReaderTheme nextTheme) {
+    _isDraggingSlider = false;
+    _cancelSliderTimers();
+    _hasPendingPersist = false;
+    setState(() {
+      _draftTheme = null;
+    });
+    return widget.onUpdateTheme(nextTheme);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final active = state.activeTheme;
+    final active = _draftTheme ?? widget.state.activeTheme;
     final theme = Theme.of(context);
 
     return SafeArea(
@@ -62,7 +160,7 @@ class ReaderSettingsSheet extends StatelessWidget {
                 spacing: 10,
                 runSpacing: 10,
                 children: [
-                  for (final item in state.availableThemes)
+                  for (final item in widget.state.availableThemes)
                     ChoiceChip(
                       selected: item.id == active.id,
                       avatar: CircleAvatar(
@@ -70,7 +168,13 @@ class ReaderSettingsSheet extends StatelessWidget {
                         radius: 9,
                       ),
                       label: Text(item.name),
-                      onSelected: (_) => onSelectTheme(item.id),
+                      onSelected: (_) {
+                        _isDraggingSlider = false;
+                        _cancelSliderTimers();
+                        _hasPendingPersist = false;
+                        setState(() => _draftTheme = null);
+                        unawaited(widget.onSelectTheme(item.id));
+                      },
                     ),
                   ActionChip(
                     avatar: const Icon(Icons.palette_outlined, size: 16),
@@ -88,8 +192,7 @@ class ReaderSettingsSheet extends StatelessWidget {
                 min: 12.0,
                 max: 36.0,
                 divisions: 24,
-                onChanged: (v) =>
-                    onUpdateTheme(active.copyWith(fontSize: v.roundToDouble())),
+                buildTheme: (v) => active.copyWith(fontSize: v.roundToDouble()),
               ),
               _buildSliderRow(
                 context,
@@ -99,10 +202,8 @@ class ReaderSettingsSheet extends StatelessWidget {
                 min: 1.2,
                 max: 2.4,
                 divisions: 24,
-                onChanged: (v) => onUpdateTheme(
-                  active.copyWith(
-                    lineHeight: double.parse(v.toStringAsFixed(2)),
-                  ),
+                buildTheme: (v) => active.copyWith(
+                  lineHeight: double.parse(v.toStringAsFixed(2)),
                 ),
               ),
               _buildSliderRow(
@@ -113,9 +214,8 @@ class ReaderSettingsSheet extends StatelessWidget {
                 min: 0.0,
                 max: 32.0,
                 divisions: 16,
-                onChanged: (v) => onUpdateTheme(
-                  active.copyWith(paragraphSpacing: v.roundToDouble()),
-                ),
+                buildTheme: (v) =>
+                    active.copyWith(paragraphSpacing: v.roundToDouble()),
               ),
               _buildSliderRow(
                 context,
@@ -125,10 +225,8 @@ class ReaderSettingsSheet extends StatelessWidget {
                 min: -0.5,
                 max: 4.0,
                 divisions: 18,
-                onChanged: (v) => onUpdateTheme(
-                  active.copyWith(
-                    letterSpacing: double.parse(v.toStringAsFixed(1)),
-                  ),
+                buildTheme: (v) => active.copyWith(
+                  letterSpacing: double.parse(v.toStringAsFixed(1)),
                 ),
               ),
               _buildSliderRow(
@@ -139,9 +237,8 @@ class ReaderSettingsSheet extends StatelessWidget {
                 min: 8.0,
                 max: 64.0,
                 divisions: 14,
-                onChanged: (v) => onUpdateTheme(
-                  active.copyWith(marginHorizontal: v.roundToDouble()),
-                ),
+                buildTheme: (v) =>
+                    active.copyWith(marginHorizontal: v.roundToDouble()),
               ),
               _buildSliderRow(
                 context,
@@ -151,9 +248,8 @@ class ReaderSettingsSheet extends StatelessWidget {
                 min: 8.0,
                 max: 64.0,
                 divisions: 14,
-                onChanged: (v) => onUpdateTheme(
-                  active.copyWith(marginVertical: v.roundToDouble()),
-                ),
+                buildTheme: (v) =>
+                    active.copyWith(marginVertical: v.roundToDouble()),
               ),
               const SizedBox(height: 8),
               Row(
@@ -175,8 +271,10 @@ class ReaderSettingsSheet extends StatelessWidget {
                       },
                       onSelectionChanged: (values) {
                         if (values.isNotEmpty) {
-                          onUpdateTheme(
-                            active.copyWith(fontWeight: values.first),
+                          unawaited(
+                            _applyDiscreteUpdate(
+                              active.copyWith(fontWeight: values.first),
+                            ),
                           );
                         }
                       },
@@ -208,8 +306,10 @@ class ReaderSettingsSheet extends StatelessWidget {
                       selected: <ColumnMode>{active.columnMode},
                       onSelectionChanged: (values) {
                         if (values.isNotEmpty) {
-                          onUpdateTheme(
-                            active.copyWith(columnMode: values.first),
+                          unawaited(
+                            _applyDiscreteUpdate(
+                              active.copyWith(columnMode: values.first),
+                            ),
                           );
                         }
                       },
@@ -252,8 +352,10 @@ class ReaderSettingsSheet extends StatelessWidget {
                       selected: <PageTurnMode>{active.pageTurnMode},
                       onSelectionChanged: (values) {
                         if (values.isNotEmpty) {
-                          onUpdateTheme(
-                            active.copyWith(pageTurnMode: values.first),
+                          unawaited(
+                            _applyDiscreteUpdate(
+                              active.copyWith(pageTurnMode: values.first),
+                            ),
                           );
                         }
                       },
@@ -283,16 +385,18 @@ class ReaderSettingsSheet extends StatelessWidget {
                   ),
                   if (active.fontFamily != 'system')
                     TextButton(
-                      onPressed: () => onUpdateTheme(
-                        active.copyWith(
-                          fontFamily: 'system',
-                          clearFontPath: true,
+                      onPressed: () => unawaited(
+                        _applyDiscreteUpdate(
+                          active.copyWith(
+                            fontFamily: 'system',
+                            clearFontPath: true,
+                          ),
                         ),
                       ),
                       child: const Text('恢复默认'),
                     ),
                   OutlinedButton.icon(
-                    onPressed: onImportCustomFont,
+                    onPressed: widget.onImportCustomFont,
                     icon: const Icon(Icons.font_download_outlined, size: 16),
                     label: const Text('导入 .ttf/.otf'),
                   ),
@@ -304,8 +408,10 @@ class ReaderSettingsSheet extends StatelessWidget {
                 contentPadding: EdgeInsets.zero,
                 title: const Text('段首双字缩进'),
                 value: active.paragraphIndentChars > 0,
-                onChanged: (enabled) => onUpdateTheme(
-                  active.copyWith(paragraphIndentChars: enabled ? 2 : 0),
+                onChanged: (enabled) => unawaited(
+                  _applyDiscreteUpdate(
+                    active.copyWith(paragraphIndentChars: enabled ? 2 : 0),
+                  ),
                 ),
               ),
               SwitchListTile(
@@ -313,8 +419,10 @@ class ReaderSettingsSheet extends StatelessWidget {
                 contentPadding: EdgeInsets.zero,
                 title: const Text('中文行尾标点避头尾禁则'),
                 value: active.enablePunctuationHanging,
-                onChanged: (enabled) => onUpdateTheme(
-                  active.copyWith(enablePunctuationHanging: enabled),
+                onChanged: (enabled) => unawaited(
+                  _applyDiscreteUpdate(
+                    active.copyWith(enablePunctuationHanging: enabled),
+                  ),
                 ),
               ),
               SwitchListTile(
@@ -322,37 +430,39 @@ class ReaderSettingsSheet extends StatelessWidget {
                 contentPadding: EdgeInsets.zero,
                 title: const Text('中英文与数字混排微距'),
                 value: active.enableCjkSpacing,
-                onChanged: (enabled) => onUpdateTheme(
-                  active.copyWith(enableCjkSpacing: enabled),
+                onChanged: (enabled) => unawaited(
+                  _applyDiscreteUpdate(
+                    active.copyWith(enableCjkSpacing: enabled),
+                  ),
                 ),
               ),
               SwitchListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
                 title: const Text('音量键翻页 (Android)'),
-                value: state.volumeKeyPaging,
-                onChanged: (_) => onToggleVolumeKeyPaging(),
+                value: widget.state.volumeKeyPaging,
+                onChanged: (_) => widget.onToggleVolumeKeyPaging(),
               ),
               SwitchListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
                 title: const Text('阅读时保持屏幕常亮'),
-                value: state.keepScreenOn,
-                onChanged: (_) => onToggleKeepScreenOn(),
+                value: widget.state.keepScreenOn,
+                onChanged: (_) => widget.onToggleKeepScreenOn(),
               ),
               SwitchListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
                 title: const Text('全面屏安全区边距'),
-                value: state.safeAreaEnabled,
-                onChanged: (_) => onToggleSafeArea(),
+                value: widget.state.safeAreaEnabled,
+                onChanged: (_) => widget.onToggleSafeArea(),
               ),
               SwitchListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
                 title: const Text('全屏沉浸模式 (F11)'),
-                value: state.isImmersive,
-                onChanged: (_) => onToggleImmersive(),
+                value: widget.state.isImmersive,
+                onChanged: (_) => widget.onToggleImmersive(),
               ),
             ],
           ),
@@ -369,7 +479,7 @@ class ReaderSettingsSheet extends StatelessWidget {
     required double min,
     required double max,
     required int divisions,
-    required ValueChanged<double> onChanged,
+    required ReaderTheme Function(double value) buildTheme,
   }) {
     return Row(
       children: [
@@ -383,7 +493,9 @@ class ReaderSettingsSheet extends StatelessWidget {
             min: min,
             max: max,
             divisions: divisions,
-            onChanged: onChanged,
+            onChangeStart: (_) => _handleSliderChangeStart(),
+            onChanged: (v) => _handleSliderChanged(buildTheme(v)),
+            onChangeEnd: (v) => _handleSliderChangeEnd(buildTheme(v)),
           ),
         ),
         SizedBox(
@@ -514,7 +626,7 @@ class ReaderSettingsSheet extends StatelessWidget {
     );
 
     if (confirmed == true) {
-      await onUpdateTheme(
+      await _applyDiscreteUpdate(
         active.copyWith(
           id: active.isBuiltin ? 'custom_theme' : active.id,
           name: active.isBuiltin ? '自定义主题' : active.name,
