@@ -10,6 +10,7 @@ import '../../shared/reader/inline_image_marker.dart';
 import 'reader_auto_read_overlay.dart';
 import 'reader_page_painter.dart';
 import 'simulation_page_curl.dart';
+import 'widgets/reader_input_dispatcher.dart';
 
 /// Renders paginated reader pages across `none`, `slide`, `cover`, `simulation`,
 /// and `scroll` page-turn modes, supporting tap zones, inline EPUB image taps,
@@ -753,33 +754,26 @@ class _ReaderPageTurnViewState extends State<ReaderPageTurnView>
     if (_tryHandleImageTap(details.localPosition, viewportSize)) {
       return;
     }
-    final x = details.localPosition.dx;
-    final width = viewportSize.width;
-    if (x < width * 0.30) {
-      if (widget.canGoPrev) {
-        widget.onPrevPage();
-      }
-    } else if (x > width * 0.70) {
-      if (widget.canGoNext) {
-        widget.onNextPage();
-      }
-    } else {
-      widget.onToggleOverlay();
-    }
+    ReaderInputDispatcher.dispatchTapZone(
+      localPosition: details.localPosition,
+      viewportSize: viewportSize,
+      canGoPrev: widget.canGoPrev,
+      canGoNext: widget.canGoNext,
+      onPrevPage: widget.onPrevPage,
+      onNextPage: widget.onNextPage,
+      onToggleOverlay: widget.onToggleOverlay,
+    );
   }
 
   void _handlePointerSignal(PointerSignalEvent event) {
-    if (event is! PointerScrollEvent) return;
-    final now = DateTime.now();
-    if (now.difference(_lastWheelTurnAt) < const Duration(milliseconds: 140)) {
-      return;
-    }
-    _lastWheelTurnAt = now;
-    if (event.scrollDelta.dy > 0) {
-      if (widget.canGoNext) widget.onNextPage();
-    } else if (event.scrollDelta.dy < 0) {
-      if (widget.canGoPrev) widget.onPrevPage();
-    }
+    _lastWheelTurnAt = ReaderInputDispatcher.dispatchScrollWheel(
+      event: event,
+      lastTurnAt: _lastWheelTurnAt,
+      canGoPrev: widget.canGoPrev,
+      canGoNext: widget.canGoNext,
+      onPrevPage: widget.onPrevPage,
+      onNextPage: widget.onNextPage,
+    );
   }
 
   void _onDragStart(DragStartDetails details, double width) {
