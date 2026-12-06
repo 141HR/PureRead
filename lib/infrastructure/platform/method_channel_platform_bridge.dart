@@ -2,14 +2,15 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import 'channel_contracts.dart';
 import 'platform_bridge.dart';
 
 /// MethodChannel / EventChannel implementation of [PlatformBridge] communicating
 /// with the zero-plugin Windows Win32 and Android Kotlin hosts on
-/// `com.pureread.app/platform`.
+/// [PureReadChannels.platform].
 class MethodChannelPlatformBridge implements PlatformBridge {
-  static const String channelName = 'com.pureread.app/platform';
-  static const String volumeChannelName = 'com.pureread.app/platform/volume_keys';
+  static const String channelName = PureReadChannels.platform;
+  static const String volumeChannelName = PureReadChannels.platformVolumeKeys;
 
   MethodChannelPlatformBridge({
     MethodChannel? methodChannel,
@@ -36,7 +37,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
           .where((e) => e.isNotEmpty)
           .toList(growable: false);
       final result = await _methodChannel.invokeListMethod<String>(
-        'pickFiles',
+        PlatformChannelMethods.pickFiles,
         <String, Object>{
           'extensions': normalized,
           'allowMultiple': allowMultiple,
@@ -52,7 +53,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   Future<void> setKeepScreenOn(bool enabled) async {
     try {
       await _methodChannel.invokeMethod<void>(
-        'setKeepScreenOn',
+        PlatformChannelMethods.setKeepScreenOn,
         <String, Object>{'enabled': enabled},
       );
     } on MissingPluginException {
@@ -64,7 +65,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   Future<void> setVolumeKeyPaging(bool enabled) async {
     try {
       await _methodChannel.invokeMethod<void>(
-        'setVolumeKeyPaging',
+        PlatformChannelMethods.setVolumeKeyPaging,
         <String, Object>{'enabled': enabled},
       );
     } on MissingPluginException {
@@ -89,9 +90,9 @@ class MethodChannelPlatformBridge implements PlatformBridge {
     _eventSubscription = _volumeEventChannel.receiveBroadcastStream().listen(
       (dynamic event) {
         if (_disposed) return;
-        if (event == 'up') {
+        if (event == PlatformVolumeEvents.up) {
           _volumeController?.add(VolumeKeyDirection.up);
-        } else if (event == 'down') {
+        } else if (event == PlatformVolumeEvents.down) {
           _volumeController?.add(VolumeKeyDirection.down);
         }
       },
@@ -113,7 +114,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   Future<void> setImmersiveMode(bool enabled) async {
     try {
       await _methodChannel.invokeMethod<void>(
-        'setImmersiveMode',
+        PlatformChannelMethods.setImmersiveMode,
         <String, Object>{'enabled': enabled},
       );
     } on MissingPluginException {
@@ -124,7 +125,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   @override
   Future<void> bossKeyHide() async {
     try {
-      await _methodChannel.invokeMethod<void>('bossKeyHide');
+      await _methodChannel.invokeMethod<void>(PlatformChannelMethods.bossKeyHide);
     } on MissingPluginException {
       // Headless tests can safely ignore.
     }

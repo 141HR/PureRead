@@ -7,9 +7,7 @@ import 'package:path/path.dart' as p;
 
 import '../../domain/domain.dart';
 import '../core_providers.dart';
-import '../m2_providers.dart';
 import 'bookshelf_state.dart';
-import 'local_epub_providers.dart';
 
 const String _kViewModeSettingKey = 'bookshelf_view_mode';
 const String _kSortModeSettingKey = 'bookshelf_sort_mode';

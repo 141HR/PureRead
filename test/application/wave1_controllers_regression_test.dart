@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/application/core_providers.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/reader/reader_theme_x.dart';
 import 'package:pureread/application/search/change_source_controller.dart';
 import 'package:pureread/application/search/search_controller.dart';

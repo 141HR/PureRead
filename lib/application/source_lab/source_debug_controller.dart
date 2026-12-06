@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 import '../core_providers.dart';
-import '../m2_providers.dart';
 import 'source_debug_state.dart';
 import 'sources_controller.dart';
 

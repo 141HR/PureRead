@@ -7,7 +7,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:pureread/application/core_providers.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/source_lab/source_health_checker.dart';
 import 'package:pureread/application/source_lab/sources_controller.dart';
 import 'package:pureread/application/source_lab/sources_state.dart';

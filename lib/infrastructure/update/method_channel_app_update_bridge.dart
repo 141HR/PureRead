@@ -3,11 +3,12 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 import '../../domain/domain.dart';
+import '../platform/channel_contracts.dart';
 
 /// MethodChannel implementation of [AppUpdatePlatformBridge] over
-/// `com.pureread.app/update` with graceful headless test fallbacks.
+/// [PureReadChannels.update] with graceful headless test fallbacks.
 class MethodChannelAppUpdateBridge implements AppUpdatePlatformBridge {
-  static const String channelName = 'com.pureread.app/update';
+  static const String channelName = PureReadChannels.update;
 
   MethodChannelAppUpdateBridge({MethodChannel? methodChannel})
     : _methodChannel = methodChannel ?? const MethodChannel(channelName);
@@ -18,7 +19,7 @@ class MethodChannelAppUpdateBridge implements AppUpdatePlatformBridge {
   Future<AppRuntimeInfo> getRuntimeInfo() async {
     try {
       final raw = await _methodChannel.invokeMapMethod<String, dynamic>(
-        'getRuntimeInfo',
+        AppUpdateChannelMethods.getRuntimeInfo,
       );
       if (raw == null) {
         return _defaultFallbackRuntimeInfo();
@@ -76,7 +77,7 @@ class MethodChannelAppUpdateBridge implements AppUpdatePlatformBridge {
   Future<bool> openExternalUrl(String url) async {
     try {
       final opened = await _methodChannel.invokeMethod<bool>(
-        'openExternalUrl',
+        AppUpdateChannelMethods.openExternalUrl,
         <String, Object>{'url': url},
       );
       return opened ?? false;
@@ -91,7 +92,7 @@ class MethodChannelAppUpdateBridge implements AppUpdatePlatformBridge {
   Future<AppUpdateInstallResult> installAndroidApk(String apkPath) async {
     try {
       final raw = await _methodChannel.invokeMapMethod<String, dynamic>(
-        'installAndroidApk',
+        AppUpdateChannelMethods.installAndroidApk,
         <String, Object>{'apkPath': apkPath},
       );
       return _parseInstallResult(raw);
@@ -112,7 +113,7 @@ class MethodChannelAppUpdateBridge implements AppUpdatePlatformBridge {
   Future<bool> openUnknownSourcesSettings() async {
     try {
       final opened = await _methodChannel.invokeMethod<bool>(
-        'openUnknownSourcesSettings',
+        AppUpdateChannelMethods.openUnknownSourcesSettings,
       );
       return opened ?? false;
     } on MissingPluginException {
@@ -130,7 +131,7 @@ class MethodChannelAppUpdateBridge implements AppUpdatePlatformBridge {
   }) async {
     try {
       final raw = await _methodChannel.invokeMapMethod<String, dynamic>(
-        'launchWindowsUpdater',
+        AppUpdateChannelMethods.launchWindowsUpdater,
         <String, Object>{
           'scriptPath': scriptPath,
           'configPath': configPath,
@@ -155,7 +156,7 @@ class MethodChannelAppUpdateBridge implements AppUpdatePlatformBridge {
   Future<bool> revealFileInExplorer(String filePath) async {
     try {
       final opened = await _methodChannel.invokeMethod<bool>(
-        'revealFileInExplorer',
+        AppUpdateChannelMethods.revealFileInExplorer,
         <String, Object>{'filePath': filePath},
       );
       return opened ?? false;
@@ -169,7 +170,9 @@ class MethodChannelAppUpdateBridge implements AppUpdatePlatformBridge {
   @override
   Future<void> requestAppExit() async {
     try {
-      await _methodChannel.invokeMethod<void>('requestAppExit');
+      await _methodChannel.invokeMethod<void>(
+        AppUpdateChannelMethods.requestAppExit,
+      );
     } on MissingPluginException {
       // Safe no-op in headless tests.
     }

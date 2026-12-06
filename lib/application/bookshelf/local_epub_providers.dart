@@ -1,24 +1,9 @@
 import 'dart:io';
 
 import 'package:flutter/painting.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-
-import '../../domain/domain.dart';
 
 export '../../domain/domain.dart' show EpubBookImporter;
-
-/// Provides the active [EpubBookImporter] implementation.
-///
-/// Overridden at app startup by `buildPureReadOverrides` with
-/// `LocalEpubProvider.importEpubFile(..., coverSaveDir: coversDir)`.
-final epubBookImporterProvider = Provider<EpubBookImporter>((ref) {
-  return (String filePath) async {
-    throw FileAccessFailure(
-      message: 'EPUB 导入引擎尚未装配，无法导入：$filePath',
-      filePath: filePath,
-    );
-  };
-});
+export '../di/reader_port_providers.dart' show epubBookImporterProvider;
 
 /// Resolves a [FileImage] for [coverPath] when the path is non-empty and exists
 /// on disk, or returns `null` so UI falls back cleanly to a placeholder cover.

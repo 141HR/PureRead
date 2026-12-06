@@ -8,7 +8,6 @@ import 'package:path/path.dart' as p;
 import 'package:pureread/application/backup/backup.dart';
 import 'package:pureread/application/core_providers.dart';
 import 'package:pureread/application/explore/explore_controller.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/reader/reader_theme_x.dart';
 import 'package:pureread/application/search/search_controller.dart';
 import 'package:pureread/application/search/search_state.dart';

@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/app/app.dart';
 import 'package:pureread/app/router.dart';
 import 'package:pureread/application/core_providers.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/presentation/explore/explore_page.dart';
 import 'package:pureread/presentation/search/online_book_detail_pane.dart';

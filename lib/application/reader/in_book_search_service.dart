@@ -6,8 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/domain.dart';
 import '../../shared/reader/inline_image_marker.dart';
 import '../core_providers.dart';
-import '../m2_providers.dart';
-import 'local_epub_reader_provider.dart';
 
 /// Search scope for [InBookSearchService].
 enum InBookSearchScope {

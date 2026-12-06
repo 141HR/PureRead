@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
-import 'local_epub_reader_provider.dart';
+import '../di/reader_port_providers.dart';
 
 /// Optional custom decoder hook (defaults to bounded [ui.instantiateImageCodec]).
 typedef EpubImageDecoder = Future<ui.Image?> Function(Uint8List bytes);

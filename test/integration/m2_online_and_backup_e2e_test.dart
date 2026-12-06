@@ -14,7 +14,6 @@ import 'package:pureread/app/providers.dart';
 import 'package:pureread/application/backup/backup.dart';
 import 'package:pureread/application/bookshelf/bookshelf_controller.dart';
 import 'package:pureread/application/core_providers.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/reader/reader_session_controller.dart';
 import 'package:pureread/application/reader/reader_session_state.dart';
 import 'package:pureread/application/search/book_detail_controller.dart';

@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 import '../core_providers.dart';
-import '../m2_providers.dart';
 import '../search/book_detail_controller.dart';
 import '../search/book_detail_state.dart';
 import '../search/search_controller.dart';

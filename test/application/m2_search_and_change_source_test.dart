@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/application/core_providers.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/search/book_detail_controller.dart';
 import 'package:pureread/application/search/change_source_controller.dart';
 import 'package:pureread/application/search/change_source_state.dart';

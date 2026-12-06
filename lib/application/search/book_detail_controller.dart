@@ -3,7 +3,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/domain.dart';
 import '../../shared/ids/stable_id.dart' as online_id;
 import '../core_providers.dart';
-import '../m2_providers.dart';
 import 'book_detail_state.dart';
 import 'search_state.dart';
 

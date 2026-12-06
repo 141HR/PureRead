@@ -5,7 +5,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 import '../core_providers.dart';
-import '../m2_providers.dart';
 import 'book_identity_normalizer.dart';
 import 'search_state.dart';
 

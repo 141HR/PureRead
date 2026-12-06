@@ -7,12 +7,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 import '../../shared/reader/inline_image_marker.dart';
-import '../bookshelf/local_epub_providers.dart';
 import '../core_providers.dart';
-import '../m2_providers.dart';
 import '../search/change_source_state.dart';
 import 'chapter_preload_scheduler.dart';
-import 'local_epub_reader_provider.dart';
 import 'reader_session_state.dart';
 import 'reader_theme_x.dart';
 

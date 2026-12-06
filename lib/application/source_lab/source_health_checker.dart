@@ -7,7 +7,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 import '../core_providers.dart';
-import '../m2_providers.dart';
 
 /// Default concurrent source probe limit for batch health checks.
 final healthCheckConcurrencyProvider = Provider<int>(

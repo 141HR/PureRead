@@ -3,11 +3,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pureread/app/runtime_adapters.dart';
 import 'package:pureread/application/core_providers.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/source_lab/source_health_checker.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/sanitizer/sanitizer.dart';
+import 'package:pureread/engine/source_engine/source_registry.dart';
 import 'package:pureread/presentation/sources/sources_page.dart';
 
 class _SourcesPageSourceRepo implements SourceRepository {
@@ -307,6 +308,11 @@ void main() {
         overrides: [
           sourceRepositoryProvider.overrideWithValue(sourceRepo),
           bookRepositoryProvider.overrideWithValue(bookRepo),
+          sourceImportExportGatewayProvider.overrideWithValue(
+            const SourceImportExportGatewayAdapter(
+              SourceImportExportService(),
+            ),
+          ),
           contentSanitizerProvider.overrideWith((ref) {
             final sanitizer = ContentSanitizerImpl(
               sourceRepository: sourceRepo,

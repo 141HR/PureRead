@@ -2,7 +2,6 @@ import 'package:flutter/painting.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pureread/application/core_providers.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/search/book_detail_controller.dart';
 import 'package:pureread/application/search/book_identity_normalizer.dart';
 import 'package:pureread/application/search/change_source_controller.dart';
@@ -350,50 +349,40 @@ void main() {
       );
     });
 
-    test('derivePrefixedStableId matches fallback SourceImportExportGateway IDs', () async {
-      final container = ProviderContainer();
-      addTearDown(container.dispose);
-
-      final gateway = container.read(sourceImportExportGatewayProvider);
-
-      const legadoJson = '''
-[
-  {
-    "bookSourceName": "测试书源",
-    "bookSourceUrl": "https://book.example.com"
-  }
-]
-''';
-      final legadoRes = await gateway.parseImportText(
-        legadoJson,
-        fileName: 'sources.json',
-      );
-      expect(legadoRes.sources, hasLength(1));
-      expect(
-        legadoRes.sources.single.id,
-        online_book_id.derivePrefixedStableId(
+    test(
+      'derivePrefixedStableId is deterministic for source IDs and stub gateway fails fast',
+      () async {
+        final legadoId1 = online_book_id.derivePrefixedStableId(
           'legado',
           'https://book.example.com',
-        ),
-      );
-
-      const jsSource = '''
-// @name DemoJS
-// @url https://js.example.com
-function search(keyword) { return []; }
-''';
-      final jsRes = await gateway.parseImportText(
-        jsSource,
-        fileName: 'demo.js',
-      );
-      expect(jsRes.sources, hasLength(1));
-      expect(
-        jsRes.sources.single.id,
-        online_book_id.derivePrefixedStableId(
+        );
+        final legadoId2 = online_book_id.derivePrefixedStableId(
+          'legado',
+          'https://book.example.com',
+        );
+        final jsId = online_book_id.derivePrefixedStableId(
           'js',
-          'DemoJS::https://js.example.com::${jsSource.trim()}',
-        ),
-      );
-    });
+          'DemoJS::https://js.example.com',
+        );
+
+        expect(legadoId1, matches(RegExp(r'^legado_[0-9a-f]+_[0-9a-f]+$')));
+        expect(legadoId2, legadoId1);
+        expect(jsId, matches(RegExp(r'^js_[0-9a-f]+_[0-9a-f]+$')));
+        expect(jsId, isNot(legadoId1));
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+
+        final gateway = container.read(sourceImportExportGatewayProvider);
+        await expectLater(
+          gateway.parseImportText('[]', fileName: 'sources.json'),
+          throwsA(isA<SourceParseFailure>()),
+        );
+        await expectLater(
+          gateway.exportSources(const <BookSource>[]),
+          throwsA(isA<SourceParseFailure>()),
+        );
+      },
+    );
   });
 }

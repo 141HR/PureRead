@@ -6,6 +6,8 @@ import 'package:path/path.dart' as p;
 
 import '../../domain/domain.dart';
 
+export '../di/repository_providers.dart' show backupRepositoryProvider;
+
 /// Current disk usage summary for rebuildable reader caches.
 class CacheStats {
   final int chapterCacheBytes;
@@ -197,10 +199,6 @@ String formatByteSize(int bytes) {
   return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
 
-final backupRepositoryProvider = Provider<BackupRepository>(
-  (ref) => _StubBackupRepository(),
-);
-
 final cacheManagementGatewayProvider = Provider<CacheManagementGateway>(
   (ref) => const _NoOpCacheManagementGateway(),
 );
@@ -216,41 +214,6 @@ final backupExportPathResolverProvider = Provider<BackupExportPathResolver>((
     );
   };
 });
-
-class _StubBackupRepository implements BackupRepository {
-  @override
-  Future<BackupManifest> inspectBackup(String archivePath) async {
-    throw FileAccessFailure(
-      message: '备份服务尚未装配，无法校验：$archivePath',
-      filePath: archivePath,
-    );
-  }
-
-  @override
-  Future<String> exportBackup(
-    String targetArchivePath, {
-    bool includeCustomFonts = true,
-  }) async {
-    throw FileAccessFailure(
-      message: '备份服务尚未装配，无法导出：$targetArchivePath',
-      filePath: targetArchivePath,
-    );
-  }
-
-  @override
-  Future<void> restoreBackup(
-    String archivePath, {
-    BackupRestoreMode mode = BackupRestoreMode.merge,
-  }) async {
-    throw FileAccessFailure(
-      message: '备份服务尚未装配，无法恢复：$archivePath',
-      filePath: archivePath,
-    );
-  }
-
-  @override
-  Future<List<String>> listDatabaseSnapshots() async => const <String>[];
-}
 
 class _NoOpCacheManagementGateway implements CacheManagementGateway {
   const _NoOpCacheManagementGateway();

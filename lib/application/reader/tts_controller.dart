@@ -5,19 +5,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../domain/domain.dart';
 import '../core_providers.dart';
-import 'noop_tts_engine.dart';
 import 'tts_sentence_splitter.dart';
 import 'tts_state.dart';
+
+export '../di/reader_port_providers.dart' show ttsEngineProvider;
 
 const String _kTtsSpeechRateKey = 'tts_speech_rate';
 const String _kTtsPitchKey = 'tts_pitch';
 const String _kTtsEngineIdKey = 'tts_engine_id';
 const String _kTtsVoiceIdKey = 'tts_voice_id';
-
-/// Provides the platform [TtsEngine] implementation.
-final ttsEngineProvider = Provider<TtsEngine>(
-  (ref) => const NoopTtsEngine(),
-);
 
 /// Reader session callbacks consumed by [TtsController] for chapter loading,
 /// auto-follow navigation, and jump-back restoration.

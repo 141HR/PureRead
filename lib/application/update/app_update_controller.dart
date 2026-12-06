@@ -7,7 +7,6 @@ import 'package:path/path.dart' as p;
 
 import '../../domain/domain.dart';
 import '../core_providers.dart';
-import 'app_update_providers.dart';
 import 'app_update_state.dart';
 import 'update_file_hash.dart';
 

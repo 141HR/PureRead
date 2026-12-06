@@ -2,14 +2,15 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import '../platform/channel_contracts.dart';
 import 'tts_engine.dart';
 
 /// MethodChannel / EventChannel implementation of [TtsEngine] communicating
 /// with Android (`TextToSpeech` + `TtsPlaybackService`) and Windows (SAPI 5 /
-/// OneCore COM) over `com.pureread.app/tts`.
+/// OneCore COM) over [PureReadChannels.tts].
 class MethodChannelTtsEngine implements TtsEngine {
-  static const String channelName = 'com.pureread.app/tts';
-  static const String eventsChannelName = 'com.pureread.app/tts/events';
+  static const String channelName = PureReadChannels.tts;
+  static const String eventsChannelName = PureReadChannels.ttsEvents;
 
   MethodChannelTtsEngine({
     MethodChannel? methodChannel,
@@ -28,7 +29,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   Future<TtsInitResult> initialize() async {
     try {
       final result = await _methodChannel.invokeMapMethod<String, dynamic>(
-        'initialize',
+        TtsChannelMethods.initialize,
       );
       if (result == null) {
         return const TtsInitResult(
@@ -58,7 +59,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   Future<List<TtsEngineInfo>> getEngines() async {
     try {
       final rawList = await _methodChannel.invokeListMethod<dynamic>(
-        'getEngines',
+        TtsChannelMethods.getEngines,
       );
       if (rawList == null) return const <TtsEngineInfo>[];
       final engines = <TtsEngineInfo>[];
@@ -84,7 +85,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   Future<bool> setEngine(String engineId) async {
     try {
       final result = await _methodChannel.invokeMethod<bool>(
-        'setEngine',
+        TtsChannelMethods.setEngine,
         <String, Object>{'engineId': engineId},
       );
       return result ?? false;
@@ -99,7 +100,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   Future<List<TtsVoiceInfo>> getVoices() async {
     try {
       final rawList = await _methodChannel.invokeListMethod<dynamic>(
-        'getVoices',
+        TtsChannelMethods.getVoices,
       );
       if (rawList == null) return const <TtsVoiceInfo>[];
       final voices = <TtsVoiceInfo>[];
@@ -125,7 +126,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   Future<bool> setVoice(String voiceId) async {
     try {
       final result = await _methodChannel.invokeMethod<bool>(
-        'setVoice',
+        TtsChannelMethods.setVoice,
         <String, Object>{'voiceId': voiceId},
       );
       return result ?? false;
@@ -141,7 +142,7 @@ class MethodChannelTtsEngine implements TtsEngine {
     final clamped = rate.clamp(0.5, 2.5).toDouble();
     try {
       await _methodChannel.invokeMethod<void>(
-        'setSpeechRate',
+        TtsChannelMethods.setSpeechRate,
         <String, Object>{'rate': clamped},
       );
     } on MissingPluginException {
@@ -154,7 +155,7 @@ class MethodChannelTtsEngine implements TtsEngine {
     final clamped = pitch.clamp(0.5, 2.0).toDouble();
     try {
       await _methodChannel.invokeMethod<void>(
-        'setPitch',
+        TtsChannelMethods.setPitch,
         <String, Object>{'pitch': clamped},
       );
     } on MissingPluginException {
@@ -171,7 +172,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   }) async {
     try {
       final result = await _methodChannel.invokeMethod<bool>(
-        'speak',
+        TtsChannelMethods.speak,
         <String, Object>{
           'text': text,
           'utteranceId': utteranceId,
@@ -190,7 +191,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   @override
   Future<void> stop() async {
     try {
-      await _methodChannel.invokeMethod<void>('stop');
+      await _methodChannel.invokeMethod<void>(TtsChannelMethods.stop);
     } on MissingPluginException {
       // Headless tests can safely ignore.
     }
@@ -203,7 +204,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   }) async {
     try {
       await _methodChannel.invokeMethod<void>(
-        'pauseNotification',
+        TtsChannelMethods.pauseNotification,
         <String, Object>{
           'bookTitle': ?bookTitle,
           'chapterTitle': ?chapterTitle,
@@ -222,7 +223,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   }) async {
     try {
       await _methodChannel.invokeMethod<void>(
-        'updateMetadata',
+        TtsChannelMethods.updateMetadata,
         <String, Object>{
           'bookTitle': ?bookTitle,
           'chapterTitle': ?chapterTitle,
@@ -237,7 +238,7 @@ class MethodChannelTtsEngine implements TtsEngine {
   @override
   Future<void> shutdown() async {
     try {
-      await _methodChannel.invokeMethod<void>('shutdown');
+      await _methodChannel.invokeMethod<void>(TtsChannelMethods.shutdown);
     } on MissingPluginException {
       // Headless tests can safely ignore.
     }
@@ -283,15 +284,15 @@ class MethodChannelTtsEngine implements TtsEngine {
     if (rawEvent is! Map<Object?, Object?>) return null;
     final type = rawEvent['type']?.toString();
     switch (type) {
-      case 'start':
+      case TtsEventTypes.start:
         final utteranceId = rawEvent['utteranceId']?.toString() ?? '';
         if (utteranceId.isEmpty) return null;
         return TtsStartEvent(utteranceId: utteranceId);
-      case 'complete':
+      case TtsEventTypes.complete:
         final utteranceId = rawEvent['utteranceId']?.toString() ?? '';
         if (utteranceId.isEmpty) return null;
         return TtsCompleteEvent(utteranceId: utteranceId);
-      case 'error':
+      case TtsEventTypes.error:
         final utteranceId = rawEvent['utteranceId']?.toString();
         final message = rawEvent['message']?.toString() ?? '语音合成失败';
         return TtsErrorEvent(
@@ -300,7 +301,7 @@ class MethodChannelTtsEngine implements TtsEngine {
               : utteranceId,
           message: message,
         );
-      case 'progress':
+      case TtsEventTypes.progress:
         final utteranceId = rawEvent['utteranceId']?.toString() ?? '';
         final start = _asInt(rawEvent['start']);
         final end = _asInt(rawEvent['end']);
@@ -310,7 +311,7 @@ class MethodChannelTtsEngine implements TtsEngine {
           start: start,
           end: end,
         );
-      case 'mediaAction':
+      case TtsEventTypes.mediaAction:
         final action = TtsMediaAction.fromWire(rawEvent['action']?.toString());
         if (action == null) return null;
         return TtsMediaActionEvent(action: action);

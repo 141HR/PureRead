@@ -5,9 +5,12 @@ import 'package:path/path.dart' as p;
 
 /// Cross-language contract guard ensuring PureRead's 5 MethodChannel /
 /// EventChannel names, invoked method names, and streamed event types stay
-/// synchronized across Dart, Windows Win32 C++, and Android Kotlin.
+/// synchronized across Dart (`channel_contracts.dart` + adapters), Windows
+/// Win32 C++, and Android Kotlin.
 void main() {
   late Directory repoRoot;
+
+  const contractsFilePath = 'lib/infrastructure/platform/channel_contracts.dart';
 
   const expectedChannels = <String>{
     'com.pureread.app/platform',
@@ -47,6 +50,8 @@ void main() {
       windowsCppPath: 'windows/runner/flutter_window.cpp',
       androidKotlinPath:
           'android/app/src/main/kotlin/com/pureread/pureread/MainActivity.kt',
+      channelContractFields: <String>['platform', 'platformVolumeKeys'],
+      methodsContractClass: 'PlatformChannelMethods',
       extraChannelNames: <String>{
         'com.pureread.app/platform/volume_keys',
       },
@@ -58,6 +63,8 @@ void main() {
       windowsCppPath: 'windows/runner/tts_channel_handler.cpp',
       androidKotlinPath:
           'android/app/src/main/kotlin/com/pureread/pureread/TtsChannelHandler.kt',
+      channelContractFields: <String>['tts', 'ttsEvents'],
+      methodsContractClass: 'TtsChannelMethods',
       extraChannelNames: <String>{'com.pureread.app/tts/events'},
     ),
     const _ChannelBridgeSpec(
@@ -67,6 +74,8 @@ void main() {
       windowsCppPath: 'windows/runner/app_update_channel_handler.cpp',
       androidKotlinPath:
           'android/app/src/main/kotlin/com/pureread/pureread/AppUpdateChannelHandler.kt',
+      channelContractFields: <String>['update'],
+      methodsContractClass: 'AppUpdateChannelMethods',
     ),
   ];
 
@@ -76,12 +85,32 @@ void main() {
     });
 
     test('All 5 channel names match identically across Dart, C++, and Kotlin', () {
+      final contractSource = _stripComments(
+        _readRepoText(repoRoot, contractsFilePath),
+      );
+      final parsedContracts = _parseContractClasses(contractSource);
+      final channelTable = parsedContracts['PureReadChannels'];
+      expect(
+        channelTable,
+        isNotNull,
+        reason: 'Missing PureReadChannels in $contractsFilePath',
+      );
+
+      final contractChannels = channelTable!.values.toSet();
+      expect(
+        contractChannels,
+        equals(expectedChannels),
+        reason: 'PureReadChannels mismatch in $contractsFilePath',
+      );
+
       final dartChannels = <String>{};
       final cppChannels = <String>{};
       final kotlinChannels = <String>{};
 
       for (final spec in contracts) {
-        final dartSource = _readRepoText(repoRoot, spec.dartAdapterPath);
+        final dartSource = _stripComments(
+          _readRepoText(repoRoot, spec.dartAdapterPath),
+        );
         final cppSource = _readRepoText(repoRoot, spec.windowsCppPath);
         final kotlinSource = _readRepoText(repoRoot, spec.androidKotlinPath);
 
@@ -90,14 +119,18 @@ void main() {
           ...spec.extraChannelNames,
         };
 
-        final foundDart = _extractChannelLiterals(dartSource);
+        final foundDartRefs = _extractChannelContractRefs(
+          dartSource,
+          channelTable,
+        );
         final foundCpp = _extractChannelLiterals(cppSource);
         final foundKotlin = _extractChannelLiterals(kotlinSource);
 
         expect(
-          foundDart,
+          foundDartRefs,
           equals(expectedForSpec),
-          reason: 'Channel mismatch in ${spec.dartAdapterPath}',
+          reason:
+              'Channel contract reference mismatch in ${spec.dartAdapterPath}',
         );
         expect(
           foundKotlin,
@@ -110,7 +143,7 @@ void main() {
           reason: 'Channel mismatch in ${spec.windowsCppPath}',
         );
 
-        dartChannels.addAll(foundDart);
+        dartChannels.addAll(foundDartRefs);
         cppChannels.addAll(foundCpp);
         kotlinChannels.addAll(foundKotlin);
       }
@@ -147,7 +180,20 @@ void main() {
     test(
       'All MethodChannel methods in Dart adapters match C++ and Kotlin handlers',
       () {
+        final contractSource = _stripComments(
+          _readRepoText(repoRoot, contractsFilePath),
+        );
+        final parsedContracts = _parseContractClasses(contractSource);
+
         for (final spec in contracts) {
+          final methodTable = parsedContracts[spec.methodsContractClass];
+          expect(
+            methodTable,
+            isNotNull,
+            reason:
+                'Missing ${spec.methodsContractClass} in $contractsFilePath',
+          );
+
           final dartSource = _stripComments(
             _readRepoText(repoRoot, spec.dartAdapterPath),
           );
@@ -158,7 +204,11 @@ void main() {
             _readRepoText(repoRoot, spec.androidKotlinPath),
           );
 
-          final dartMethods = _extractDartInvokedMethods(dartSource);
+          final dartMethods = _extractDartInvokedMethods(
+            dartSource,
+            contractClassName: spec.methodsContractClass,
+            contractMethods: methodTable!,
+          );
           final cppMethods = _extractCppHandledMethods(cppSource);
           final kotlinMethods = _extractKotlinHandledMethods(kotlinSource);
 
@@ -166,6 +216,14 @@ void main() {
             dartMethods,
             isNotEmpty,
             reason: 'No invoke*Method calls found in ${spec.dartAdapterPath}',
+          );
+          expect(
+            dartMethods,
+            equals(methodTable.values.toSet()),
+            reason:
+                '[${spec.channelName}] ${spec.methodsContractClass} in '
+                '$contractsFilePath must match all invoked methods in '
+                '${spec.dartAdapterPath}',
           );
 
           final channelAndroidOnly =
@@ -228,6 +286,23 @@ void main() {
     );
 
     test('EventChannel event contracts match across Dart, C++, and Kotlin', () {
+      final contractSource = _stripComments(
+        _readRepoText(repoRoot, contractsFilePath),
+      );
+      final parsedContracts = _parseContractClasses(contractSource);
+      final ttsEventsTable = parsedContracts['TtsEventTypes'];
+      final volumeEventsTable = parsedContracts['PlatformVolumeEvents'];
+      expect(
+        ttsEventsTable,
+        isNotNull,
+        reason: 'Missing TtsEventTypes in $contractsFilePath',
+      );
+      expect(
+        volumeEventsTable,
+        isNotNull,
+        reason: 'Missing PlatformVolumeEvents in $contractsFilePath',
+      );
+
       final ttsDart = _stripComments(
         _readRepoText(
           repoRoot,
@@ -244,10 +319,19 @@ void main() {
         ),
       );
 
-      final dartTtsEventTypes = RegExp(r"case\s+'([^']+)'\s*:")
-          .allMatches(ttsDart)
-          .map((m) => m.group(1)!)
-          .toSet();
+      final dartTtsEventTypes = RegExp(
+        r'case\s+TtsEventTypes\.([A-Za-z0-9_]+)\s*:',
+      ).allMatches(ttsDart).map((m) {
+        final field = m.group(1)!;
+        final resolved = ttsEventsTable![field];
+        expect(
+          resolved,
+          isNotNull,
+          reason: 'Unknown TtsEventTypes.$field in method_channel_tts_engine.dart',
+        );
+        return resolved!;
+      }).toSet();
+
       expect(
         dartTtsEventTypes,
         equals(const <String>{
@@ -258,6 +342,7 @@ void main() {
           'mediaAction',
         }),
       );
+      expect(ttsEventsTable!.values.toSet(), equals(dartTtsEventTypes));
 
       final cppEmittedTypes = RegExp(r'EmitSpeechEvent\(\s*"([^"]+)"')
           .allMatches(ttsCpp)
@@ -293,11 +378,59 @@ void main() {
           'android/app/src/main/kotlin/com/pureread/pureread/MainActivity.kt',
         ),
       );
-      for (final dir in const <String>['up', 'down']) {
-        expect(platformDart.contains("'$dir'"), isTrue);
-        expect(mainActivityKt.contains('"$dir"'), isTrue);
+      expect(
+        volumeEventsTable!.values.toSet(),
+        equals(const <String>{'up', 'down'}),
+      );
+      for (final entry in volumeEventsTable.entries) {
+        expect(
+          platformDart.contains('PlatformVolumeEvents.${entry.key}'),
+          isTrue,
+          reason:
+              'method_channel_platform_bridge.dart missing '
+              'PlatformVolumeEvents.${entry.key}',
+        );
+        expect(
+          mainActivityKt.contains('"${entry.value}"'),
+          isTrue,
+          reason: 'MainActivity.kt missing volume event "${entry.value}"',
+        );
       }
     });
+
+    test(
+      'Dart platform adapters delegate channel/method/event literals to channel_contracts.dart',
+      () {
+        final libChannelLiterals = _scanDirectoryChannelLiteralsByFile(
+          repoRoot,
+          'lib',
+          const <String>{'.dart'},
+        );
+        expect(
+          libChannelLiterals.keys.toSet(),
+          equals(<String>{contractsFilePath}),
+          reason:
+              'Channel literals under lib/ must live exclusively in '
+              '$contractsFilePath',
+        );
+
+        for (final spec in contracts) {
+          final dartSource = _stripComments(
+            _readRepoText(repoRoot, spec.dartAdapterPath),
+          );
+          final rawLiteralInvoke = RegExp(
+            r'''\b(?:invokeMethod|invokeListMethod|invokeMapMethod)(?:<(?:[^<>]|<[^<>]*>)*>)?\s*\(\s*(['"])([^'"]+)\1''',
+          ).allMatches(dartSource);
+          expect(
+            rawLiteralInvoke,
+            isEmpty,
+            reason:
+                '${spec.dartAdapterPath} must use ${spec.methodsContractClass} '
+                'constants instead of raw invoke*Method string literals',
+          );
+        }
+      },
+    );
   });
 }
 
@@ -307,6 +440,8 @@ class _ChannelBridgeSpec {
     required this.dartAdapterPath,
     required this.windowsCppPath,
     required this.androidKotlinPath,
+    required this.channelContractFields,
+    required this.methodsContractClass,
     this.extraChannelNames = const <String>{},
   });
 
@@ -314,6 +449,8 @@ class _ChannelBridgeSpec {
   final String dartAdapterPath;
   final String windowsCppPath;
   final String androidKotlinPath;
+  final List<String> channelContractFields;
+  final String methodsContractClass;
   final Set<String> extraChannelNames;
 }
 
@@ -342,6 +479,82 @@ String _readRepoText(Directory repoRoot, String relativePosixPath) {
   return file.readAsStringSync();
 }
 
+Map<String, Map<String, String>> _parseContractClasses(
+  String commentFreeSource,
+) {
+  final classes = <String, Map<String, String>>{};
+  final classHeader = RegExp(
+    r'\b(?:abstract\s+final\s+|final\s+|abstract\s+)?class\s+([A-Za-z0-9_]+)\s*\{',
+  );
+
+  for (final match in classHeader.allMatches(commentFreeSource)) {
+    final className = match.group(1)!;
+    final bodyStart = match.end;
+    var depth = 1;
+    var i = bodyStart;
+    while (i < commentFreeSource.length && depth > 0) {
+      final code = commentFreeSource.codeUnitAt(i);
+      if (code == 0x22 || code == 0x27) {
+        i = _skipDartString(commentFreeSource, i);
+        continue;
+      }
+      if (code == 0x7B) {
+        depth++;
+      } else if (code == 0x7D) {
+        depth--;
+      }
+      i++;
+    }
+    final body = commentFreeSource.substring(bodyStart, i - 1);
+    final fields = <String, String>{};
+    final constPattern = RegExp(
+      r'''static\s+const\s+String\s+([A-Za-z0-9_]+)\s*=\s*(['"])([^'"]+)\2\s*;''',
+      multiLine: true,
+    );
+    for (final fieldMatch in constPattern.allMatches(body)) {
+      fields[fieldMatch.group(1)!] = fieldMatch.group(3)!;
+    }
+    classes[className] = fields;
+  }
+  return classes;
+}
+
+int _skipDartString(String source, int quoteStart) {
+  final quote = source.codeUnitAt(quoteStart);
+  var i = quoteStart + 1;
+  while (i < source.length) {
+    final code = source.codeUnitAt(i);
+    if (code == 0x5C) {
+      i += 2;
+      continue;
+    }
+    if (code == quote) {
+      return i + 1;
+    }
+    i++;
+  }
+  return i;
+}
+
+Set<String> _extractChannelContractRefs(
+  String commentFreeDart,
+  Map<String, String> channelTable,
+) {
+  final pattern = RegExp(r'\bPureReadChannels\.([A-Za-z0-9_]+)\b');
+  final out = <String>{};
+  for (final match in pattern.allMatches(commentFreeDart)) {
+    final field = match.group(1)!;
+    final value = channelTable[field];
+    expect(
+      value,
+      isNotNull,
+      reason: 'Unknown PureReadChannels.$field reference',
+    );
+    out.add(value!);
+  }
+  return out;
+}
+
 Set<String> _extractChannelLiterals(String source) {
   final cleaned = _stripComments(source);
   final pattern = RegExp(r'''(['"])(com\.pureread\.app/[A-Za-z0-9_/]+)\1''');
@@ -353,11 +566,24 @@ Set<String> _scanDirectoryChannelLiterals(
   String relativeDir,
   Set<String> extensions,
 ) {
+  final byFile = _scanDirectoryChannelLiteralsByFile(
+    repoRoot,
+    relativeDir,
+    extensions,
+  );
+  return byFile.values.expand((s) => s).toSet();
+}
+
+Map<String, Set<String>> _scanDirectoryChannelLiteralsByFile(
+  Directory repoRoot,
+  String relativeDir,
+  Set<String> extensions,
+) {
   final dir = Directory(p.joinAll(<String>[repoRoot.path, ...relativeDir.split('/')]));
   if (!dir.existsSync()) {
-    return const <String>{};
+    return const <String, Set<String>>{};
   }
-  final channels = <String>{};
+  final channelsByFile = <String, Set<String>>{};
   for (final entity in dir.listSync(recursive: true).whereType<File>()) {
     final lower = entity.path.toLowerCase();
     if (lower.endsWith('.g.dart') || lower.endsWith('.freezed.dart')) {
@@ -366,16 +592,48 @@ Set<String> _scanDirectoryChannelLiterals(
     if (!extensions.any(lower.endsWith)) {
       continue;
     }
-    channels.addAll(_extractChannelLiterals(entity.readAsStringSync()));
+    final found = _extractChannelLiterals(entity.readAsStringSync());
+    if (found.isNotEmpty) {
+      final relPath = p
+          .relative(entity.path, from: repoRoot.path)
+          .replaceAll('\\', '/');
+      channelsByFile[relPath] = found;
+    }
   }
-  return channels;
+  return channelsByFile;
 }
 
-Set<String> _extractDartInvokedMethods(String commentFreeDart) {
-  final pattern = RegExp(
+Set<String> _extractDartInvokedMethods(
+  String commentFreeDart, {
+  required String contractClassName,
+  required Map<String, String> contractMethods,
+}) {
+  final methods = <String>{};
+
+  final literalPattern = RegExp(
     r'''\b(?:invokeMethod|invokeListMethod|invokeMapMethod)(?:<(?:[^<>]|<[^<>]*>)*>)?\s*\(\s*(['"])([^'"]+)\1''',
   );
-  return pattern.allMatches(commentFreeDart).map((m) => m.group(2)!).toSet();
+  for (final match in literalPattern.allMatches(commentFreeDart)) {
+    methods.add(match.group(2)!);
+  }
+
+  final contractPattern = RegExp(
+    r'\b(?:invokeMethod|invokeListMethod|invokeMapMethod)(?:<(?:[^<>]|<[^<>]*>)*>)?\s*\(\s*' +
+        RegExp.escape(contractClassName) +
+        r'\.([A-Za-z0-9_]+)',
+  );
+  for (final match in contractPattern.allMatches(commentFreeDart)) {
+    final field = match.group(1)!;
+    final resolved = contractMethods[field];
+    expect(
+      resolved,
+      isNotNull,
+      reason: 'Unknown $contractClassName.$field reference',
+    );
+    methods.add(resolved!);
+  }
+
+  return methods;
 }
 
 Set<String> _extractCppHandledMethods(String commentFreeCpp) {

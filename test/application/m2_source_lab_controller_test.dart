@@ -4,8 +4,8 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:pureread/app/runtime_adapters.dart';
 import 'package:pureread/application/core_providers.dart';
-import 'package:pureread/application/m2_providers.dart';
 import 'package:pureread/application/source_lab/replace_rules_controller.dart';
 import 'package:pureread/application/source_lab/source_debug_controller.dart';
 import 'package:pureread/application/source_lab/source_debug_state.dart';
@@ -13,6 +13,7 @@ import 'package:pureread/application/source_lab/sources_controller.dart';
 import 'package:pureread/application/source_lab/sources_state.dart';
 import 'package:pureread/domain/domain.dart';
 import 'package:pureread/engine/source_engine/sanitizer/sanitizer.dart';
+import 'package:pureread/engine/source_engine/source_registry.dart';
 
 class _TestSourceRepo implements SourceRepository {
   final Map<String, BookSource> sources = <String, BookSource>{};
@@ -332,6 +333,11 @@ function search(k) { return []; }
       final container = ProviderContainer(
         overrides: [
           sourceRepositoryProvider.overrideWithValue(sourceRepo),
+          sourceImportExportGatewayProvider.overrideWithValue(
+            const SourceImportExportGatewayAdapter(
+              SourceImportExportService(),
+            ),
+          ),
         ],
       );
       addTearDown(container.dispose);

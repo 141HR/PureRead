@@ -5,7 +5,6 @@ import 'package:path/path.dart' as p;
 
 import '../../domain/domain.dart';
 import '../core_providers.dart';
-import '../m2_providers.dart';
 import 'source_health_checker.dart';
 import 'sources_state.dart';
 
