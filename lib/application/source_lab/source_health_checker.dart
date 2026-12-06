@@ -505,8 +505,14 @@ class SourceHealthChecker {
           : SourceHealthOutcome.failed;
       final result = buildResult(outcome, summary: error.message);
       return (itemResult: result, updatedSource: buildUpdatedSource(result));
-    } catch (error) {
+    } catch (error, stackTrace) {
       if (batchCancelToken?.isCancelled ?? false) return null;
+      developer.log(
+        'Unexpected error during health check for source ${source.id}',
+        name: 'source_health_checker',
+        error: error,
+        stackTrace: stackTrace,
+      );
       final message = error is AppFailure ? error.message : error.toString();
       final result = buildResult(SourceHealthOutcome.failed, summary: message);
       return (itemResult: result, updatedSource: buildUpdatedSource(result));
@@ -526,6 +532,7 @@ class SourceHealthChecker {
         return decoded.map((k, v) => MapEntry(k.toString(), v));
       }
     } on FormatException {
+      // Intentional parse fallback: non-JSON rawDefinition yields null.
       return null;
     }
     return null;

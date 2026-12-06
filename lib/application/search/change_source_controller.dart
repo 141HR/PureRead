@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../domain/domain.dart';
 import '../core_providers.dart';
 import '../m2_providers.dart';
+import 'book_identity_normalizer.dart';
 import 'change_source_state.dart';
 import 'chapter_title_matcher.dart';
 import 'search_controller.dart';
@@ -101,8 +102,8 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
 
     state = state.copyWith(totalSources: sources.length, completedSources: 0);
 
-    final normBookTitle = _normalizeMeta(book.title);
-    final normBookAuthor = _normalizeAuthor(book.author);
+    final normBookTitle = BookIdentityNormalizer.normalizeTitle(book.title);
+    final normBookAuthor = BookIdentityNormalizer.normalizeAuthor(book.author);
     final found = <ChangeSourceCandidate>[];
     var nextIdx = 0;
     var completed = 0;
@@ -134,8 +135,13 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
           }
 
           for (final item in res.items) {
-            if (_normalizeMeta(item.title) != normBookTitle) continue;
-            final itemAuthor = _normalizeAuthor(item.author);
+            if (BookIdentityNormalizer.normalizeTitle(item.title) !=
+                normBookTitle) {
+              continue;
+            }
+            final itemAuthor = BookIdentityNormalizer.normalizeAuthor(
+              item.author,
+            );
             if (normBookAuthor.isNotEmpty &&
                 itemAuthor.isNotEmpty &&
                 itemAuthor != normBookAuthor) {
@@ -596,18 +602,4 @@ class ChangeSourceController extends Notifier<ChangeSourceState> {
       });
     return List<ChangeSourceCandidate>.unmodifiable(sorted);
   }
-
-  static String _normalizeMeta(String raw) => raw
-      .trim()
-      .replaceAll('《', '')
-      .replaceAll('》', '')
-      .replaceAll(RegExp(r'\s+'), '')
-      .toLowerCase();
-
-  static String _normalizeAuthor(String raw) => raw
-      .trim()
-      .replaceAll(RegExp(r'\s+'), '')
-      .replaceFirst(RegExp(r'^作者[:：]'), '')
-      .replaceFirst(RegExp(r'著$'), '')
-      .toLowerCase();
 }
