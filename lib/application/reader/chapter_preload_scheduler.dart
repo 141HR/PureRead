@@ -345,7 +345,9 @@ class ChapterPreloadScheduler {
 
   /// Cancels all queued and in-flight ahead tasks for [bookId].
   void cancelBookTasks(String bookId) {
-    _aheadTokensByBook.remove(bookId)?.cancel();
+    final bookAheadToken = _aheadTokensByBook.remove(bookId);
+    bookAheadToken?.cancel();
+    bookAheadToken?.dispose();
     final toCancel = _pendingQueue
         .where((task) => task.key.bookId == bookId)
         .toList(growable: false);
@@ -363,6 +365,7 @@ class ChapterPreloadScheduler {
   void cancelAll() {
     for (final token in _aheadTokensByBook.values.toList(growable: false)) {
       token.cancel();
+      token.dispose();
     }
     _aheadTokensByBook.clear();
     for (final task in _pendingQueue.toList(growable: false)) {
@@ -413,6 +416,7 @@ class ChapterPreloadScheduler {
       }
       if (keepIndices.isEmpty) {
         prev.cancel();
+        prev.dispose();
       }
     }
   }
@@ -522,7 +526,8 @@ class ChapterPreloadScheduler {
 
   void _cancelTaskCompletely(_QueuedChapterTask task) {
     task.internalCancelToken.cancel();
-    if (_pendingQueue.remove(task)) {
+    final removedPending = _pendingQueue.remove(task);
+    if (removedPending) {
       _queuedByKey.remove(task.key);
     }
     for (final sub in task.subscribers) {
@@ -534,6 +539,10 @@ class ChapterPreloadScheduler {
           sub.completer.complete(null);
         }
       }
+    }
+    task.subscribers.clear();
+    if (removedPending) {
+      task.internalCancelToken.dispose();
     }
   }
 
@@ -612,6 +621,8 @@ class ChapterPreloadScheduler {
     } catch (error, stackTrace) {
       _completeTaskFailure(task, error, stackTrace);
     } finally {
+      task.subscribers.clear();
+      task.internalCancelToken.dispose();
       _inFlightByKey.remove(task.key);
       _runningTotal = math.max(0, _runningTotal - 1);
       if (isBackground) {

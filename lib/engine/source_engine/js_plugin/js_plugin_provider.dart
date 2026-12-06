@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import '../../../domain/domain.dart';
@@ -5,11 +6,13 @@ import '../../../infrastructure/js/qjs_sandbox_runtime.dart';
 import '../../../infrastructure/network/source_http_client.dart';
 import '../legado_compat/legado_explore_parser.dart';
 import '../parsing/legado_selector_engine.dart';
+import '../source_registry.dart' show DisposableBookProvider;
 
 /// Executes a JavaScript book-source plugin (`search`, `detail`, `toc`,
-/// `content`, and optional `exploreCategories` / `explore`) inside a sandboxed
-/// [QjsSandboxRuntime].
-class JsPluginProvider implements ExplorableBookProvider {
+/// `content`, and optional `exploreCategories` / `explore`) inside a reusable
+/// scoped [QjsSandboxRuntime].
+class JsPluginProvider
+    implements ExplorableBookProvider, DisposableBookProvider {
   @override
   final String providerId;
 
@@ -21,6 +24,51 @@ class JsPluginProvider implements ExplorableBookProvider {
   final Duration scriptTimeout;
   final int memoryLimitBytes;
   final bool _supportsExplore;
+
+  QjsSandboxRuntime? _runtime;
+  int _loadedGeneration = -1;
+  Future<void>? _evalLock;
+  _JsPluginCallContext? _activeCall;
+  int _activeCalls = 0;
+  bool _disposed = false;
+  Completer<void>? _disposeCompleter;
+
+  /// Whether [dispose] has been called on this provider.
+  bool get isDisposed => _disposed;
+
+  /// Whether a live QuickJS runtime is currently retained by this provider.
+  bool get hasActiveJsRuntime => _runtime?.isRuntimeActive ?? false;
+
+  /// Generation counter of the underlying [QjsSandboxRuntime], or `-1` if none
+  /// has been initialized yet.
+  int get jsRuntimeGeneration => _runtime?.runtimeGeneration ?? -1;
+
+  /// Disposes the retained [QjsSandboxRuntime], deferring teardown cleanly until
+  /// any in-flight plugin call completes.
+  @override
+  Future<void> dispose() async {
+    _disposed = true;
+    if (_activeCalls > 0) {
+      final completer = _disposeCompleter ??= Completer<void>();
+      await completer.future;
+      return;
+    }
+    await _disposeRuntimeNow();
+  }
+
+  Future<void> _disposeRuntimeNow() async {
+    final rt = _runtime;
+    _runtime = null;
+    _loadedGeneration = -1;
+    if (rt != null) {
+      await rt.dispose();
+    }
+    final completer = _disposeCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
+    _disposeCompleter = null;
+  }
 
   @override
   ProviderType get type => ProviderType.jsPlugin;
@@ -447,53 +495,64 @@ class JsPluginProvider implements ExplorableBookProvider {
     );
   }
 
-  Future<({String value, SourceDebugTrace trace})> _invokePluginMethod({
-    required String step,
-    required String methodName,
-    required List<Object?> args,
-    CancellationToken? cancelToken,
-  }) async {
-    cancelToken?.throwIfCancelled();
+  static const String _invokeMethodDriverScript = '''
+(() => {
+  const fn = globalThis.__pureReadResolveMethod
+    ? globalThis.__pureReadResolveMethod(__pureReadMethodName)
+    : null;
+  if (!fn) {
+    throw new Error('Missing plugin method: ' + __pureReadMethodName);
+  }
+  return fn(...__pureReadArgs);
+})();
+''';
 
-    final sw = Stopwatch()..start();
-    int? lastStatus;
-    String? lastUrl;
-    AppFailure? hostFailure;
-
-    final runtime = QjsSandboxRuntime(
+  QjsSandboxRuntime _obtainRuntime() {
+    final existing = _runtime;
+    if (existing != null) return existing;
+    final created = QjsSandboxRuntime(
       sourceId: providerId,
       memoryLimitBytes: memoryLimitBytes,
       syncHostFunctions: <String, HostSyncCallback>{
         'cssSelect': (callArgs) {
-          final html = callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
-          final rule = callArgs.length > 1 ? (callArgs[1]?.toString() ?? '') : '';
+          final html =
+              callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
+          final rule =
+              callArgs.length > 1 ? (callArgs[1]?.toString() ?? '') : '';
           return LegadoSelectorEngine.selectValues(html, rule);
         },
         'cssSelectOne': (callArgs) {
-          final html = callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
-          final rule = callArgs.length > 1 ? (callArgs[1]?.toString() ?? '') : '';
+          final html =
+              callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
+          final rule =
+              callArgs.length > 1 ? (callArgs[1]?.toString() ?? '') : '';
           return LegadoSelectorEngine.selectOne(html, rule);
         },
         'cssElements': (callArgs) {
-          final html = callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
+          final html =
+              callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
           final selector =
               callArgs.length > 1 ? (callArgs[1]?.toString() ?? '') : '';
           return LegadoSelectorEngine.selectElements(html, selector);
         },
         'xpath': (callArgs) {
-          final html = callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
-          final expr = callArgs.length > 1 ? (callArgs[1]?.toString() ?? '') : '';
+          final html =
+              callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
+          final expr =
+              callArgs.length > 1 ? (callArgs[1]?.toString() ?? '') : '';
           return LegadoSelectorEngine.selectXPath(html, expr);
         },
         'jsonPath': (callArgs) {
           final jsonText =
               callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
-          final expr = callArgs.length > 1 ? (callArgs[1]?.toString() ?? '') : '';
+          final expr =
+              callArgs.length > 1 ? (callArgs[1]?.toString() ?? '') : '';
           return LegadoSelectorEngine.selectJsonPath(jsonText, expr);
         },
       },
       asyncHostFunctions: <String, HostAsyncCallback>{
         'httpGet': (callArgs) async {
+          final call = _activeCall;
           final rawUrl =
               callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
           final url = _resolveUrl(rawUrl);
@@ -508,10 +567,12 @@ class JsPluginProvider implements ExplorableBookProvider {
               headers: headers,
               charsetOverride: charset,
               rateLimitMs: rateLimitMs,
-              cancelToken: cancelToken,
+              cancelToken: call?.cancelToken,
             );
-            lastStatus = resp.statusCode;
-            lastUrl = resp.finalUrl;
+            if (call != null) {
+              call.lastStatus = resp.statusCode;
+              call.lastUrl = resp.finalUrl;
+            }
             return <String, Object?>{
               'status': resp.statusCode,
               'url': resp.finalUrl,
@@ -520,11 +581,14 @@ class JsPluginProvider implements ExplorableBookProvider {
               'body': resp.body,
             };
           } on AppFailure catch (e) {
-            hostFailure = e;
+            if (call != null) {
+              call.hostFailure = e;
+            }
             rethrow;
           }
         },
         'httpPost': (callArgs) async {
+          final call = _activeCall;
           final rawUrl =
               callArgs.isNotEmpty ? (callArgs[0]?.toString() ?? '') : '';
           final url = _resolveUrl(rawUrl);
@@ -541,10 +605,12 @@ class JsPluginProvider implements ExplorableBookProvider {
               headers: headers,
               charsetOverride: charset,
               rateLimitMs: rateLimitMs,
-              cancelToken: cancelToken,
+              cancelToken: call?.cancelToken,
             );
-            lastStatus = resp.statusCode;
-            lastUrl = resp.finalUrl;
+            if (call != null) {
+              call.lastStatus = resp.statusCode;
+              call.lastUrl = resp.finalUrl;
+            }
             return <String, Object?>{
               'status': resp.statusCode,
               'url': resp.finalUrl,
@@ -553,62 +619,158 @@ class JsPluginProvider implements ExplorableBookProvider {
               'body': resp.body,
             };
           } on AppFailure catch (e) {
-            hostFailure = e;
+            if (call != null) {
+              call.hostFailure = e;
+            }
             rethrow;
           }
         },
       },
     );
+    _runtime = created;
+    _loadedGeneration = -1;
+    return created;
+  }
 
-    final serializedArgs = jsonEncode(args);
-    final driverScript = '''
+  String _buildBootstrapScript() => '''
 var module = globalThis.module || { exports: {} };
 var exports = module.exports;
+globalThis.module = module;
+globalThis.exports = exports;
 $pluginScript
 ;(() => {
-  const fn = (typeof $methodName === 'function')
-    ? $methodName
-    : (globalThis.plugin && typeof globalThis.plugin.$methodName === 'function')
-      ? globalThis.plugin.$methodName
-      : (module.exports && typeof module.exports.$methodName === 'function')
-        ? module.exports.$methodName
-        : null;
-  if (!fn) {
-    throw new Error('Missing plugin method: $methodName');
-  }
-  return fn(...$serializedArgs);
+  const lexicalFns = {
+    search: typeof search === 'function' ? search : null,
+    detail: typeof detail === 'function' ? detail : null,
+    toc: typeof toc === 'function' ? toc : null,
+    content: typeof content === 'function' ? content : null,
+    exploreCategories:
+        typeof exploreCategories === 'function' ? exploreCategories : null,
+    explore: typeof explore === 'function' ? explore : null,
+  };
+  globalThis.__pureReadResolveMethod = function(name) {
+    if (Object.prototype.hasOwnProperty.call(lexicalFns, name) &&
+        typeof lexicalFns[name] === 'function') {
+      return lexicalFns[name];
+    }
+    if (typeof globalThis[name] === 'function') {
+      return globalThis[name];
+    }
+    if (globalThis.plugin && typeof globalThis.plugin[name] === 'function') {
+      return globalThis.plugin[name];
+    }
+    const exp = globalThis.module && globalThis.module.exports;
+    if (exp && typeof exp[name] === 'function') {
+      return exp[name];
+    }
+    return null;
+  };
 })();
 ''';
 
+  Future<({String value, SourceDebugTrace trace})> _invokePluginMethod({
+    required String step,
+    required String methodName,
+    required List<Object?> args,
+    CancellationToken? cancelToken,
+  }) async {
+    cancelToken?.throwIfCancelled();
+    if (_disposed) {
+      throw JsExecutionFailure(
+        message: 'JS plugin provider "$providerId" has been disposed ($step)',
+        sourceId: providerId,
+      );
+    }
+
+    _activeCalls++;
+    while (_evalLock != null) {
+      await _evalLock;
+    }
+    final lockCompleter = Completer<void>();
+    _evalLock = lockCompleter.future;
+
+    final sw = Stopwatch()..start();
+    final callContext = _JsPluginCallContext(cancelToken: cancelToken);
+    _activeCall = callContext;
+
     try {
+      cancelToken?.throwIfCancelled();
+      if (_disposed) {
+        throw JsExecutionFailure(
+          message: 'JS plugin provider "$providerId" has been disposed ($step)',
+          sourceId: providerId,
+        );
+      }
+
+      final runtime = _obtainRuntime();
+      final resolvedBaseUrl =
+          SourceHttpClient.tryNormalizeHttpUri(baseUrl)?.toString() ?? baseUrl;
+
+      final combinedLogs = <String>[];
+      if (_loadedGeneration != runtime.runtimeGeneration ||
+          !runtime.isRuntimeActive) {
+        final bootstrapResult = await runtime.evaluate(
+          _buildBootstrapScript(),
+          bindings: <String, Object?>{
+            'baseUrl': resolvedBaseUrl,
+            'sourceName': sourceName,
+          },
+          timeout: scriptTimeout,
+          cancelToken: cancelToken,
+        );
+        combinedLogs.addAll(bootstrapResult.logs);
+        _loadedGeneration = runtime.runtimeGeneration;
+      }
+
       final result = await runtime.evaluate(
-        driverScript,
+        _invokeMethodDriverScript,
         bindings: <String, Object?>{
-          'baseUrl': SourceHttpClient.tryNormalizeHttpUri(baseUrl)?.toString() ??
-              baseUrl,
+          'baseUrl': resolvedBaseUrl,
           'sourceName': sourceName,
+          '__pureReadMethodName': methodName,
+          '__pureReadArgs': args,
         },
         timeout: scriptTimeout,
         cancelToken: cancelToken,
       );
+      combinedLogs.addAll(result.logs);
       sw.stop();
       return (
         value: result.value,
         trace: SourceDebugTrace(
           step: step,
           elapsedMs: sw.elapsedMilliseconds,
-          httpStatus: lastStatus,
-          requestUrl: lastUrl,
-          logs: result.logs,
+          httpStatus: callContext.lastStatus,
+          requestUrl: callContext.lastUrl,
+          logs: combinedLogs,
         ),
       );
     } on AppFailure {
-      if (hostFailure != null) {
-        throw hostFailure!;
+      if (callContext.hostFailure != null) {
+        throw callContext.hostFailure!;
+      }
+      final rt = _runtime;
+      if (rt != null &&
+          (!rt.isRuntimeActive || _loadedGeneration != rt.runtimeGeneration)) {
+        _loadedGeneration = -1;
+      } else if (_loadedGeneration == -1) {
+        _runtime?.resetRuntime();
       }
       rethrow;
+    } catch (_) {
+      _loadedGeneration = -1;
+      _runtime?.resetRuntime();
+      rethrow;
     } finally {
-      await runtime.dispose();
+      _activeCall = null;
+      if (identical(_evalLock, lockCompleter.future)) {
+        _evalLock = null;
+      }
+      lockCompleter.complete();
+      _activeCalls--;
+      if (_activeCalls == 0 && _disposed) {
+        await _disposeRuntimeNow();
+      }
     }
   }
 
@@ -699,4 +861,13 @@ $pluginScript
     }
     return val;
   }
+}
+
+class _JsPluginCallContext {
+  final CancellationToken? cancelToken;
+  int? lastStatus;
+  String? lastUrl;
+  AppFailure? hostFailure;
+
+  _JsPluginCallContext({required this.cancelToken});
 }
